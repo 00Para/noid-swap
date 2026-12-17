@@ -158,7 +158,7 @@ test("Alice's new order: when Bob's addresses are verified, run.json is written,
     const dir = path.join(env.runsDir, id);
     const swap = set.get(id);
     const host = swap.board;
-    host.postOffer({ noid_micro: "5000000", wei: "1000000000000000" });
+    await host.postOffer({ noid_micro: "5000000", wei: "1000000000000000" });
     assert.equal(host.hs.maker, true);
     // what the machine knows once Bob's signed addresses are in
     const real = host.m;
@@ -207,7 +207,7 @@ test("Alice's two values from Bob's message are checked once more: a Bob address
     const id = set.createBoardSlot("alice");
     const dir = path.join(env.runsDir, id);
     const host = set.get(id).board;
-    host.postOffer({ noid_micro: "5000000", wei: "1000000000000000" });
+    await host.postOffer({ noid_micro: "5000000", wei: "1000000000000000" });
     const { BoardStop } = require("../lib/board/host");
     for (const bad of [{ bob_noid: NOID_PAYOUT, bob_eth: BOB_ETH }, { bob_noid: BOB_NOID, bob_eth: ETH_PAYOUT }, { bob_noid: BOB_NOID, bob_eth: CONTRACT }, { bob_noid: BOB_NOID, bob_eth: "0x" + "B2".repeat(20) + " " }, { bob_noid: "o1x", bob_eth: BOB_ETH }]) {
       assert.throws(() => host.writeRunJson(bad), (e) => e instanceof BoardStop && e.code === "bad_value", JSON.stringify(bad));
@@ -256,7 +256,7 @@ test("a board slot that already has a run.json is not fresh: the board refuses t
     const s = JSON.parse(JSON.stringify(require("./steps-fixtures/settings").makeSettings({ run_id: id, role: "alice", alice_noid: null, alice_eth: null })));
     runsettings.write(dir, s, { create: true });
     assert.throws(() => host.assertFreshRun(), (e) => e.status === 409 && /already has a run.json/.test(e.message));
-    assert.throws(() => host.postOffer({ noid_micro: "5000000", wei: "1000000000000000" }), (e) => e.status === 409);
+    await assert.rejects(() => host.postOffer({ noid_micro: "5000000", wei: "1000000000000000" }), (e) => e.status === 409);
     await set.stopAll();
   } finally {
     await env.cleanup();

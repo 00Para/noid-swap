@@ -424,3 +424,43 @@ test("the preload exposes onShow, submit and cancel and nothing else", () => {
   assert.ok(code.includes('"no1d-secret"'));
   assert.ok(!/ipcRenderer\.send|webFrame|shell|remote|process\./.test(code));
 });
+
+test("audit M7: render-process-gone in ask() and probe() destroys window, settles cleanly, and never deadlocks the queue", async () => {
+  const { electron, ui } = make();
+
+  // 1. ask() settles cleanly when renderer crashes without emitting "closed"
+  const p1 = ui.askText({ kind: "restore" });
+  const w1 = await openWindow(electron, 0);
+  w1.webContents.emit("render-process-gone", {}, { reason: "oom", exitCode: 137 });
+  assert.equal(await p1, null, "crashed askText resolves to null");
+  assert.equal(w1.isDestroyed(), true, "crashed window is destroyed");
+  assert.equal(ui.openSenderId(), null, "current request cleared");
+
+  // 2. A subsequent ask() succeeds immediately without hanging
+  const p2 = ui.askText({ kind: "restore" });
+  const w2 = await openWindow(electron, 1);
+  await electron.ipcMain.invoke("no1d-secret", w2.webContents, { type: "submit", values: { text: "recovered-ok" } });
+  assert.equal(await p2, "recovered-ok");
+
+  // 3. probe() settles cleanly when renderer crashes before did-finish-load
+  const { electron: e2, ui: ui2 } = make({ autoLoad: false });
+  const pr = ui2.probe({ timeoutMs: 5000 });
+  await tick();
+  const wp = e2.windows[0];
+  assert.ok(wp, "probe window created");
+  wp.webContents.emit("render-process-gone", {}, { reason: "crashed", exitCode: 1 });
+  const probeResult = await pr;
+  assert.equal(probeResult.loaded, false);
+  assert.match(probeResult.why, /renderer process gone \(crashed\)/);
+  assert.equal(wp.isDestroyed(), true, "crashed probe window is destroyed");
+
+  // And a subsequent ask() on ui2 also succeeds cleanly (queue is NOT deadlocked)
+  const p3 = ui2.askText({ kind: "restore" });
+  await tick();
+  const w3 = e2.windows[1];
+  assert.ok(w3, "next window opens after crashed probe");
+  w3.webContents.emit("did-finish-load");
+  await tick();
+  await e2.ipcMain.invoke("no1d-secret", w3.webContents, { type: "submit", values: { text: "after-probe-crash" } });
+  assert.equal(await p3, "after-probe-crash");
+});

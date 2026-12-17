@@ -10,6 +10,9 @@
  *   inviteKey     = HMAC-SHA256(S, "no1d-swap/v1/board-invite/install")  32 bytes
  *   historyKey    = HMAC-SHA256(S, "no1d-swap/v1/payout-history/install") 32 bytes, an AES-256-GCM key for payout-history.sealed (sealed.js)
  *   keyCheck      = first 8 bytes of HMAC-SHA256(S, "no1d-swap/v1/key-check"), as 16 lower-case hex characters
+ *   makerKey(L)   = HMAC-SHA256(S, "no1d-swap/v1/" + L + "/install")    32 bytes; L is one of MAKER_LABELS ("Provide Liquidity", v0.8.0):
+ *                   maker-eth (the hot wallet's secp256k1 key), maker-sol, maker-btc, maker-nostr (the maker's Nostr key),
+ *                   maker-vault-pass (the mm_vault passphrase bytes). The run id of these labels is the fixed word "install".
  *
  * The run id is read from run.json, never from the folder name. The same thing by hand (no program needed) is written in desktop/README.md and
  * done by desktop/tools/recovery.js. Appendix A of the build spec holds the test vectors; desktop/test/derive.test.js checks them.
@@ -21,6 +24,9 @@ const crypto = require("crypto");
 
 const LABELS = Object.freeze(["swap-passphrase", "board", "migrated-passphrase", "swap-backup"]);
 const RUN_ID_RE = /^[0-9a-f]{32}$/;
+// The in-app liquidity provider's keys. Never part of LABELS: K(L, R) refuses them, they exist for the fixed run id "install" only.
+const MAKER_LABELS = Object.freeze(["maker-eth", "maker-sol", "maker-btc", "maker-nostr", "maker-vault-pass"]);
+const MAKER_RUN_ID = "install";
 
 class DeriveError extends Error {}
 
@@ -71,9 +77,27 @@ function historyKey(S) {
   return mac(S, "no1d-swap/v1/payout-history/install");
 }
 
+/** makerKey(L): 32 bytes for one of MAKER_LABELS. The caller owns the buffer and zero-fills it. */
+function makerKey(S, label) {
+  if (!MAKER_LABELS.includes(label)) throw new DeriveError("unknown maker derivation label");
+  return mac(S, `no1d-swap/v1/${label}/${MAKER_RUN_ID}`);
+}
+
+/** Every maker key at once: { eth, sol, btc, nostr, vaultPass }, five fresh 32-byte buffers the caller zero-fills. */
+function makerSecrets(S) {
+  checkSecret(S);
+  return {
+    eth: makerKey(S, "maker-eth"),
+    sol: makerKey(S, "maker-sol"),
+    btc: makerKey(S, "maker-btc"),
+    nostr: makerKey(S, "maker-nostr"),
+    vaultPass: makerKey(S, "maker-vault-pass"),
+  };
+}
+
 /** 16 lower-case hex characters. It tells an install apart from another one; it reveals nothing of S. */
 function keyCheck(S) {
   return mac(S, "no1d-swap/v1/key-check").subarray(0, 8).toString("hex");
 }
 
-module.exports = { LABELS, DeriveError, isRunId, K, passphrase, boardKey, migratedKey, backupKey, inviteKey, historyKey, keyCheck };
+module.exports = { LABELS, MAKER_LABELS, MAKER_RUN_ID, DeriveError, isRunId, K, passphrase, boardKey, migratedKey, backupKey, inviteKey, historyKey, keyCheck, makerKey, makerSecrets };

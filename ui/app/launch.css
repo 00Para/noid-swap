@@ -29,10 +29,44 @@ svg.chain-glyph.sm { width: 14px; height: 14px; }
 .hist { margin: var(--s1) 0 0; font-size: 13px; line-height: 1.45; color: var(--faint); }
 .hist.new { color: var(--text); }
 
-/* R7: the approval's four plain lines */
-.plain4 { margin: 0 0 var(--s4); padding-left: var(--s5); list-style: decimal; }
-.plain4 > li { font-size: 15px; line-height: 1.5; color: var(--text); margin: 0 0 var(--s2); }
+/* R7: the approval's four plain lines — refined bordered summary card with numbered badges & coin token accents */
+.plain4 {
+  margin: 0 0 var(--s4);
+  padding: var(--s4);
+  list-style: none;
+  counter-reset: plain4;
+  display: grid;
+  gap: var(--s3);
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r-panel);
+  background: color-mix(in srgb, var(--bg) 78%, var(--panel));
+}
+.plain4 > li {
+  counter-increment: plain4;
+  position: relative;
+  margin: 0;
+  padding-left: 34px;
+  font-size: 14.5px;
+  line-height: 1.58;
+  color: var(--text);
+}
+.plain4 > li::before {
+  content: counter(plain4);
+  position: absolute;
+  left: 0;
+  top: 2px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--safe) 42%, var(--rule-2));
+  background: color-mix(in srgb, var(--safe-bg) 75%, var(--panel));
+  color: var(--safe);
+  font: 600 11.5px/1 var(--mono);
+}
 .plain4 > li:last-child { margin-bottom: 0; }
+.plain4 .coin-tok { font-weight: 600; }
 
 /* R7: a needs-you entry in three parts */
 .need3 { margin: 0; }
@@ -89,3 +123,51 @@ p.hist.rb .addr-whole > .g:nth-child(even) { color: var(--due); }
 .limits .lim-list { list-style: decimal; }
 /* the compare tick sits under its address, on the left, like the history line (the facts list right-aligns its values) */
 .facts dd label.cmp-tick { flex-basis: 100%; justify-content: flex-start; text-align: left; }
+
+/* Subtle high-contrast chain-tinted whole-address cues (NOID green, ETH blue, SOL purple, BTC orange) */
+.addr-whole.addr-noid,
+.addr-whole.addr-eth,
+.addr-whole.addr-sol,
+.addr-whole.addr-btc {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--rule-2);
+  background: color-mix(in srgb, var(--bg) 82%, var(--panel));
+  color: var(--text);
+  line-height: 1.45;
+}
+.addr-whole.addr-noid {
+  color: color-mix(in srgb, var(--noid) 22%, var(--text));
+  border-color: color-mix(in srgb, var(--noid) 34%, var(--rule-2));
+  background: color-mix(in srgb, var(--noid) 7%, var(--bg));
+}
+.addr-whole.addr-eth {
+  color: color-mix(in srgb, var(--eth) 22%, var(--text));
+  border-color: color-mix(in srgb, var(--eth) 34%, var(--rule-2));
+  background: color-mix(in srgb, var(--eth) 7%, var(--bg));
+}
+.addr-whole.addr-sol {
+  color: color-mix(in srgb, var(--sol) 22%, var(--text));
+  border-color: color-mix(in srgb, var(--sol) 34%, var(--rule-2));
+  background: color-mix(in srgb, var(--sol) 7%, var(--bg));
+}
+.addr-whole.addr-btc {
+  color: color-mix(in srgb, var(--btc) 22%, var(--text));
+  border-color: color-mix(in srgb, var(--btc) 34%, var(--rule-2));
+  background: color-mix(in srgb, var(--btc) 7%, var(--bg));
+}
+p.hist.rb .addr-whole.addr-noid,
+p.hist.rb .addr-whole.addr-eth,
+p.hist.rb .addr-whole.addr-sol,
+p.hist.rb .addr-whole.addr-btc {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+}
+.copy-txt .addr-whole.addr-noid,
+.copy-txt .addr-whole.addr-eth,
+.copy-txt .addr-whole.addr-sol,
+.copy-txt .addr-whole.addr-btc {
+  padding: 1px 6px;
+}

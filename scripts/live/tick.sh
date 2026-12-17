@@ -34,6 +34,8 @@ for note in (v.get("notes") or []):
 # The same for the pending-claim alarm (T21-12): watch.sh forwards it once per swap file and kind (alarm_hook in env.sh).
 for note in (v.get("notes") or []):
     if isinstance(note, str) and note.startswith("ALARM: the NOID claim is still pending"): print(note)
-print("intent:", json.dumps(v.get("intent"))[:300]); print("applied:", v.get("events_applied_to_file"), "phase_after:", v.get("phase_after"))
+print("intent:", json.dumps(v.get("intent"))[:300])
+if v.get("i5") is not None: print("i5:", json.dumps(v.get("i5"))[:600])
+print("applied:", v.get("events_applied_to_file"), "phase_after:", v.get("phase_after"))
 PY
 exit $EC

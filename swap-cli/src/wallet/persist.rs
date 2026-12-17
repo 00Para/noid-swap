@@ -170,14 +170,32 @@ impl SendRecord {
         }
     }
 
-    /// The last height a block can include this transaction at: `anchor_height + 144`.
+    /// The last height a block can include this transaction at:
+    /// `min(anchor_height + 144, b - 1)` when `next_auth_boundary(child_height)` is `Some(b)`.
     pub fn last_valid_height(&self) -> u64 {
-        self.anchor_height.saturating_add(params::B_EPOCH)
+        self.last_valid_height_with_boundaries(params::AUTH_BOUNDARIES)
     }
 
-    /// The tip from which everything the transaction could have done is final: `anchor_height + 144 + 18`.
+    /// Testable variant of [`Self::last_valid_height`] accepting an explicit
+    /// owner-authorization boundary list.
+    pub fn last_valid_height_with_boundaries(&self, boundaries: &[u64]) -> u64 {
+        let raw = self.anchor_height.saturating_add(params::B_EPOCH);
+        match params::next_auth_boundary_in(self.child_height, boundaries) {
+            Some(b) => raw.min(b.saturating_sub(1)),
+            None => raw,
+        }
+    }
+
+    /// The tip from which everything the transaction could have done is final: `last_valid_height + 18`.
     pub fn final_after_tip(&self) -> u64 {
-        self.last_valid_height().saturating_add(params::NOID_FINALITY_DEPTH)
+        self.final_after_tip_with_boundaries(params::AUTH_BOUNDARIES)
+    }
+
+    /// Testable variant of [`Self::final_after_tip`] accepting an explicit
+    /// owner-authorization boundary list.
+    pub fn final_after_tip_with_boundaries(&self, boundaries: &[u64]) -> u64 {
+        self.last_valid_height_with_boundaries(boundaries)
+            .saturating_add(params::NOID_FINALITY_DEPTH)
     }
 
     /// The wire bytes.
@@ -264,14 +282,29 @@ pub enum Next {
 /// The decision. `inputs_unspent` is whether EVERY recorded coin is still unspent now (the wallet's plain coins, or for a recovery the contract's
 /// instance); `stop` is why no new send may be made (an aborted file, a last funding height passed), if so.
 pub fn next_step(rec: &SendRecord, tip: u64, inputs_unspent: bool, stop: Option<String>) -> Next {
+    next_step_with_boundaries(rec, tip, inputs_unspent, stop, params::AUTH_BOUNDARIES)
+}
+
+/// Testable variant of [`next_step`] accepting an explicit owner-authorization boundary list.
+pub fn next_step_with_boundaries(
+    rec: &SendRecord,
+    tip: u64,
+    inputs_unspent: bool,
+    stop: Option<String>,
+    boundaries: &[u64],
+) -> Next {
     if inputs_unspent {
         if let Some(reason) = stop {
             return Next::Stop { reason };
         }
-        // The next child block is `tip + 1`; the anchor serves children up to `a + 144`.
-        return if tip.saturating_add(1) <= rec.last_valid_height() { Next::Resend } else { Next::Rebuild };
+        // The next child block is `tip + 1`; the record is valid up to `last_valid_height`.
+        return if tip.saturating_add(1) <= rec.last_valid_height_with_boundaries(boundaries) {
+            Next::Resend
+        } else {
+            Next::Rebuild
+        };
     }
-    let until = rec.final_after_tip();
+    let until = rec.final_after_tip_with_boundaries(boundaries);
     if tip < until {
         Next::Wait { until_tip: until }
     } else {

@@ -34,6 +34,8 @@ const { productionReason, programNetworkReason } = require("./production");
 const { boardRun: boardRunOf } = require("./board/runmode");
 const { STEP_OF, TERMINAL_ONLY } = require("./stepexec");
 const firststeps = require("./firststeps");
+const { readHandover } = require("./board/handoverfile");
+const takerOrigin = require("./board/taker-origin");
 const { readBobKeyAddress } = require("./invitation");
 const { decimalToInt, isMainnetProfile } = require("./swapform");
 const { feeBoundsFor } = require("./runsettings");
@@ -620,8 +622,10 @@ class ActionRunner {
     }
     return {
       lineMatchRequired: true,
+      // a v2 take: the record is the program's own check of the maker's signed bundle (taker-v2-program recordProgramCheck), and no statement about
+      // Alice's line is asked (there is no person to compare digits with)
       lineMatch: !!firststeps.lineMatchFor(dir, spend.role),
-      aliceCheckRequired: spend.kind === "lock_eth",
+      aliceCheckRequired: spend.kind === "lock_eth" && !(dir && takerOrigin.readOrigin(dir)),
       backupRequired,
       hasBackup,
       restored,
@@ -1141,7 +1145,7 @@ class ActionRunner {
         marker_acknowledged: !!(this.fundedMarkerInfo() || {}).acknowledged,
         blocked_by: this.fundedEvidence(run),
       },
-      audit: { file: this.audit.file ? path.basename(this.audit.file) : null, tail: this.safeAuditTail(), chain: this.audit.verify() },
+      audit: this.auditView(),
       now: Math.floor(nowMs / 1000),
     };
   }
@@ -1226,7 +1230,43 @@ class ActionRunner {
     const cl = firststeps.readCheckLine(dir);
     const role = this.curRole();
     const lm = cl && (role === "alice" || role === "bob") ? firststeps.lineMatchFor(dir, role) : null;
-    return { check_line: cl ? { hex: cl.hex, from: cl.from } : null, line_match: lm };
+    // a v2 take or Track 3 automatic encrypted handover: no digits to compare with a person; the page says the program verified the digest (by_program)
+    const take = !!(dir && takerOrigin.readOrigin(dir));
+    let autoHandover = false;
+    if (!take && dir && lm) {
+      try {
+        const hcPath = path.join(dir, "handover-checked.json");
+        const st = fs.lstatSync(hcPath);
+        if (st.isFile() && !st.isSymbolicLink() && st.size <= 16384) {
+          const hc = JSON.parse(fs.readFileSync(hcPath, "utf8"));
+          if (hc && hc.v === 1 && hc.chain_family === "evm" && hc.sig_verified === true && hc.check_line === lm.hex) {
+            autoHandover = true;
+          }
+        }
+      } catch {
+        /* not present */
+      }
+      if (!autoHandover && role === "bob") {
+        try {
+          const hb = readHandover(dir, "bob");
+          if (
+            hb &&
+            hb.exists &&
+            !hb.error &&
+            hb.value &&
+            hb.value.maker === true &&
+            hb.value.chain_family === "evm" &&
+            hb.value.join_matched &&
+            hb.value.join_matched.checkLine === lm.hex
+          ) {
+            autoHandover = true;
+          }
+        } catch {
+          /* not present */
+        }
+      }
+    }
+    return { check_line: cl ? { hex: cl.hex, from: cl.from } : null, line_match: lm, by_program: take || autoHandover };
   }
 
   /**
@@ -1240,6 +1280,7 @@ class ActionRunner {
     this.assertNotProduction("check-line");
     if (this.boardRun().on) throw Object.assign(new Error("A board run compares the full digest by itself."), { status: 409 });
     const dir = this.runFolder();
+    if (dir && takerOrigin.readOrigin(dir)) throw Object.assign(new Error("This swap came from an offer you took: the program checks the maker's signed bundle by itself; there are no digits to compare."), { status: 409 });
     const role = this.curRole();
     const cl = firststeps.readCheckLine(dir);
     if (!cl || (role !== "alice" && role !== "bob")) throw Object.assign(new Error("There is no check line yet."), { status: 409 });
@@ -1308,6 +1349,30 @@ class ActionRunner {
       }
     }
     return null;
+  }
+
+  /** Caches audit tail + chain verification by (size, mtimeMs, ctimeMs, ino) so 4 s polls do not re-read/re-hash an unchanged ui-audit.jsonl. */
+  auditView() {
+    const file = this.audit && this.audit.file ? this.audit.file : null;
+    const base = file ? path.basename(file) : null;
+    let key = null;
+    if (file) {
+      try {
+        const st = fs.statSync(file);
+        key = `${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.ino}`;
+      } catch {
+        key = null;
+      }
+    }
+    if (key !== null && this._auditViewCache && this._auditViewCache.key === key) {
+      const c = this._auditViewCache.value;
+      return { file: c.file, tail: c.tail.slice(), chain: c.chain && typeof c.chain === "object" ? { ...c.chain } : c.chain };
+    }
+    const tail = this.safeAuditTail();
+    const chain = this.audit.verify();
+    const value = { file: base, tail, chain };
+    this._auditViewCache = key === null ? null : { key, value };
+    return { file: value.file, tail: value.tail.slice(), chain: value.chain && typeof value.chain === "object" ? { ...value.chain } : value.chain };
   }
 
   safeAuditTail() {

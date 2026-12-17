@@ -962,22 +962,34 @@ fn decide_bob(
                         ),
                     };
                 }
-                RotationGuard::ProveNow => {
-                    let (fee, blockers) =
-                        noid_close_blockers(file, noid, now_unix, false, &mut dec.notes);
-                    if !blockers.is_empty() {
-                        dec.notes.extend(blockers.clone());
+                RotationGuard::ProveNow => match gates.auth_boundary_guard(call_height) {
+                    RotationGuard::WaitForBoundary { blocks } => {
+                        dec.notes.push(format!(
+                            "H-guard: {blocks} block(s) until Parano1d owner-authorization version boundary; waiting before proving (still OnTarget)"
+                        ));
                         dec.action = BtcAction::Wait {
-                            reason: format!("cannot claim NOID yet: {}", blockers.join("; ")),
-                        };
-                    } else {
-                        dec.action = BtcAction::ClaimNoid {
-                            call_height,
-                            fee_micronoid: fee,
-                            preimage: secret,
+                            reason: format!(
+                                "H-guard: wait {blocks} block(s) for owner-authorization version boundary before claiming NOID"
+                            ),
                         };
                     }
-                }
+                    RotationGuard::ProveNow => {
+                        let (fee, blockers) =
+                            noid_close_blockers(file, noid, now_unix, false, &mut dec.notes);
+                        if !blockers.is_empty() {
+                            dec.notes.extend(blockers.clone());
+                            dec.action = BtcAction::Wait {
+                                reason: format!("cannot claim NOID yet: {}", blockers.join("; ")),
+                            };
+                        } else {
+                            dec.action = BtcAction::ClaimNoid {
+                                call_height,
+                                fee_micronoid: fee,
+                                preimage: secret,
+                            };
+                        }
+                    }
+                },
             },
             ClaimHeight::LateButValid => {
                 dec.notes.push(format!(

@@ -271,7 +271,7 @@ async function createSwap(world, { index, side, asset, swapId = null, hCreate = 
     order_d: "12345678".repeat(4),
     quote_id: `eth-${asset.toLowerCase()}-${side}-t0-${sid.slice(0, 12)}`,
     chain: "eth",
-    network: "hardhat",
+    network: "rehearsal",
     asset,
     fill_noid_micro: NOID_FILL_STR,
     locked_quote_units: quoteUnitsFor(asset),
@@ -303,7 +303,7 @@ async function createSwap(world, { index, side, asset, swapId = null, hCreate = 
     return {
       index, side, asset, taker, tag, sid, prep, bobSwapFile,
       exec: { ...base, side: "sell-noid", role: "alice", phase: "checked", swap_file: prep.swap_file, bundle_file: prep.bundle_file, vault_path: world.vault.vaultPath, hashlock: prep.hashlock, contract_root: prep.contract_root },
-      bobSwap: { swap_id: sid, chain: "eth", network: "hardhat", asset, role: "bob", swap_file: bobSwapFile, swap_file_ready: true },
+      bobSwap: { swap_id: sid, chain: "eth", network: "rehearsal", asset, role: "bob", swap_file: bobSwapFile, swap_file_ready: true },
     };
   }
   const takerNoid = noidAddress(0x40 + (index % 0x20));
@@ -315,7 +315,7 @@ async function createSwap(world, { index, side, asset, swapId = null, hCreate = 
   return {
     index, side, asset, taker, tag, sid, prep, makerSwapFile,
     exec: { ...base, side: "buy-noid", role: "bob", phase: "created", swap_file: makerSwapFile, bundle_file: prep.bundle_file, vault_path: null, hashlock: prep.hashlock, contract_root: prep.contract_root },
-    aliceSwap: { swap_id: sid, chain: "eth", network: "hardhat", asset, role: "alice", swap_file: prep.swap_file, swap_file_ready: true },
+    aliceSwap: { swap_id: sid, chain: "eth", network: "rehearsal", asset, role: "alice", swap_file: prep.swap_file, swap_file_ready: true },
   };
 }
 
@@ -401,7 +401,7 @@ class BuyTakerBot {
     const { mock } = this.world;
     const before = mock.hintSnapshot();
     try {
-      const dry = await this.makerDry.claimNoid({ swap_id: this.swap.sid, chain: "eth", network: "hardhat", asset: this.swap.asset, role: "bob", swap_file: this.swap.makerSwapFile, swap_file_ready: true, reveal_tx_hash: null });
+      const dry = await this.makerDry.claimNoid({ swap_id: this.swap.sid, chain: "eth", network: "rehearsal", asset: this.swap.asset, role: "bob", swap_file: this.swap.makerSwapFile, swap_file_ready: true, reveal_tx_hash: null });
       if (dry && dry.plan && dry.plan.txid) this.plan = dry.plan;
     } catch {
       /* the engine does not offer claim_noid yet */

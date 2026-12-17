@@ -42,6 +42,7 @@ const OTHER_INCLUDED_FILES = Object.freeze([
   "alice.bundle.json",
   "eth-deploy-block.txt",
   "wallet-addresses.txt",
+  "taker-v2.json",
   "check-line.json",
   "line-match.json",
   "join-new-bob.out",

@@ -1338,3 +1338,102 @@ test("Track 4C: /api/sol/swaps/create wallet parity, /api/sol/swaps/noid-balance
   assert.equal(maybeRes.body.ok, false);
   assert.equal(maybeRes.body.maybeSent, true);
 });
+
+test("audit M9: sol-routes toErrorReply hides raw 500 errors behind fixed message and scrubs URLs/OS paths on 4xx", async (t) => {
+  let errToThrow = null;
+  const routes = createSolRoutes({
+    solOps: {
+      getCapabilities: () => {
+        if (errToThrow) throw errToThrow;
+        return { ok: true, swaps: [] };
+      },
+      scrubUrlCreds: solOps.scrubUrlCreds,
+    },
+    authToken: null,
+  });
+
+  const callGet = async () => {
+    let status = null;
+    let bodyText = "";
+    const res = {
+      writeHead: (s) => {
+        status = s;
+      },
+      end: (chunk) => {
+        bodyText += chunk || "";
+      },
+    };
+    await routes.handleGet({ method: "GET", headers: {} }, res, "/api/sol/state");
+    return { status, body: JSON.parse(bodyText), text: bodyText };
+  };
+
+  // 1. Unexpected internal error (no status) -> fixed safe 500
+  errToThrow = new Error("EACCES reading /Users/cash/secret/key.json at https://user:pw@rpc.internal.example/v2/APIKEY");
+  const r500 = await callGet();
+  assert.equal(r500.status, 500);
+  assert.equal(r500.body.ok, false);
+  assert.equal(r500.body.error, "the program could not answer this request");
+  assert.doesNotMatch(r500.text, /EACCES|\/Users\/cash|rpc\.internal\.example|APIKEY/);
+
+  // 2. Explicit 500 error -> fixed safe 500 (never raw e.message)
+  errToThrow = Object.assign(new Error("internal crash /private/var/tmp/secret"), { status: 500 });
+  const r500Explicit = await callGet();
+  assert.equal(r500Explicit.status, 500);
+  assert.equal(r500Explicit.body.error, "the program could not answer this request");
+  assert.doesNotMatch(r500Explicit.text, /internal crash|\/private\/var/);
+
+  // 3. 4xx error -> scrubs URLs (http/https/ws/wss) and local OS paths
+  errToThrow = Object.assign(
+    new Error("invalid swap at /Users/cash/wallet.json and C:\\Users\\bob\\swap.json via https://user:pw@rpc.example/k and wss://relay.example/s"),
+    { status: 400 },
+  );
+  const r400 = await callGet();
+  assert.equal(r400.status, 400);
+  assert.equal(r400.body.ok, false);
+  assert.doesNotMatch(r400.body.error, /\/Users\/cash|C:\\Users\\bob|rpc\.example|relay\.example|user:pw/);
+  assert.match(r400.body.error, /\[redacted-path\]/);
+  assert.match(r400.body.error, /\[redacted-url\]/);
+
+  // 4. M9 final sign-off: /api/sol/swaps/deposit-plan returns fixed SAFE_INTERNAL_ERROR on >=500 and scrubs URLs/OS paths on 4xx
+  let planResp = null;
+  const dpRoutes = createSolRoutes({
+    solOps: {
+      runSolDepositPlan: async () => planResp,
+      scrubUrlCreds: solOps.scrubUrlCreds,
+    },
+    authToken: null,
+  });
+  const callDp = async () => {
+    let status = null;
+    let bodyText = "";
+    const req = { method: "POST", headers: { "content-type": "application/json" } };
+    const res = {
+      writeHead: (s) => {
+        status = s;
+      },
+      end: (chunk) => {
+        bodyText += chunk || "";
+      },
+    };
+    await dpRoutes.handlePost(req, res, "/api/sol/swaps/deposit-plan", { id: "bob1" });
+    return { status, body: JSON.parse(bodyText), text: bodyText };
+  };
+  planResp = { ok: false, status: 500, error: "ENOENT /Users/cash/secret/key.json https://u:p@rpc.priv.example/k" };
+  const dp500 = await callDp();
+  assert.equal(dp500.status, 500);
+  assert.equal(dp500.body.error, "the program could not answer this request");
+  assert.doesNotMatch(dp500.text, /ENOENT|\/Users\/cash|rpc\.priv\.example/);
+
+  planResp = { ok: false, code: "TIMEOUT", error: "timed out at https://u:p@rpc.priv.example/k reading /Users/cash/k.json" };
+  const dp504 = await callDp();
+  assert.equal(dp504.status, 504);
+  assert.equal(dp504.body.error, "the program could not answer this request");
+  assert.doesNotMatch(dp504.text, /\/Users\/cash|rpc\.priv\.example/);
+
+  planResp = { ok: false, status: 400, error: "bad swap at /Users/cash/swaps/bob1.json via https://u:p@rpc.priv.example/k" };
+  const dp400 = await callDp();
+  assert.equal(dp400.status, 400);
+  assert.doesNotMatch(dp400.body.error, /\/Users\/cash|rpc\.priv\.example|u:p/);
+  assert.match(dp400.body.error, /\[redacted-path\]/);
+  assert.match(dp400.body.error, /\[redacted-url\]/);
+});

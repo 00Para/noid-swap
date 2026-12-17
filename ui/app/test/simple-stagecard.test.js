@@ -897,3 +897,215 @@ test("N3: an approval that lapsed in flight is not marked done in the progress l
   assert.equal(li.className, "todo");
   assert.equal(nowStage(page), "Swap");
 });
+
+test("Deposit & Waiting polish: deduplicates 'Waiting for:', humanizes latched tick message, and shows calm 'Send within ~XX min' countdown for both Alice and Bob", async () => {
+  // (a) Deduplicate "Waiting for: Waiting for..." on card and Details
+  const dup = await openSwap(F.SWAP_A, (r) =>
+    cardPayload(r, {
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice", { waiting_reason: "Waiting for your deposit to be seen" }), bob: null },
+      status: status("alice", { covered: false }),
+    })
+  );
+  assert.doesNotMatch(card(dup), /Waiting for:\s*Waiting for/i);
+  assert.match(card(dup), /Waiting for your deposit to be seen\./);
+  assert.doesNotMatch(squash(dup.text("next-action")), /Waiting for:\s*Waiting for/i);
+
+  // (b) Defensively humanize "started on the tick now on disk"
+  const latched = await openSwap(F.SWAP_A, (r) =>
+    cardPayload(r, {
+      phase: "funding_submitted",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice", { waiting_reason: "This spend was started on the tick now on disk. Wait for the next tick before doing anything with it again." }), bob: null },
+      status: status("alice"),
+    })
+  );
+  assert.doesNotMatch(card(latched), /started on the tick now on disk/i);
+  assert.match(card(latched), /Transaction sent — waiting for confirmation on the chain\./);
+
+  // (c) Calm "Send within ~XX min" pill for Alice (>5 min calm, <=5 min amber) and Bob (both deposit_margin and tick note fallback)
+  const aliceCalm = await openSwap(F.SWAP_A, (r) =>
+    cardPayload(r, {
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice", { deposit_margin: { seconds: 1500, level: "quiet", over: false, until: NOW + 1500 } }), bob: null },
+      status: status("alice", { covered: false }),
+    })
+  );
+  const alicePill = aliceCalm.byId("pg-card").all((n) => n.className.includes("deposit-timer"))[0];
+  assert.ok(alicePill && alicePill.className.includes("is-calm"), "Alice > 5 min is calm");
+  assert.match(squash(textOf(alicePill)), /Send within ~25 min/);
+
+  const bobCalm = await openSwap(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "funding_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: null, bob: ON("bob", { deposit_margin: { seconds: 900, level: "quiet", over: false, until: NOW + 900 } }) },
+      status: status("bob", { covered: false }),
+    })
+  );
+  const bobPill = bobCalm.byId("pg-card").all((n) => n.className.includes("deposit-timer"))[0];
+  assert.ok(bobPill && bobPill.className.includes("is-calm"), "Bob > 5 min is calm");
+  assert.match(squash(textOf(bobPill)), /Send within ~15 min/);
+
+  const bobShort = await openSwap(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "funding_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: null, bob: ON("bob", { deposit_margin: { seconds: 180, level: "short", over: false, until: NOW + 180 } }) },
+      status: status("bob", { covered: false }),
+    })
+  );
+  const bobShortPill = bobShort.byId("pg-card").all((n) => n.className.includes("deposit-timer"))[0];
+  assert.ok(bobShortPill && bobShortPill.className.includes("is-short"), "Bob <= 5 min is amber short");
+  assert.match(squash(textOf(bobShortPill)), /Send within ~3 min/);
+
+  const bobFallback = await openSwap(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "funding_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: null, bob: ON("bob") },
+      status: status("bob", { covered: false }),
+      tick: { notes: ["lock margin: 45 blocks to the last lock height"] },
+    })
+  );
+  const bobFbPill = bobFallback.byId("pg-card").all((n) => n.className.includes("deposit-timer"))[0];
+  assert.ok(bobFbPill && bobFbPill.className.includes("is-calm"), "Bob tick note fallback renders calm pill");
+  assert.match(squash(textOf(bobFbPill)), /Send within ~15 min/);
+});
+
+test("M10 & H3: unstarted abort has zero green milestones, pre-reveal refund does NOT mark Finalize & Reveal green, and claim_submitted past claim_target triggers needs-a-look", async () => {
+  // (a) Unstarted abort: stage=-1, unstarted=true -> ZERO green ✓ (.is-done) milestones, step 1 is stopped
+  const unstarted = await openSwap(F.SWAP_A, (r) =>
+    cardPayload(r, {
+      phase: "created",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice"), bob: null },
+      run: { program: { swap: null, own_noid: OWN_NOID, unstarted: { ended: true, holds: "nothing" } } },
+    })
+  );
+  assert.equal(head(unstarted), "This swap ended before it started");
+  const unSteps = unstarted.byId("pg-card").querySelectorAll(".sc-step");
+  assert.equal(unSteps.length, 4);
+  assert.equal(unSteps.filter((s) => s.className.split(/\s+/).includes("is-done")).length, 0, "unstarted abort must have zero green ✓ milestones");
+  assert.ok(unSteps[0].className.split(/\s+/).includes("is-stopped"), "step 1 is marked stopped on unstarted abort");
+  assert.ok(unSteps.slice(1).every((s) => s.className.split(/\s+/).includes("is-todo")), "steps 2..4 remain upcoming");
+
+  // (b) Completed Alice refunded (empty coins_at_contract, v.picture === null): 1. Setup & Verify ✓, 2. Fund & Lock ✓, 3. Finalize & Reveal ×
+  const aliceRef = await openSwap(F.SWAP_A, (r) => {
+    const p = cardPayload(r, {
+      phase: "refunded",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice"), bob: null },
+      status: status("alice"),
+      tick: { noid: { instance: null, instances: [], instance_count: 0 } },
+    });
+    return p;
+  });
+  const aPlan = aliceRef.window.NoidStage.plan({
+    payload: cardPayload("alice", {
+      phase: "refunded",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice"), bob: null },
+      status: status("alice"),
+      tick: { noid: { instance: null, instances: [], instance_count: 0 } },
+    }),
+    role: "alice",
+    view: aliceRef.window.NoidView.buildView({
+      role: "alice",
+      now: NOW,
+      tick: mkTick({ phase: "refunded", noid: { instance: null, instances: [], instance_count: 0 } }),
+      tick_mtime: NOW - 3,
+      terms: { ...TERMS, amount_micronoid: 5000000 },
+      program: true,
+    }),
+    now: NOW,
+  });
+  assert.equal(aPlan.view.picture, null, "viewmodel picture is null on terminal refunded phase");
+  assert.equal(aPlan.view.coins_at_contract.instances.length, 0, "coins_at_contract is empty after completed refund");
+  const aSteps = aliceRef.byId("pg-card").querySelectorAll(".sc-step");
+  assert.ok(aSteps[0].className.split(/\s+/).includes("is-done"), "Alice refunded marks 1. Setup & Verify ✓");
+  assert.ok(aSteps[1].className.split(/\s+/).includes("is-done"), "Alice refunded marks 2. Fund & Lock ✓");
+  assert.ok(aSteps[2].className.split(/\s+/).includes("is-stopped"), "Alice refunded stops at 3. Finalize & Reveal ×");
+  assert.equal(aSteps[2].className.split(/\s+/).includes("is-done"), false, "Alice pre-reveal refund never marks 3. Finalize & Reveal done");
+  assert.ok(aSteps[3].className.split(/\s+/).includes("is-todo"), "Alice refunded leaves 4. Claim & Sweep upcoming");
+
+  // (c) Completed pre-reveal Bob refunded (empty coins_at_contract, v.picture === null): 1. Setup & Verify ✓, 2. Fund & Lock ✓, 3. Finalize & Reveal ×
+  const bobRef = await openSwap(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "refunded",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: BOB_ON,
+      status: status("bob"),
+      tick: { noid: { instance: null, instances: [], instance_count: 0 }, lock: mkLock({ refunded: true }) },
+    })
+  );
+  const bSteps = bobRef.byId("pg-card").querySelectorAll(".sc-step");
+  assert.ok(bSteps[0].className.split(/\s+/).includes("is-done"), "Bob refunded marks 1. Setup & Verify ✓");
+  assert.ok(bSteps[1].className.split(/\s+/).includes("is-done"), "Bob refunded marks 2. Fund & Lock ✓");
+  assert.equal(bSteps[2].className.split(/\s+/).includes("is-done"), false, "Bob pre-reveal refund never marks 3. Finalize & Reveal done");
+  assert.ok(bSteps[2].className.split(/\s+/).includes("is-stopped"), "Bob pre-reveal refund stops at 3. Finalize & Reveal ×");
+  assert.ok(bSteps[3].className.split(/\s+/).includes("is-todo"), "Bob refunded leaves 4. Claim & Sweep upcoming");
+
+  // (c) H3 stagecard: Bob in claim_submitted past claim_target triggers "Something needs a look" instead of calm waiting
+  const lateClaimSub = await openSwap(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "claim_submitted",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: BOB_ON,
+      status: status("bob"),
+      tick: {
+        tip: TERMS.deadline_height - 2,
+        lock: mkLock({ claimed: true }),
+        eth: { claimed: { lock_id: "0x1", preimage: "0x" + "5e".repeat(32) } },
+      },
+    })
+  );
+  assert.equal(head(lateClaimSub), "Collecting your NOID");
+  assert.match(card(lateClaimSub), /The time to claim the NOID is nearly over\./);
+  assert.match(card(lateClaimSub), /Deadline passed/);
+  assert.equal(detailsOpen(lateClaimSub), true);
+
+  // (d) M10 regression: Bob pre-lock aborted with Alice's NOID still at the contract renders 1 ✓ · 2 × (NEVER 2 ✓)
+  const bobPreLockAbort = await openSwap(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "aborted",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: BOB_ON,
+      status: status("bob"),
+      tick: {
+        noid: {
+          instance: { commitment: "11".repeat(32), amount_micronoid: 5000000, height: 100 },
+          instances: [{ commitment: "11".repeat(32), amount_micronoid: 5000000, height: 100 }],
+          instance_count: 1,
+        },
+        eth: { lock: null, locks: [] },
+      },
+    })
+  );
+  assert.equal(head(bobPreLockAbort), "This swap did not start");
+  assert.match(card(bobPreLockAbort), /Nothing was locked/);
+  const bobAbortSteps = bobPreLockAbort.byId("pg-card").querySelectorAll(".sc-step");
+  assert.equal(bobAbortSteps.length, 4);
+  assert.ok(bobAbortSteps[0].className.split(/\s+/).includes("is-done"), "Bob pre-lock abort marks 1. Setup & Verify ✓");
+  assert.ok(bobAbortSteps[1].className.split(/\s+/).includes("is-stopped"), "Bob pre-lock abort stops at 2. Fund & Lock ×");
+  assert.equal(bobAbortSteps[1].className.split(/\s+/).includes("is-done"), false, "Bob pre-lock abort must NEVER mark 2. Fund & Lock ✓ even with Alice NOID at contract");
+  assert.ok(bobAbortSteps[2].className.split(/\s+/).includes("is-todo"), "step 3 stays upcoming");
+  assert.ok(bobAbortSteps[3].className.split(/\s+/).includes("is-todo"), "step 4 stays upcoming");
+
+  // (e) M10: AlicePhase::Lost routes cleanly to look() (m.kind = "look", m.stage = -1)
+  const lostPlan = bobPreLockAbort.window.NoidStage.plan({
+    payload: cardPayload("alice", { phase: "lost", line_match: { hex: HEX, at: NOW }, autopilot: { alice: ON("alice"), bob: null }, status: status("alice") }),
+    role: "alice",
+    view: bobPreLockAbort.window.NoidView.buildView({
+      role: "alice",
+      now: NOW,
+      tick: mkTick({ phase: "lost" }),
+      tick_mtime: NOW - 3,
+      terms: { ...TERMS, amount_micronoid: 5000000 },
+      program: true,
+    }),
+    now: NOW,
+  });
+  assert.equal(lostPlan.kind, "look");
+  assert.equal(lostPlan.stage, -1);
+});

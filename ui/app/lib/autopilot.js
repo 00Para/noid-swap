@@ -36,6 +36,7 @@ const { TOOL_KEYS, stepCodeHash } = require("./toolhash");
 const { ALL_SPENDS: SPEND_TABLE, factsReady, expectedAmount, typedMatches, sweepReady, revealMaybePending, ENDED_PHASES, LINE_MATCH_MISSING, TICK_FRESH_S } = require("./gate");
 const E = require("./enginetext");
 const FS = require("./firststeps");
+const takerOrigin = require("./board/taker-origin");
 const { producerScreen, SHARE_UNKNOWN_SENTENCE } = require("./producerscreen");
 const { lateK } = require("./launchfacts");
 const { readRestoredMarker, writeRestoredMarker } = require("./restore");
@@ -107,8 +108,11 @@ const requiredStatements = (role, wallet = false, board = false, program = false
   const rawAsset = opts && typeof opts.asset === "string" ? opts.asset.trim().toUpperCase() : "ETH";
   const isErc20 = rawAsset === "USDT" || rawAsset === "USDC";
   let list;
+  // a v2 take (opts.take): the program itself checked the joined bundle against the one the maker signed for the offer (lib/board/taker-v2-program.js
+  // recordProgramCheck): there is no person on the other side to compare digits with, so Bob is not asked to say he did
+  const aliceCheck = opts && opts.take === true ? [] : ["alice_check_matches"];
   if (role === "bob" && mainnet && program && wallet && !board && coinsIn) {
-    list = ["stay_on", "no_manual_steps", "alice_check_matches", "producer_share_ack"];
+    list = ["stay_on", "no_manual_steps", ...aliceCheck, "producer_share_ack"];
   } else if (role === "alice") {
     list = wallet
       ? board
@@ -116,7 +120,7 @@ const requiredStatements = (role, wallet = false, board = false, program = false
         : ["stay_on", "no_manual_steps", "bob_check_matches"]
       : ["stay_on", "no_manual_steps", "no_pending_funding", "bob_check_matches"];
   } else if (program && wallet && !board) {
-    list = ["stay_on", "no_manual_steps", "alice_check_matches"];
+    list = ["stay_on", "no_manual_steps", ...aliceCheck];
   } else {
     list = ["stay_on", "no_manual_steps"];
   }
@@ -232,7 +236,7 @@ class Autopilot {
     this.holdMark = new Map(); // spend id -> the tick (its own clock) a wallet helper said "nothing to send now" on: tried again only for a newer tick
     this.startedOn = new Map(); // spend id -> the tick the last automatic start of it ran on
     this.recordMark = 0; // the last time the recovery close's recording was started
-    this.claimWatch = { loaded: false, first_tip: null, late: null }; // the late-claim watch (Bob, program mode; reads only): the tip of the first tick that showed `secret_seen`, and the alarm once the claim is late
+    this.claimWatch = { loaded: false, first_tip: null, first_seen_at: null, late: null }; // the late-claim watch (Bob, program mode; reads only): the tip and wall time of the first fresh tick that showed `secret_seen` or `claim_submitted`, and the alarm once the claim is late
     this.restoreSelftest = { running: false, attempted: false, failed: null, usedTick: null, retried: false }; // Bob's client R self-test on restore
     this.lastHeartbeat = new Map(); // role -> ms of last last_alive_at persistence
     this.stepping = false;
@@ -243,6 +247,12 @@ class Autopilot {
   // ------------------------------------------------------------------ the approval file
   runDir() {
     return this.actions.runFolder();
+  }
+
+  /** A swap folder made by a v2 take (its origin file): the program checks the maker's bundle itself (see requiredStatements). */
+  takeRun() {
+    const dir = this.runDir();
+    return !!(dir && takerOrigin.readOrigin(dir));
   }
 
   /** `{exists, value, error}`: the approval file of a role as it is on disk now. */
@@ -894,7 +904,7 @@ class Autopilot {
     if (!typedMatches(spend, run.terms, typed)) this.refuse(role, 422, "typed", `The typed amount does not match (type ${exp.text}).`);
     const asset = this.assetOf(run);
     const profile = this.profileOf(run);
-    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset, remoteNoid: this.remoteNoidRun() });
+    const reqStmts = requiredStatements(role, wallet, board, program, mainnet, { coinsIn, restored: !!restored, asset, remoteNoid: this.remoteNoidRun(), take: this.takeRun() });
     const missing = reqStmts.filter((k) => statements[k] !== true);
     if (missing.length) {
       this.note(role, "refused: statements");
@@ -1075,28 +1085,37 @@ class Autopilot {
     }
   }
 
-  /** The first tip of the claim watch from the audit log (after a restart): the last "claim watch: secret seen at N" note that no "claim watch: cleared" note follows. */
+  /** The first tip (and wall timestamp) of the claim watch from the audit log (after a restart): the last "claim watch: secret seen|claim submitted at N" note that no "claim watch: cleared" note follows. */
   rebuildClaimWatch() {
     let first = null;
+    let firstSeenAt = null;
     try {
       for (const r of this.actions.audit.all()) {
         if (r.action !== "autopilot" || r.phase !== "note" || r.role !== "bob") continue;
-        const m = /^claim watch: secret seen at ([0-9]{1,12})$/.exec(String(r.result || ""));
-        if (m) first = Number(m[1]);
-        else if (r.result === CLAIM_WATCH_CLEARED) first = null;
+        const m = /^claim watch: (?:secret seen|claim submitted) at ([0-9]{1,12})$/.exec(String(r.result || ""));
+        if (m) {
+          first = Number(m[1]);
+          const parsed = typeof r.t === "string" ? Date.parse(r.t) : NaN;
+          firstSeenAt = Number.isFinite(parsed) ? Math.floor(parsed / 1000) : null;
+        } else if (r.result === CLAIM_WATCH_CLEARED) {
+          first = null;
+          firstSeenAt = null;
+        }
       }
     } catch {
       first = null;
+      firstSeenAt = null;
     }
     this.claimWatch.first_tip = first;
+    this.claimWatch.first_seen_at = firstSeenAt;
     this.claimWatch.loaded = true;
   }
 
   /**
-   * Bob's late-claim watch (program mode). It reads only: it records the Parano1d tip of the first fresh tick that shows `secret_seen` (an audit note), and while the phase is
-   * `secret_seen` or `claim_submitted` and the tip is K blocks (lib/launchfacts lateK) past that, it holds `late_claim` for the page and for the "needs you" count. It clears at any other phase.
-   * A stale tick does not count: no new tip is taken from an old reading (an alarm already raised stays until the phase moves on). It works with or without an approval, never calls a
-   * step or a spend, and changes nothing about when the claim is proved or sent.
+   * Bob's late-claim watch (program mode). It reads only: it records the Parano1d tip and wall time of the first fresh tick that shows `secret_seen` or `claim_submitted` (an audit note),
+   * and while the phase is `secret_seen` or `claim_submitted` and the elapsed blocks (or 30 s/block wall-clock fallback when stalled/stale) reach K blocks (lib/launchfacts lateK), it holds
+   * `late_claim` for the page and for the "needs you" count. It clears at any other phase. A stale tick never starts a watch or clears an already-raised alarm, and once a watch is active
+   * wall-clock fallback still fires if the NOID node stalls or goes offline. It works with or without an approval, never calls a step or a spend, and changes nothing about when the claim is proved or sent.
    */
   watchLateClaim(run, nowMs) {
     if (!this.programMode() || this.roleBlockedFor("bob")) return;
@@ -1106,24 +1125,53 @@ class Autopilot {
     const phase = tick && typeof tick.phase_after === "string" ? tick.phase_after : null;
     if (phase === null) return; // nothing is known: nothing is recorded and nothing is cleared
     if (phase !== "secret_seen" && phase !== "claim_submitted") {
-      if (cw.first_tip !== null) this.note("bob", CLAIM_WATCH_CLEARED, `phase ${phase}`);
+      if (cw.first_tip !== null || cw.first_seen_at !== null) this.note("bob", CLAIM_WATCH_CLEARED, `phase ${phase}`);
       cw.first_tip = null;
+      cw.first_seen_at = null;
       cw.late = null;
       return;
     }
+    const nowS = Math.floor(nowMs / 1000);
     const tip = tick.noid && Number.isSafeInteger(tick.noid.tip) ? tick.noid.tip : null;
-    const age = typeof tick.now === "number" ? Math.floor(nowMs / 1000) - tick.now : null;
+    const age = typeof tick.now === "number" ? nowS - tick.now : null;
     const fresh = tip !== null && age !== null && Math.abs(age) <= TICK_FRESH_S;
-    if (!fresh) return;
-    if (cw.first_tip === null && phase === "secret_seen") {
-      cw.first_tip = tip;
-      this.note("bob", `claim watch: secret seen at ${tip}`);
+    if (fresh) {
+      if (cw.first_tip === null) {
+        cw.first_tip = tip;
+        this.note("bob", `claim watch: ${phase === "claim_submitted" ? "claim submitted" : "secret seen"} at ${tip}`);
+      }
+      if (cw.first_seen_at === null) cw.first_seen_at = nowS;
     }
-    if (cw.first_tip === null) return;
+    if (cw.first_tip === null && cw.first_seen_at === null) return;
     const k = lateK(this.claimProfile());
     if (k === null) return;
-    const blocks = tip - cw.first_tip;
-    cw.late = blocks >= k ? { phase, blocks, first_tip: cw.first_tip } : null;
+    const blockDelta = fresh && tip !== null && cw.first_tip !== null ? Math.max(0, tip - cw.first_tip) : 0;
+    const wallBlocks = cw.first_seen_at !== null && nowS > cw.first_seen_at ? Math.floor((nowS - cw.first_seen_at) / 30) : 0;
+    const effectiveBlocks = !fresh ? wallBlocks : Math.max(blockDelta, wallBlocks);
+    // STRICT SAFETY INVARIANT: never delay when claim_noid has NOT been sent yet (`secret_seen`), when no real
+    // chain-observed pending claim signal exists on `tick.noid`, when the tick is stale, when an alarm/alert
+    // is active, when the alarm was already raised, or when the deadline is close. Only when the claim is already sent
+    // and genuinely pending on-chain with plenty of deadline room do we allow `max(k * 2, 10)` blocks before escalating.
+    const hasPendingSignal = Boolean(
+      tick &&
+        tick.noid &&
+        ((Array.isArray(tick.noid.pending_calls) && tick.noid.pending_calls.length > 0) || tick.noid.tracked_tx_pending === true),
+    );
+    const hasEngineAlarm = !!(E.alarmText(tick) || E.alertText(tick));
+    const rawD =
+      (run && run.terms && (run.terms.deadline_height ?? run.terms.d)) ??
+      (tick.noid && (tick.noid.deadline_height ?? tick.noid.d)) ??
+      null;
+    const d = Number.isSafeInteger(rawD) ? rawD : null;
+    const plentyOfRoom = fresh && (d === null || (tip !== null && d - tip > Math.max(k * 4, 25)));
+    const claimPending = fresh && phase === "claim_submitted" && hasPendingSignal && plentyOfRoom && !hasEngineAlarm && !cw.late;
+    const threshold = claimPending ? Math.max(k * 2, 10) : k;
+    if (effectiveBlocks >= threshold) {
+      if (!fresh && cw.late && effectiveBlocks <= cw.late.blocks) return;
+      cw.late = { phase, blocks: effectiveBlocks, first_tip: cw.first_tip };
+    } else if (fresh) {
+      cw.late = null;
+    }
   }
 
   /** The late-claim alarm (`{ phase, blocks, first_tip }`) or null. */
@@ -1403,6 +1451,24 @@ class Autopilot {
         const coinsIn = run ? this.coinsInAhead(role, run) : true;
         const restored = this.restoredInfo();
         const roleTick = run && run.roles && run.roles[role] ? run.roles[role].tick || null : null;
+        const rolePhase = roleTick && typeof roleTick.phase_after === "string" ? roleTick.phase_after : null;
+        const roleFunded = !!(this.actions && typeof this.actions.fundedMarker === "function" && (this.actions.fundedMarker() || (typeof this.actions.walletMarker === "function" && this.actions.walletMarker("wallet-funded.marker"))));
+        const roleLockedOrFunded = !!(
+          (this.actions && typeof this.actions.latchOf === "function" && this.actions.latchOf(role === "alice" ? "send-fund" : "send-lock")) ||
+          (role === "alice" && roleFunded)
+        );
+        let depositMarginView = null;
+        if (roleTick && !roleLockedOrFunded && (!rolePhase || FS.lineConfirmable(role, rolePhase, roleFunded))) {
+          const dm = this.depositMargin(role, roleTick, nowMs);
+          if (dm && (dm.seconds !== null || dm.over || dm.note)) {
+            depositMarginView = {
+              seconds: dm.seconds,
+              level: dm.level === "warn" ? "short" : dm.level,
+              over: !!dm.over,
+              until: typeof dm.seconds === "number" && typeof dm.tickNow === "number" ? dm.tickNow + dm.seconds : null,
+            };
+          }
+        }
         const tickActReason = roleTick && roleTick.action && typeof roleTick.action.reason === "string" ? roleTick.action.reason : "";
         const restoreResidual = !!(
           role === "alice" &&
@@ -1432,11 +1498,12 @@ class Autopilot {
           ...(this.programMode() ? { version_changed: !!ap.version_changed, downtime_expired: !!ap.downtime_expired, backup_suggested: backupSuggested, why: ap.in_force ? null : ap.why || null } : {}),
           doing: ap.in_force ? st.doing : null,
           waiting_reason: ap.in_force ? st.waiting_reason : null,
+          deposit_margin: depositMarginView,
           finished_notes: ap.in_force ? this.finishedNotes(role, run) : [],
           needs_you: ap.exists || this.needs[role].length ? this.needViews(role, !!ap.in_force) : [],
           funding_statements_valid_until: role === "alice" && !wallet && this.fundingStatementsValid(nowMs) ? Math.floor((this.fundingStatements.at_ms + FUNDING_WINDOW_MS) / 1000) : null,
           expected_typed: exp ? exp.text : null,
-          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run), remoteNoid: this.remoteNoidRun() }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.profileOf(run) }) })),
+          statements: requiredStatements(role, wallet, wallet && this.actions.boardRun().on === true, this.programMode(), this.mainnetSettings() !== null, { coinsIn, restored: !!restored, asset: this.assetOf(run), remoteNoid: this.remoteNoidRun(), take: this.takeRun() }).map((id) => ({ id, text: statementText(id, id === "producer_share_ack" && run ? shareOf(this.bobScreen(run, nowMs)) : null, { asset: this.assetOf(run), profile: this.profileOf(run) }) })),
           ...(role === "bob" && this.programMode() ? { late_claim: this.lateClaim() } : {}),
           ...(role === "bob" && this.mainnetSettings() !== null && run ? { producer_screen: (({ ok, why, share_text, known, level, warning }) => ({ ok, why: why || null, share_text: share_text || null, known: known === true, level: level || null, warning: warning || null }))(this.bobScreen(run, nowMs)) } : {}),
           // a restored copy whose own coins are already in: the page asks for no deposit (rehearsal F4); false for every swap that was not restored
@@ -1730,7 +1797,7 @@ class Autopilot {
         return false;
       }
       st.doing = `waiting: ${spend.label}`;
-      st.waiting_reason = fr.reasons[0].text;
+      st.waiting_reason = fr.reasons[0].code === "latched" ? "Transaction sent — waiting for confirmation on the chain." : fr.reasons[0].text;
       return false;
     }
     // a wallet helper that said "nothing to send now" (the tool's hold or done) is asked again only for a newer tick

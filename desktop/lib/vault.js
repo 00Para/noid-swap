@@ -791,6 +791,14 @@ function createVault(deps) {
       };
     },
     /**
+     * The in-app liquidity provider's keys (v0.8.0): derive.makerSecrets(S) = { eth, sol, btc, nostr, vaultPass }, five fresh 32-byte buffers that
+     * the caller (desktop/lib/makercontrol.js) pipes to the maker-host child on its stdin and zero-fills. S itself is zeroed here as always.
+     * Throws VaultError when the vault is locked.
+     */
+    makerSecrets() {
+      return withSecret((S) => derive.makerSecrets(S));
+    },
+    /**
      * Sealer for a per-swap backup file (label "swap-backup", run id R, fixed AAD fileName "swap-backup" so a renamed copy still opens).
      * Throws VaultError when the vault is locked; open() throws SealedError on tag/shape failure.
      */

@@ -44,7 +44,10 @@ const CORE_ETH_PROFILES = Object.freeze(["sepolia", "rehearsal", "production"]);
 const EXTRA_ETH_PROFILES = Object.freeze(Object.keys(PROFILES).filter((k) => !CORE_ETH_PROFILES.includes(k)));
 // What each mainnet endpoint sees (shown beside the setting): this machine's IP address, the swap key's address, the contract, the lock id, the timing and, at the sweep, the payout address.
 const PRODUCTION_ETH_RPC = "https://ethereum-rpc.publicnode.com";
-const PRODUCTION_ETH_RPC2 = "https://rpc.mevblocker.io";
+const PRODUCTION_ETH_RPC2 = "https://mainnet.gateway.tenderly.co";
+const LEGACY_PRODUCTION_ETH_RPCS = Object.freeze([
+  Object.freeze({ rpc: "https://ethereum-rpc.publicnode.com", rpc2: "https://rpc.mevblocker.io" }),
+]);
 // Empirically live-verified distinct zero-key public HTTPS RPC pairs for the 5 deployed Multi-EVM mainnets
 // (verified eth_chainId + latest + finalized + eth_getCode + eth_getLogs 1,000-5,000 blocks).
 const EXTRA_ETH_MAINNET_RPCS = Object.freeze({
@@ -106,7 +109,7 @@ function defaults() {
     noid_remote_rpc2: null,
     noid_remote_ack: false,
     eth: {
-      sepolia: { rpc: "https://ethereum-sepolia-rpc.publicnode.com", rpc2: null },
+      sepolia: { rpc: "https://ethereum-sepolia-rpc.publicnode.com", rpc2: "https://rpc.sepolia.ethpandaops.io" },
       rehearsal: { rpc: "http://127.0.0.1:8545", rpc2: null },
       // Ethereum mainnet (decision D4): two public endpoints from two operators, so the second-node rule holds without a single-node switch
       production: { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 },
@@ -123,6 +126,7 @@ function defaults() {
     board: { relays: [], lead_blocks: 60, fund_k: null, reserve_wei: null, allow_public: false, allow_local_test: false, min_pow_bits: 0, profile: "sepolia", contract_version: "1", pinned_htlc: {} },
     update_check: "ask",
     limits_read_version: null,
+    show_test_networks: false,
   };
 }
 
@@ -217,8 +221,8 @@ function validate(o) {
     if (!(k in errs)) errs[k] = why;
   };
   if (!plain(o)) return { "": "the settings are not an object" };
-  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "noid_mode", "noid_remote_rpc", "noid_remote_rpc2", "noid_remote_ack", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version"];
-  const optional = new Set(["sol_payout"]);
+  const allowed = ["v", "noid_rpc", "noid_rpc2", "noid_rpc2_remote", "noid_mode", "noid_remote_rpc", "noid_remote_rpc2", "noid_remote_ack", "eth", "eth_rpc2_remote", "rpc_timeout_s", "alert_url", "noid_payout", "eth_payout", "eth_payout_profile", "sol_payout", "bob_noid", "board", "update_check", "limits_read_version", "show_test_networks"];
+  const optional = new Set(["sol_payout", "show_test_networks"]);
   for (const k of Object.keys(o)) if (!allowed.includes(k)) bad(k, "not a setting of this version");
   for (const k of allowed) if (!optional.has(k) && !Object.prototype.hasOwnProperty.call(o, k)) bad(k, "missing");
   if (Object.keys(errs).length) return errs;
@@ -296,6 +300,8 @@ function validate(o) {
   // R6: the program version whose "Limits and risks" card the person has read (page sequencing only: nothing checks it)
   if (o.limits_read_version !== null && (typeof o.limits_read_version !== "string" || !/^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$/.test(o.limits_read_version))) bad("limits_read_version", "a version like 0.1.5, or null");
   if (!UPDATE_CHECK.includes(o.update_check)) bad("update_check", `one of ${UPDATE_CHECK.join(", ")}`);
+  // v0.8.0 soak decision D4: the release shows mainnet only unless the person turns the test networks on (Settings, Advanced)
+  if (Object.prototype.hasOwnProperty.call(o, "show_test_networks") && typeof o.show_test_networks !== "boolean") bad("show_test_networks", "true or false");
   const b = o.board;
   if (!plain(b)) bad("board", "an object");
   else {
@@ -334,6 +340,14 @@ function parseValid(text) {
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "noid_remote_rpc2")) o.noid_remote_rpc2 = null;
   if (plain(o) && !Object.prototype.hasOwnProperty.call(o, "noid_remote_ack")) o.noid_remote_ack = false;
   if (plain(o) && plain(o.eth) && !Object.prototype.hasOwnProperty.call(o.eth, "production")) o.eth.production = { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 };
+  else if (
+    plain(o) &&
+    plain(o.eth) &&
+    plain(o.eth.production) &&
+    LEGACY_PRODUCTION_ETH_RPCS.some((pair) => o.eth.production.rpc === pair.rpc && o.eth.production.rpc2 === pair.rpc2)
+  ) {
+    o.eth.production = { rpc: PRODUCTION_ETH_RPC, rpc2: PRODUCTION_ETH_RPC2 };
+  }
   if (plain(o) && plain(o.eth)) {
     for (const prof of EXTRA_ETH_PROFILES) {
       if (!Object.prototype.hasOwnProperty.call(o.eth, prof)) {

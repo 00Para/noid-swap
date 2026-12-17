@@ -202,3 +202,134 @@ test("terminal console: the watcher is off (program mode only)", () => {
   a.watchLateClaim({ roles: { bob: { tick: tickOf("secret_seen", 1) } } }, Date.now());
   assert.equal(a.lateClaim(), null);
 });
+
+test("safety invariant + pending-claim grace: unsent claim still fires at K (5 Sepolia / 10 production); already-sent pending claim stays calm at 5 blocks and fires at >= 10 blocks; tight deadline still fires at K", async () => {
+  const env = makeEnv();
+  try {
+    // (a) Sepolia: already-sent pending claim stays calm at 5..9 blocks, fires at 10 blocks
+    const swSep = bobSwap(env);
+    const set = mk(env);
+    set.scan();
+    const swapSep = set.get(swSep.id);
+    const apSep = swapSep.autopilot;
+    env.writeTick(swSep, "bob", { phase_after: "secret_seen", noid: { tip: 1000, d: 1100 }, eth: {}, notes: [] });
+    step(swapSep);
+    assert.equal(apSep.lateClaim(), null);
+    // Claim promptly submitted at block 1001 and genuinely pending in NOID mempool
+    env.writeTick(swSep, "bob", { phase_after: "claim_submitted", noid: { tip: 1005, d: 1100, tracked_tx_pending: true }, eth: {}, notes: [], action: { action: "wait", reason: "NOID claim pending" } });
+    step(swapSep);
+    assert.equal(apSep.lateClaim(), null, "pending claim stays calm at 5 blocks (~60-90s) on Sepolia");
+    env.writeTick(swSep, "bob", { phase_after: "claim_submitted", noid: { tip: 1009, d: 1100, tracked_tx_pending: true }, eth: {}, notes: [], action: { action: "wait", reason: "NOID claim pending" } });
+    step(swapSep);
+    assert.equal(apSep.lateClaim(), null, "pending claim stays calm at 9 blocks on Sepolia");
+    env.writeTick(swSep, "bob", { phase_after: "claim_submitted", noid: { tip: 1010, d: 1100, tracked_tx_pending: true }, eth: {}, notes: [], action: { action: "wait", reason: "NOID claim pending" } });
+    step(swapSep);
+    assert.deepEqual(apSep.lateClaim(), { phase: "claim_submitted", blocks: 10, first_tip: 1000 }, "genuinely stuck pending claim fires red late at 10 blocks (~5 min)");
+
+    // (b) Tight deadline: even if pending, close deadline still fires strictly at K = 5
+    const swTight = bobSwap(env);
+    set.scan();
+    const swapTight = set.get(swTight.id);
+    const apTight = swapTight.autopilot;
+    env.writeTick(swTight, "bob", { phase_after: "secret_seen", noid: { tip: 1000, d: 1020 }, eth: {}, notes: [] });
+    step(swapTight);
+    env.writeTick(swTight, "bob", { phase_after: "claim_submitted", noid: { tip: 1005, d: 1020, tracked_tx_pending: true }, eth: {}, notes: [], action: { action: "wait", reason: "NOID claim pending" } });
+    step(swapTight);
+    assert.deepEqual(apTight.lateClaim(), { phase: "claim_submitted", blocks: 5, first_tip: 1000 }, "tight deadline never delays late-claim alarm");
+
+    // (c) Production: unsent claim still fires strictly at K = 10
+    const swProd = env.addSwap({
+      role: "bob",
+      settings: {
+        profile: "production",
+        chain_id: 1,
+        contract: "0x4e364cC86EdBF307CC6F336F3a72e1a24d284D70",
+        contract_version: 1,
+        gas_price_gwei: "1",
+        priority_fee_gwei: "0.05",
+        eth_rpc2: "https://rpc.mevblocker.io",
+      },
+    });
+    env.swapFile(swProd, "bob");
+    set.scan();
+    const swapProd = set.get(swProd.id);
+    const apProd = swapProd.autopilot;
+    env.writeTick(swProd, "bob", { phase_after: "secret_seen", noid: { tip: 2000, d: 2300 }, eth: {}, notes: [] });
+    step(swapProd);
+    env.writeTick(swProd, "bob", { phase_after: "secret_seen", noid: { tip: 2009, d: 2300 }, eth: {}, notes: [] });
+    step(swapProd);
+    assert.equal(apProd.lateClaim(), null);
+    env.writeTick(swProd, "bob", { phase_after: "secret_seen", noid: { tip: 2010, d: 2300 }, eth: {}, notes: [] });
+    step(swapProd);
+    assert.deepEqual(apProd.lateClaim(), { phase: "secret_seen", blocks: 10, first_tip: 2000 }, "unsent production claim fires immediately at K = 10");
+
+    await set.stopAll();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("H3: terms.deadline_height enforces strict K, evicted claims fire immediately at K, direct claim_submitted tracks, and stalled/offline NOID node fires via wall-clock fallback", async () => {
+  const env = makeEnv();
+  try {
+    const set = mk(env);
+
+    // (a) terms.deadline_height tight deadline forces strict K=5 even when tracked_tx_pending is true
+    const swTerms = bobSwap(env);
+    set.scan();
+    const swapTerms = set.get(swTerms.id);
+    const apTerms = swapTerms.autopilot;
+    const baseMs = Date.now();
+    const baseS = Math.floor(baseMs / 1000);
+    apTerms.watchLateClaim({ terms: { deadline_height: 1020 }, roles: { bob: { tick: { phase_after: "secret_seen", now: baseS, noid: { tip: 1000 }, eth: {}, notes: [] } } } }, baseMs);
+    assert.equal(apTerms.lateClaim(), null);
+    apTerms.watchLateClaim({ terms: { deadline_height: 1020 }, roles: { bob: { tick: { phase_after: "claim_submitted", now: baseS, noid: { tip: 1005, tracked_tx_pending: true, pending_calls: [{ id: "tx1" }] }, eth: {}, notes: [] } } } }, baseMs);
+    assert.deepEqual(apTerms.lateClaim(), { phase: "claim_submitted", blocks: 5, first_tip: 1000 }, "terms.deadline_height tight deadline forces strict K");
+
+    // (b) Evicted claim: phase claim_submitted with pending_calls: [] and tracked_tx_pending: false fires immediately at K=5 even with static engine string "NOID claim pending"
+    const swEvict = bobSwap(env);
+    set.scan();
+    const swapEvict = set.get(swEvict.id);
+    const apEvict = swapEvict.autopilot;
+    apEvict.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "secret_seen", now: baseS, noid: { tip: 1000 }, eth: {}, notes: [] } } } }, baseMs);
+    apEvict.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "claim_submitted", now: baseS, noid: { tip: 1005, pending_calls: [], tracked_tx_pending: false }, eth: {}, notes: ["NOID claim pending"], action: { action: "wait", reason: "NOID claim pending" } } } } }, baseMs);
+    assert.deepEqual(apEvict.lateClaim(), { phase: "claim_submitted", blocks: 5, first_tip: 1000 }, "evicted claim fires immediately at K without relying on static engine string");
+
+    // (c) Direct claim_submitted without prior secret_seen still records first_tip/first_seen_at and fires at K
+    const swDirect = bobSwap(env);
+    set.scan();
+    const swapDirect = set.get(swDirect.id);
+    const apDirect = swapDirect.autopilot;
+    apDirect.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "claim_submitted", now: baseS, noid: { tip: 2000, pending_calls: [], tracked_tx_pending: false }, eth: {}, notes: [] } } } }, baseMs);
+    assert.equal(apDirect.claimWatch.first_tip, 2000, "direct claim_submitted records first_tip");
+    assert.equal(apDirect.lateClaim(), null);
+    apDirect.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "claim_submitted", now: baseS, noid: { tip: 2005, pending_calls: [], tracked_tx_pending: false }, eth: {}, notes: [] } } } }, baseMs);
+    assert.deepEqual(apDirect.lateClaim(), { phase: "claim_submitted", blocks: 5, first_tip: 2000 }, "direct claim_submitted fires at K");
+
+    // (d1) Stalled/offline NOID node (!fresh stale tick while wall clock advances 150s = 5 blocks) fires via wall-clock fallback
+    const swOffline = bobSwap(env);
+    set.scan();
+    const swapOffline = set.get(swOffline.id);
+    const apOffline = swapOffline.autopilot;
+    apOffline.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "claim_submitted", now: baseS, noid: { tip: 3000, tracked_tx_pending: true }, eth: {}, notes: [] } } } }, baseMs);
+    assert.equal(apOffline.lateClaim(), null);
+    // 180 seconds later, tick is stale (!fresh, tick.now still baseS) -> wallBlocks = 6 >= K=5, plentyOfRoom=false -> fires!
+    apOffline.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "claim_submitted", now: baseS, noid: { tip: 3000, tracked_tx_pending: true }, eth: {}, notes: [] } } } }, baseMs + 180 * 1000);
+    assert.deepEqual(apOffline.lateClaim(), { phase: "claim_submitted", blocks: 6, first_tip: 3000 }, "offline/stale node fires via wall-clock fallback");
+
+    // (d2) Frozen tip on fresh ticks while wall clock advances fires via wall-clock fallback
+    const swFrozen = bobSwap(env);
+    set.scan();
+    const swapFrozen = set.get(swFrozen.id);
+    const apFrozen = swapFrozen.autopilot;
+    apFrozen.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "secret_seen", now: baseS, noid: { tip: 4000 }, eth: {}, notes: [] } } } }, baseMs);
+    assert.equal(apFrozen.lateClaim(), null);
+    // 150 seconds later, fresh tick but tip is frozen at 4000 -> wallBlocks = 5 >= K=5 -> fires!
+    apFrozen.watchLateClaim({ terms: { deadline_height: 1500 }, roles: { bob: { tick: { phase_after: "secret_seen", now: baseS + 150, noid: { tip: 4000 }, eth: {}, notes: [] } } } }, baseMs + 150 * 1000);
+    assert.deepEqual(apFrozen.lateClaim(), { phase: "secret_seen", blocks: 5, first_tip: 4000 }, "frozen tip with advancing wall clock fires via wall-clock fallback");
+
+    await set.stopAll();
+  } finally {
+    await env.cleanup();
+  }
+});

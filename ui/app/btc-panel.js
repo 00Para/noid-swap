@@ -37,7 +37,7 @@
     {};
   const btcUiEnabled = () => release().BTC_UI_ENABLED === true;
   const startOnMainnet = () => release().BTC_START_ON_MAINNET === true;
-  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true;
+  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true && !(typeof window !== "undefined" && window.NoidShowTestNetworks === true);
   const profilesShown = () =>
     testNetworksHidden()
       ? DEFAULT_PROFILES.filter((p) => p === "btc-mainnet" || p === ui.config.profile)
@@ -237,11 +237,24 @@
     ui.log = { kind: kind || "", text };
   }
 
+  // Shows another tab of the drawn screen without drawing it again: only `hidden` and `aria-selected` change, so typed fields stay and the screen does not blink.
+  function showTabInPlace(next) {
+    if (!rootEl || !ui.open || typeof rootEl.querySelector !== "function") return false;
+    const views = { swaps: rootEl.querySelector("#btc-panel-swaps"), new: rootEl.querySelector("#btc-panel-new"), settings: rootEl.querySelector("#btc-panel-settings") };
+    if (!views.swaps || !views.new || !views.settings || !rootEl.querySelector("#btc-subnav")) return false;
+    for (const [id, view] of Object.entries(views)) setHidden(view, id !== next);
+    for (const id of Object.keys(views)) {
+      const b = rootEl.querySelector(`#btc-tab-${id}`);
+      if (b) b.setAttribute("aria-selected", id === next ? "true" : "false");
+    }
+    return true;
+  }
+
   function setTab(tabId, userInitiated = true) {
     if (tabId !== "swaps" && tabId !== "new" && tabId !== "settings") return;
     ui.activeTab = tabId;
     if (userInitiated) ui.tabChosenByUser = true;
-    render();
+    if (!showTabInPlace(tabId)) render();
   }
 
   function syncToggleButtons() {
@@ -2553,11 +2566,26 @@
     );
   }
 
+  // The tab's title while this screen is open; the page's own title comes back when it closes (the page does not write its title while a screen is over it).
+  const PANEL_TITLE = "Bitcoin, No1d Swap";
+  let titleBeforeOpen = null;
+  function syncTitle() {
+    if (typeof document === "undefined" || !document) return;
+    if (ui.open) {
+      if (titleBeforeOpen === null) titleBeforeOpen = typeof document.title === "string" ? document.title : "";
+      document.title = PANEL_TITLE;
+    } else if (titleBeforeOpen !== null) {
+      if (document.title === PANEL_TITLE) document.title = titleBeforeOpen;
+      titleBeforeOpen = null;
+    }
+  }
+
   function render() {
     if (!rootEl) rootEl = byId("btc-root");
     if (!rootEl) return;
     setHidden(rootEl, !ui.open);
     syncToggleButtons();
+    syncTitle();
     if (!ui.open) return;
 
     const netLabel = profileNetworkLabel(ui.config.profile);

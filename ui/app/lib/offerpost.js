@@ -401,6 +401,7 @@ function createPoster(o) {
       const old = readState(dir);
       if (old && old.status === "open" && old.expires_at > now) no(409, "This swap's offer is already up. Withdraw it first if you want to post it again.");
       if (old && old.status !== "open" && old.expires_at > now) no(409, "This swap's offer was withdrawn or taken. It is not posted again.");
+      const hadHandover = Boolean(old && (old.handover_enabled === true || old.handover_used === true));
       const secret = note.generateSecretKey(); // a fresh key for this offer: nothing of the swap or the vault is used
       try {
         const st = {
@@ -417,7 +418,7 @@ function createPoster(o) {
           note: prev.note,
           accepted: 0,
           error: null,
-          ...(hpub ? { handover_pub: hpub, handover_enabled: true } : {}),
+          ...(hpub ? { handover_pub: hpub, handover_enabled: true, handover_used: true } : hadHandover ? { handover_used: true } : {}),
         };
         writeState(dir, st); // the key is kept before anything is sent
         const ev = await buildEventAsync({ secret, d: st.d, status: "open", code, note: prev.note, now, expiresAt: st.expires_at });

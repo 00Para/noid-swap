@@ -264,6 +264,64 @@ test("createFolderGuard: cached 10 seconds for views, read fresh when asked, and
   assert.equal(reads, 5);
 });
 
+test("createFolderGuard: non-fresh expiry refreshes asynchronously without blocking, deduplicates refreshes, caches SID per guard, and fresh spend checks never get overwritten by stale async refreshes", async () => {
+  let syncReads = 0;
+  let whoamiCalls = 0;
+  let asyncReads = 0;
+  let t = 2000000;
+  let currentSddl = fixture("inherited-run-folder");
+  const resolvers = [];
+  const exec = (file) => {
+    if (file.endsWith("whoami.exe")) {
+      whoamiCalls++;
+      return `"X\\me","${USER}"`;
+    }
+    syncReads++;
+    return currentSddl;
+  };
+  const execAsync = (file) => {
+    if (file.endsWith("whoami.exe")) {
+      whoamiCalls++;
+      return Promise.resolve(`"X\\me","${USER}"`);
+    }
+    asyncReads++;
+    return new Promise((resolve) => resolvers.push(resolve));
+  };
+  const dataDir = "C:\\Users\\me\\AppData\\Local\\No1d Swap";
+  const guard = acl.createFolderGuard({ dataDir, platform: "win32", env: WINENV, exec, execAsync, fs: dirStat, now: () => t });
+  const run = `${dataDir}\\runs\\0123456789abcdef0123456789abcdef`;
+
+  // Cold check runs synchronously once and caches SID
+  assert.equal(guard(run).ok, true);
+  assert.equal(syncReads, 1);
+  assert.equal(whoamiCalls, 1);
+
+  // Expire cache: non-fresh calls return cached result immediately and kick off only ONE deduplicated async refresh
+  t += acl.CACHE_MS + 1;
+  assert.equal(guard(run).ok, true);
+  assert.equal(guard(run).ok, true);
+  assert.equal(syncReads, 1, "non-fresh expiry never blocks synchronously when async refresh is available");
+  assert.equal(asyncReads, 1, "concurrent non-fresh calls deduplicate to one in-flight refresh");
+  assert.equal(whoamiCalls, 1, "whoami.exe is not re-spawned once cached");
+
+  // Complete async refresh with a newly revoked ACL -> next view sees the refreshed refusal
+  resolvers.shift()(fixture("inherited-users"));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(guard(run).ok, false);
+
+  // Start another async refresh, then interleave a { fresh: true } sync spend check before the async refresh resolves
+  t += acl.CACHE_MS + 1;
+  assert.equal(guard(run).ok, false);
+  assert.equal(asyncReads, 2);
+  currentSddl = fixture("inherited-run-folder");
+  assert.equal(guard(run, { fresh: true }).ok, true, "fresh spend check runs synchronously and sees current ACL");
+  assert.equal(syncReads, 2);
+  // Stale async refresh resolves with old bad SDDL -> must NOT overwrite newer fresh result
+  resolvers.shift()(fixture("inherited-users"));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(guard(run).ok, true, "stale async refresh cannot overwrite newer fresh result");
+});
+
 test("a system this program does not support is refused, not guessed", () => {
   assert.equal(acl.checkOwnerOnly("/x", { platform: "linux" }).ok, false);
   assert.throws(() => acl.makeOwnerOnlyDir("/x", { platform: "linux" }), /not supported/);

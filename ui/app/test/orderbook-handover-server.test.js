@@ -1551,3 +1551,436 @@ test("12. [M-1] Republish unregisters old offer_id & registers new offer_id (EVM
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// ------------------------------------------------------------------ 13. Regression: Track 3 Bob handover-bob.json does NOT trigger legacy boardRun(), records line-match on Bob & Alice, and fails closed on legacy board slots
+
+test("13. [v0.8.0 mainnet regression] Track 3 EVM Bob handover-bob.json does not misclassify swap as legacy boardRun, fails closed on legacy board markers, and records check-line + line-match + by_program on Bob joinSwap & Alice onChecked", async () => {
+  const { createRunJsonSource } = require("../lib/settingsource");
+  const { writeHandover } = require("../lib/board/handoverfile");
+  const firststeps = require("../lib/firststeps");
+  const env = makeEnv();
+  const { net } = setupFakeRelays();
+  try {
+    env.program.vault.boardSealer = makeRealAesSealer();
+    const bobEntry = bobWithKey(env);
+    const aliceEntry = env.addSwap({ role: "alice", settings: { contract: SEPOLIA_HTLC } });
+    const dir = bobEntry.dir;
+    const aliceDir = aliceEntry.dir;
+    const src = createRunJsonSource({ dir });
+    assert.equal(src.boardRun().on, false, "plain Bob swap starts with boardRun().on === false");
+
+    // Write Track 3 offer-post.json (handover_enabled: true) + Track 3 handover-bob.json (maker: true, chain_family: "evm")
+    const offerSecret = "11".repeat(32);
+    const offerPub = note.getPublicKey(offerSecret);
+    const offerPostPath = path.join(dir, op.FILE);
+    const makeOfferState = (handoverEnabled) =>
+      JSON.stringify({
+        v: 1,
+        d: "a1".repeat(16),
+        secret: offerSecret,
+        pub: offerPub,
+        event_id: "b1".repeat(32),
+        status: "open",
+        published_status: "open",
+        note: "test",
+        mark_taken: true,
+        created_at: NOW_S,
+        expires_at: NOW_S + 86400,
+        handover_enabled: handoverEnabled,
+        ...(handoverEnabled ? { handover_pub: "d1".repeat(32) } : {}),
+        relays: [...op.RELAYS],
+      }) + "\n";
+    fs.writeFileSync(offerPostPath, makeOfferState(true), { mode: 0o600 });
+    writeHandover(dir, "bob", {
+      maker: true,
+      chain_family: "evm",
+      offer_id: "b1".repeat(32),
+      d: "a1".repeat(16),
+      swap_id: "b1".repeat(32),
+      take_key: "e1".repeat(32),
+    });
+
+    assert.equal(src.boardRun().on, false, "Track 3 EVM Bob handover-bob.json must NOT trigger legacy boardRun().on");
+
+    // Fail-closed negative checks: ANY legacy board indicator or missing Track 3 marker MUST return boardRun().on === true
+    // (a) Legacy board-slot.json present -> fail closed
+    const slotPath = path.join(dir, "board-slot.json");
+    fs.writeFileSync(slotPath, JSON.stringify({ v: 1, run_id: "01".repeat(16), role: "bob" }) + "\n");
+    assert.equal(src.boardRun().on, true, "board-slot.json must fail closed to boardRun().on === true");
+    fs.unlinkSync(slotPath);
+    assert.equal(src.boardRun().on, false);
+
+    // (b) handover-alice.json present -> fail closed
+    writeHandover(dir, "alice", { maker: false, chain_family: "evm" });
+    assert.equal(src.boardRun().on, true, "handover-alice.json must fail closed to boardRun().on === true");
+    fs.unlinkSync(path.join(dir, "handover-alice.json"));
+    assert.equal(src.boardRun().on, false);
+
+    // (c) Legacy handover-bob.json (without maker:true / chain_family:"evm") -> fail closed
+    writeHandover(dir, "bob", { offer_id: "b1".repeat(32) });
+    assert.equal(src.boardRun().on, true, "legacy handover-bob.json without Track 3 markers must fail closed to boardRun().on === true");
+    writeHandover(dir, "bob", { maker: true, chain_family: "evm", offer_id: "b1".repeat(32), d: "a1".repeat(16) });
+    assert.equal(src.boardRun().on, false);
+
+    // (d) offer-post.json with NEITHER handover_enabled nor handover_used -> fail closed
+    fs.writeFileSync(offerPostPath, makeOfferState(false), { mode: 0o600 });
+    assert.equal(src.boardRun().on, true, "handover_enabled:false without handover_used must fail closed to boardRun().on === true");
+
+    // (e) P1-3: Re-posting after expiry/withdraw WITHOUT handover preserves handover_used:true -> must NOT lock folder
+    const repostNoHandover = JSON.parse(makeOfferState(false));
+    repostNoHandover.handover_used = true;
+    fs.writeFileSync(offerPostPath, JSON.stringify(repostNoHandover) + "\n", { mode: 0o600 });
+    assert.equal(src.boardRun().on, false, "P1-3: handover_used:true after non-handover re-post must keep boardRun().on === false");
+
+    // Restore handover_enabled: true for remaining checks
+    fs.writeFileSync(offerPostPath, makeOfferState(true), { mode: 0o600 });
+    assert.equal(src.boardRun().on, false);
+
+    // Now test P2-2 / P2-3: joinSwap does NOT prematurely write line-match; onJoinMatched writes it + join_matched gates by_program
+    const digestBob = "1122334455667788" + "ab".repeat(24);
+    const digestAlice = "8877665544332211" + "cd".repeat(24);
+
+    // Prepare realistic swap artifacts for Bob (join-new-bob.out + bob/bob.swap.json, wallet-setup/eth-key.json deleted)
+    fs.mkdirSync(path.join(dir, "bob"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "bob", "bob.swap.json"), JSON.stringify({ role: "bob" }) + "\n");
+    fs.writeFileSync(path.join(dir, "join-new-bob.out"), `bundle check: ${digestBob.slice(0, 16)} ok\nbundle digest: ${digestBob}\n`);
+    const bobWsKey = path.join(dir, "wallet-setup", "eth-key.json");
+    if (fs.existsSync(bobWsKey)) fs.unlinkSync(bobWsKey);
+
+    // Prepare realistic swap artifacts for Alice (new-alice.err + alice.swap.json at run dir root, wallet-setup files deleted)
+    fs.writeFileSync(path.join(aliceDir, "alice.swap.json"), JSON.stringify({ role: "alice" }) + "\n");
+    fs.writeFileSync(path.join(aliceDir, "new-alice.err"), `bundle check: ${digestAlice.slice(0, 16)} (opening_hex=...)\n`);
+    for (const f of ["noid-wallet.json", "eth-key.json"]) {
+      const p = path.join(aliceDir, "wallet-setup", f);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
+
+    const { srv, api } = await env.start({
+      now: () => NOW_S * 1000,
+      handoverWebSocket: net.WebSocket,
+      handoverPoolOpts: { backoff: [10, 20] },
+    });
+    try {
+      const mgr = srv.getHandoverManager({ create: true });
+      assert.ok(mgr && mgr.defaultCallbacks, "program handover callbacks must be wired");
+      const bobSwap = srv.swapSet.get(bobEntry.id);
+      const aliceSwap = srv.swapSet.get(aliceEntry.id);
+      assert.ok(bobSwap && aliceSwap, "both Bob and Alice swaps must be loaded");
+
+      // Bob's runner must NOT see a legacy boardRun
+      assert.equal(bobSwap.runner.boardRun().on, false, "loaded Bob swap runner must report boardRun().on === false");
+
+      // P2-2: joinSwap returns digest without prematurely writing line-match.json before Handover verifies Alice's digest
+      const origRun = bobSwap.executor.run.bind(bobSwap.executor);
+      bobSwap.executor.run = async (spec) => {
+        if (spec && spec.id === "join") return { code: 0, stdout: `bundle digest: ${digestBob}\n`, stderr: "" };
+        return origRun(spec);
+      };
+      const bundlePath = path.join(dir, "board", "bundle-test.json");
+      fs.mkdirSync(path.dirname(bundlePath), { recursive: true });
+      fs.writeFileSync(bundlePath, JSON.stringify({ params: {} }) + "\n");
+      const jRes = await mgr.defaultCallbacks.joinSwap({ offerId: "b1".repeat(32), swapId: bobSwap.id, chainFamily: "evm" }, bundlePath);
+      assert.equal(jRes.ok, true, JSON.stringify(jRes));
+      assert.equal(jRes.digest, digestBob);
+      assert.equal(firststeps.lineMatchFor(dir, "bob"), null, "P2-2: joinSwap must NOT write line-match.json before Handover compares digests");
+
+      // P2-2 & P2-3: onJoinMatched writes check-line.json + line-match.json; by_program stays false until join_matched matches in handover-bob.json
+      const jmRes = mgr.defaultCallbacks.onJoinMatched({ offerId: "b1".repeat(32), swapId: bobSwap.id, chainFamily: "evm" }, { digest: digestBob, checkLine: digestBob.slice(0, 16) });
+      assert.equal(jmRes.ok, true, JSON.stringify(jmRes));
+      assert.equal(jmRes.recorded, true);
+      assert.equal(firststeps.readCheckLine(dir)?.hex, digestBob.slice(0, 16), "onJoinMatched must write check-line.json");
+      assert.equal(firststeps.lineMatchFor(dir, "bob")?.hex, digestBob.slice(0, 16), "onJoinMatched must write line-match.json");
+      assert.equal(bobSwap.runner.checkLineView().by_program, false, "P2-3: by_program must NOT be true from handover_enabled alone without join_matched");
+      writeHandover(dir, "bob", {
+        maker: true,
+        chain_family: "evm",
+        offer_id: "b1".repeat(32),
+        d: "a1".repeat(16),
+        join_matched: { digest: digestBob, checkLine: digestBob.slice(0, 16), at: NOW_S },
+      });
+      const bobClView = bobSwap.runner.checkLineView();
+      assert.equal(bobClView.line_match?.hex, digestBob.slice(0, 16));
+      assert.equal(bobClView.by_program, true, "P2-3: Bob Track 3 auto-handover with matching join_matched surfaces by_program: true");
+
+      // P1-5: Withdraw refused (409) once handover-checked.json exists, and revokeUnstarted refuses to disarm Bob
+      const bChk = mgr.defaultCallbacks.onChecked(
+        { offerId: "b1".repeat(32), role: "bob", chainFamily: "evm", swapId: bobSwap.id, bobSender: BOB_ETH },
+        { digest: digestBob, checkLine: digestBob.slice(0, 16), bobSender: BOB_ETH, sigVerified: true },
+      );
+      assert.equal(bChk.ok, true);
+      const wdBlocked = await api("POST", "/api/offerpost/status", { swap: bobSwap.id, status: "closed", withdraw: true });
+      assert.equal(wdBlocked.status, 409, "P1-5: Withdraw must be refused (409) once handover-checked.json exists");
+      let turnOffCalled = false;
+      const origTurnOff = bobSwap.autopilot.turnOff.bind(bobSwap.autopilot);
+      bobSwap.autopilot.turnOff = (...args) => {
+        turnOffCalled = true;
+        return origTurnOff(...args);
+      };
+      const revRes = mgr.defaultCallbacks.revokeUnstarted({ offerId: "b1".repeat(32), swapId: bobSwap.id, chainFamily: "evm", role: "bob" }, { code: "user", nothingFunded: true });
+      assert.equal(revRes.revoked, false, "P1-5: revokeUnstarted must NOT disarm Bob once handover-checked.json exists");
+      assert.equal(turnOffCalled, false);
+
+      // P2-1: Manual `join` refused (409) on a fresh Bob swap with open Track 3 offer
+      const openBob = bobWithKey(env);
+      fs.writeFileSync(path.join(openBob.dir, op.FILE), makeOfferState(true), { mode: 0o600 });
+      srv.swapSet.scan();
+      const joinBlocked = await api("POST", "/api/action", { swap: openBob.id, id: "join" });
+      assert.equal(joinBlocked.status, 409, "P2-1: manual join must be refused while active Track 3 handover owns the offer");
+      assert.match(String(joinBlocked.body.error || ""), /Automatic encrypted handover/i);
+
+      // Alice onChecked writes handover-checked.json + check-line.json + line-match.json + by_program: true
+      const aChk = mgr.defaultCallbacks.onChecked(
+        { offerId: "a2".repeat(32), role: "alice", chainFamily: "evm", swapId: aliceSwap.id, bobSender: BOB_ETH },
+        { digest: digestAlice, checkLine: digestAlice.slice(0, 16), bobSender: BOB_ETH, sigVerified: true },
+      );
+      assert.equal(aChk.ok, true, JSON.stringify(aChk));
+      assert.equal(aChk.lineRecorded, true);
+      assert.equal(fs.existsSync(path.join(aliceDir, "handover-checked.json")), true);
+      assert.equal(firststeps.readCheckLine(aliceDir)?.hex, digestAlice.slice(0, 16), "Alice onChecked must write check-line.json");
+      assert.equal(firststeps.lineMatchFor(aliceDir, "alice")?.hex, digestAlice.slice(0, 16), "Alice onChecked must write line-match.json");
+      const aliceClView = aliceSwap.runner.checkLineView();
+      assert.equal(aliceClView.line_match?.hex, digestAlice.slice(0, 16));
+      assert.equal(aliceClView.by_program, true, "Alice Track 3 auto-handover must surface by_program: true");
+    } finally {
+      await srv.stop();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("14. [v0.8.0 P1-1 / P1-2 / P1-3 / P1-5] Maker lease extends to depositWindowS after join match, consumed folder closes instead of reopening, and offerpost preserves handover_used across non-handover re-post", async () => {
+  const { OrderbookHandoverManager } = require("../lib/board/orderbook-handover");
+  const { DEFAULT_LIMITS } = require("../lib/board/handover");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-p1-reg-"));
+  try {
+    // P1-3: offerpost.post preserves handover_used: true when re-posting an expired handover offer without handoverPub
+    let clk = NOW_S;
+    const poster = op.createPoster({
+      publish: async () => ({ accepted: 3, total: 3 }),
+      now: () => clk,
+      powBits: 0,
+      handoverCapPowBits: 0,
+    });
+    const code = buildEvmSepoliaInvite();
+    const pv = op.previewOf({ code, note: "first", markTaken: true });
+    const validHpub = note.getPublicKey("22".repeat(32));
+    await poster.post({ dir: tmpDir, code, note: "first", markTaken: true, confirm: pv.digest, handoverPub: validHpub });
+    const st1 = op.readState(tmpDir);
+    assert.equal(st1.handover_enabled, true);
+    assert.equal(st1.handover_used, true);
+    // Advance past 24h expiry and re-post WITHOUT handoverPub
+    clk += 86401;
+    const pv2 = op.previewOf({ code, note: "second", markTaken: true });
+    await poster.post({ dir: tmpDir, code, note: "second", markTaken: true, confirm: pv2.digest });
+    const st2 = op.readState(tmpDir);
+    assert.equal(st2.handover_enabled, undefined, "non-handover re-post must not advertise handover_enabled");
+    assert.equal(st2.handover_used, true, "P1-3: non-handover re-post must preserve handover_used: true");
+
+    // P1-1 & P1-2: OrderbookHandoverManager lease extension on await_ready + consumed-folder close instead of reopen
+    const { net } = setupFakeRelays();
+    let nowMs = NOW_S * 1000;
+    const makerDir = fs.mkdtempSync(path.join(os.tmpdir(), "noid-p1-maker-"));
+    try {
+      let consumedCalls = 0;
+      let releasedCalls = 0;
+      const mgr = new OrderbookHandoverManager({
+        sealer: makeRealAesSealer()("01".repeat(16)),
+        WebSocket: net.WebSocket,
+        now: () => nowMs,
+        poolOpts: { backoff: [10, 20] },
+        callbacks: {
+          onOfferConsumed: () => {
+            consumedCalls += 1;
+          },
+          onLeaseReleased: () => {
+            releasedCalls += 1;
+          },
+        },
+      });
+      try {
+        const offerId = "f1".repeat(32);
+        mgr.registerOfferHandover({
+          offerId,
+          d: "a9".repeat(16),
+          dir: makerDir,
+          chainFamily: "evm",
+          bobNoid: BOB_NOID,
+          bobSender: BOB_ETH,
+          terms: { swapId: "s1" },
+        });
+        const entry = mgr.makers.get(offerId);
+        // Simulate active lease + consumed folder (bob/bob.swap.json exists)
+        entry.state.lease = { active: true, taker: "e2".repeat(32), startedAtMs: nowMs, expiresAtMs: nowMs + 10 * 60 * 1000, committed: false };
+        fs.mkdirSync(path.join(makerDir, "bob"), { recursive: true });
+        fs.writeFileSync(path.join(makerDir, "bob", "bob.swap.json"), JSON.stringify({ role: "bob" }) + "\n");
+        // Verify P1-1 extension calculation: depositWindowS is 1800s (30m) > 10m lease
+        assert.ok(DEFAULT_LIMITS.depositWindowS * 1000 > 10 * 60 * 1000, "depositWindowS must exceed initial 10m lease");
+        // Trigger stop before checked on consumed folder -> MUST NOT reopen (releasedCalls === 0), MUST unregister & call onOfferConsumed!
+        mgr.guarded(entry, () => {
+          mgr.applyMachineOut(entry, { stopped: { reason: "cancel", nothingFunded: true }, send: [], actions: [] });
+        });
+        assert.equal(releasedCalls, 0, "P1-2: consumed folder must NEVER reopen lease");
+        assert.equal(consumedCalls, 1, "P1-2: consumed folder must invoke onOfferConsumed to close public offer");
+        assert.equal(mgr.makers.has(offerId), false, "P1-2: consumed maker must be unregistered");
+      } finally {
+        mgr.stop();
+      }
+    } finally {
+      fs.rmSync(makerDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("15. [v0.8.0 ChatGPT audit P0-02 / P1-01 / P2-01 / P2-03] Solana prepareAlice seals claiming key & gates before checked, backups keep handover/taker-v2, and live.js matches arbitrum_l1_gas", async () => {
+  const backupset = require("../lib/backupset");
+  const solBackup = require("../lib/sol-backup");
+  const evmChains = require(path.join(REPO_ROOT, "eth", "scripts", "evm-chains.js"));
+  const liveJsSrc = fs.readFileSync(path.join(REPO_ROOT, "eth", "scripts", "live.js"), "utf8");
+
+  // P2-01: live.js deposit reserve floor matches canonical Arbitrum feeModel ("arbitrum_l1_gas")
+  assert.equal(evmChains.EVM_CHAINS.arbitrum.feeModel, "arbitrum_l1_gas");
+  assert.equal(evmChains.EVM_CHAINS["arbitrum-sepolia"].feeModel, "arbitrum_l1_gas");
+  assert.match(liveJsSrc, /chain\.feeModel === "arbitrum_l1_gas"/, "P2-01: live.js must match canonical arbitrum_l1_gas feeModel");
+  assert.doesNotMatch(liveJsSrc, /chain\.feeModel === "arbitrum_nitro"/, "P2-01: stale arbitrum_nitro string must be removed");
+
+  // P2-03 & P1-01 backup allowlists
+  assert.ok(backupset.OTHER_INCLUDED_FILES.includes("taker-v2.json"), "P2-03: EVM backups must preserve taker-v2.json");
+  assert.ok(solBackup.SOL_SWAP_COMMON_SUFFIXES.includes(".sol.handover.json"), "P1-01: Solana backups must preserve .sol.handover.json");
+
+  // P0-02 & P1-01: Solana prepareAlice passes generateSolKey: true (not aliceReceiver), writes pending .sol.handover.json, and solAutopilot refuses hasSolKey:false & gates before checked
+  const env = makeEnv();
+  const { net } = setupFakeRelays();
+  try {
+    env.program.vault.boardSealer = makeRealAesSealer();
+    const solDir = path.join(env.program.dataDir, "sol");
+    fs.mkdirSync(solDir, { recursive: true, mode: 0o700 });
+    const captured = [];
+    const createdSwaps = new Map();
+    const digestSol = "ef".repeat(32);
+    const fakeSolOps = {
+      ...solOps.createSolOps({ solDir }),
+      keygenAndCreateSwap: async (args) => {
+        captured.push(args);
+        fs.writeFileSync(path.join(solDir, `${args.id}.sol.json`), JSON.stringify({ v: 1, id: args.id }) + "\n", { mode: 0o600 });
+        fs.writeFileSync(path.join(solDir, `${args.id}.bundle.json`), JSON.stringify({ params: { h_create: 100 } }) + "\n", { mode: 0o600 });
+        createdSwaps.set(args.id, {
+          id: args.id,
+          role: args.role,
+          profile: args.profile,
+          asset: args.asset,
+          assetSymbol: args.asset.toUpperCase(),
+          mint: "11111111111111111111111111111111",
+          phase: "created",
+          hasSolKey: args.generateSolKey === true,
+          hasNoidWallet: args.generateNoidWallet === true,
+          noidWalletAddress: ALICE_NOID,
+          noidPayout: args.noidPayout || ALICE_NOID,
+          bobSender: args.bobSender,
+          aliceReceiver: ALICE_SOL,
+          bobNoid: args.bobNoid,
+          aliceNoid: ALICE_NOID,
+          amountMicronoid: args.amountMicronoid,
+          solAmountUnits: args.solAmountUnits,
+          programId: args.programId,
+          hashlock: "11".repeat(32),
+          contractRoot: "22".repeat(32),
+          hCreate: 100,
+          deadlineHeight: 200,
+          lockByHeight: 150,
+          timelock: NOW_S + 7200,
+          mainnetBlocked: false,
+          deposit: { address: ALICE_NOID },
+        });
+        return { ok: true };
+      },
+      getSwap: (id) => {
+        if (createdSwaps.has(id)) return { ...createdSwaps.get(id) };
+        throw Object.assign(new Error("not found"), { status: 404 });
+      },
+      listSolSwaps: () => ({ swaps: [...createdSwaps.values()] }),
+      listSolAtStake: () => [],
+      runSolBundleDigest: async () => ({ ok: true, bundle_digest: digestSol, bundle_check: digestSol.slice(0, 16) }),
+      readSolBundle: () => ({ bundleText: JSON.stringify({ params: { h_create: 100 } }) }),
+      runSolTick: async () => ({ ok: true }),
+      runSolDepositPlan: async () => ({ ok: true, plan: { ready: false, missingLamports: "1000" } }),
+    };
+
+    const { srv } = await env.start({
+      now: () => NOW_S * 1000,
+      handoverWebSocket: net.WebSocket,
+      handoverPoolOpts: { backoff: [10, 20] },
+      sol: {
+        solDir,
+        solOps: fakeSolOps,
+        getRpcConfig: () => ({
+          solRpc: "https://api.devnet.solana.com",
+          solRpc2: "https://rpc.ankr.com/solana_devnet",
+          noidRpc: "http://127.0.0.1:9601",
+          noidRpc2: null,
+          allowSingleRpc: true,
+          allowPlainHttp: true,
+          mainnetBlocked: false,
+          noidWalletConfigured: true,
+        }),
+      },
+    });
+    try {
+      const mgr = srv.getHandoverManager({ create: true });
+      const solInvite = buildSolDevnetInvite();
+      const offerId = "c3".repeat(32);
+      const prepRes = await mgr.defaultCallbacks.prepareAlice(
+        {
+          offerId,
+          chainFamily: "sol",
+          invite: solInvite,
+          own: { noidPayout: ALICE_NOID, solPayout: ALICE_SOL },
+        },
+        { bob_noid: BOB_NOID, bob_sol: BOB_SOL },
+      );
+      assert.equal(prepRes.ok, true, JSON.stringify(prepRes));
+      assert.equal(captured.length, 1);
+      assert.equal(captured[0].generateSolKey, true, "P0-02: Solana prepareAlice MUST pass generateSolKey: true");
+      assert.equal(captured[0].aliceReceiver, undefined, "P0-02: Solana prepareAlice MUST NOT overwrite generated key with external aliceReceiver");
+
+      // P1-01: Pending .sol.handover.json must exist immediately with sig_verified: false -> gates autopilot BEFORE checked!
+      const stem = prepRes.swapId.replace(/^sol:/, "");
+      const hoFile = path.join(solDir, `${stem}.sol.handover.json`);
+      assert.equal(fs.existsSync(hoFile), true, "P1-01: pending .sol.handover.json must be written immediately at prepareAlice");
+      const pendingObj = JSON.parse(fs.readFileSync(hoFile, "utf8"));
+      assert.equal(pendingObj.sig_verified, false, "P1-01: pending marker must have sig_verified: false");
+
+      const ap = srv.solAutopilot;
+      // P0-02: arm() refuses a swap with hasSolKey: false
+      const noKeyId = "nokey-test";
+      createdSwaps.set(noKeyId, { ...createdSwaps.get(stem), id: noKeyId, hasSolKey: false });
+      assert.throws(
+        () =>
+          ap.arm({
+            swapId: noKeyId,
+            typedAmount: "10 NOID",
+            statements: { stay_on: true, no_manual_steps: true, counter_check_matches: true },
+          }),
+        (e) => e.status === 409 && e.code === "SOL_KEY_MISSING",
+        "P0-02: solAutopilot.arm must refuse when hasSolKey === false",
+      );
+
+      // P1-01: arm() succeeds on the generated-key swap, and stepSwap MUST gate funding while sig_verified === false!
+      ap.arm({
+        swapId: stem,
+        typedAmount: "10 NOID",
+        statements: { stay_on: true, no_manual_steps: true, counter_check_matches: true },
+      });
+      const gatedStep = await ap.stepSwap(stem);
+      assert.equal(gatedStep.action, "waiting_handover", `P1-01: stepSwap must fail closed before checked; got ${JSON.stringify(gatedStep)}`);
+      assert.match(String(gatedStep.reason || ""), /handover_check_sender/);
+      assert.match(String(gatedStep.reason || ""), /handover_check_missing/);
+    } finally {
+      await srv.stop();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});

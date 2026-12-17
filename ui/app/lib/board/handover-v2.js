@@ -27,7 +27,7 @@
  *     BTC 02/03 parity malleability.
  *   - Fail-closed canonical `swap-cli` bundle validation (`SwapPublic` / `SolSwapPublic` /
  *     `BtcSwapPublic`) requiring every critical field for that chain & asset.
- *   - Short commitment window (`valid_until_ts`, default 120s, max 300s) enforced on both
+ *   - Short commitment window (`valid_until_ts`, per network: 600 s Ethereum mainnet, Base and Arbitrum, 540 s Ethereum Sepolia, else 120 s; max 600 s) enforced on both
  *     `tick(at)` and incoming pre-check messages.
  *   - Fail-closed production gate: mainnet requires `allowProduction: true` AND pinned
  *     contract/program match (`sol/mainnet` is pinned via `SOL_PINNED_PROGRAMS.mainnet` and
@@ -73,6 +73,12 @@ const ETH_CHAIN_IDS = Object.freeze({
   mainnet: 1,
   sepolia: 11155111,
 });
+/** The chain id an EVM bundle must name, by chain then network (a Base swap is never checked against Ethereum's ids). */
+const EVM_CHAIN_IDS = Object.freeze({
+  eth: ETH_CHAIN_IDS,
+  base: Object.freeze({ mainnet: 8453, sepolia: 84532 }),
+  arbitrum: Object.freeze({ mainnet: 42161, sepolia: 421614 }),
+});
 
 const MAX_CONTENT_CHARS = 60_000;
 const MAX_BUNDLE_CHARS = 40_000;
@@ -88,7 +94,27 @@ const MAX_TAKE_POW_BITS = 32;
 
 const DEFAULT_ACCEPT_VALID_S = 120;
 const MIN_ACCEPT_VALID_S = 10;
-const MAX_ACCEPT_VALID_S = 300;
+const MAX_ACCEPT_VALID_S = 600;
+
+/**
+ * v0.8.0: the maker's commitment window (`valid_until_ts`) per network. Every phase before "checked" ends with it on both sides, so
+ * it is the whole time an in-app taker has, after the maker's accept, to join, fund his swap key and approve the lock, and the longest
+ * a take can hold a maker's slot. Bounded by the take-check: the window plus the maker's funding latency (60 s) and a margin (120 s)
+ * must fit in the room above its full slack at the planning-fast block time (20 s a block): mainnet 48 blocks = 960 s, Sepolia
+ * 38 blocks = 760 s (`swap-cli maker take-check`, v0.8.0 taker timing notes). Other networks keep the 120 s default.
+ */
+const ACCEPT_WINDOWS = Object.freeze({
+  eth: Object.freeze({ mainnet: 600, sepolia: 540 }),
+  // Base and Arbitrum run on the mainnet NOID gates on both networks (take-check: 48 blocks above the full slack)
+  base: Object.freeze({ mainnet: 600, sepolia: 600 }),
+  arbitrum: Object.freeze({ mainnet: 600, sepolia: 600 }),
+});
+
+/** The commitment window a maker gives on an order's network (seconds). */
+function acceptValidSForOrder(order) {
+  const byChain = order && Object.prototype.hasOwnProperty.call(ACCEPT_WINDOWS, order.chain) ? ACCEPT_WINDOWS[order.chain] : null;
+  return byChain && Object.prototype.hasOwnProperty.call(byChain, order.network) ? byChain[order.network] : DEFAULT_ACCEPT_VALID_S;
+}
 const ACCEPT_CLOCK_SKEW_S = 60;
 
 const ROLLING_DAY_S = 86_400;
@@ -112,7 +138,10 @@ const DEFAULT_LIMITS = Object.freeze({
   checkedSlackS: 300,
 });
 
-const CHAINS = Object.freeze(["eth", "sol", "btc"]);
+const CHAINS = Object.freeze(["eth", "base", "arbitrum", "sol", "btc"]);
+/** The EVM chains: one address form, one signature form, one pinned-contract rule (each network its own pins). */
+const EVM_CHAINS = Object.freeze(["eth", "base", "arbitrum"]);
+const isEvm = (chain) => typeof chain === "string" && EVM_CHAINS.includes(chain);
 const SIDES = Object.freeze(["buy-noid", "sell-noid"]);
 const DECLINE_REASONS = Object.freeze([
   "busy",
@@ -353,7 +382,7 @@ function parsePositiveBigIntInput(val, name) {
 
 function eqCounterAddr(chain, a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
-  return chain === "eth" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  return isEvm(chain) ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 function newSwapId() {
@@ -361,7 +390,7 @@ function newSwapId() {
 }
 
 function signingTargetOf(order, spec) {
-  if (order.chain === "eth") return spec.pinnedContract;
+  if (isEvm(order.chain)) return spec.pinnedContract;
   if (order.chain === "sol") return spec.pinnedProgram;
   if (order.chain === "btc") return BTC_SIGNING_TARGET;
   throw new Error(`unsupported chain "${String(order.chain)}"`);
@@ -583,14 +612,14 @@ function validateProductionGate(order, cfg = {}) {
   }
 
   let pinnedContract = null;
-  if (chain === "eth") {
+  if (isEvm(chain)) {
     if (asset === "USDT" || asset === "USDC") {
       pinnedContract = netSpec.pinnedErc20Contract;
       if (typeof pinnedContract !== "string" || !pinnedContract) {
-        return bad("UNPINNED_CONTRACT", `No pinned ERC-20 HTLC contract for eth/${network}.`);
+        return bad("UNPINNED_CONTRACT", `No pinned ERC-20 HTLC contract for ${chain}/${network}.`);
       }
       if (typeof assetSpec.tokenAddress !== "string" || !assetSpec.tokenAddress) {
-        return bad("UNPINNED_TOKEN", `No pinned token address for eth/${network}/${asset}.`);
+        return bad("UNPINNED_TOKEN", `No pinned token address for ${chain}/${network}/${asset}.`);
       }
       const orderTok = order.token;
       const cfgTok = cfg.token;
@@ -602,14 +631,14 @@ function validateProductionGate(order, cfg = {}) {
       for (const suppliedToken of [orderTok, cfgTok]) {
         if (suppliedToken !== undefined && suppliedToken !== null) {
           if (!eqCounterAddr("eth", suppliedToken, assetSpec.tokenAddress)) {
-            return bad("TOKEN_MISMATCH", `Token ${suppliedToken} does not match pinned ${asset} on eth/${network}.`);
+            return bad("TOKEN_MISMATCH", `Token ${suppliedToken} does not match pinned ${asset} on ${chain}/${network}.`);
           }
         }
       }
     } else {
       pinnedContract = netSpec.pinnedContract;
       if (typeof pinnedContract !== "string" || !pinnedContract) {
-        return bad("UNPINNED_CONTRACT", `No pinned native ETH HTLC contract for eth/${network}.`);
+        return bad("UNPINNED_CONTRACT", `No pinned native ETH HTLC contract for ${chain}/${network}.`);
       }
       if (
         (order.token !== undefined && order.token !== null) ||
@@ -630,7 +659,7 @@ function validateProductionGate(order, cfg = {}) {
         if (!eqCounterAddr("eth", suppliedContract, pinnedContract)) {
           return bad(
             "CONTRACT_MISMATCH",
-            `Contract ${suppliedContract} does not match pinned contract for eth/${network}/${asset}.`,
+            `Contract ${suppliedContract} does not match pinned contract for ${chain}/${network}/${asset}.`,
           );
         }
       }
@@ -656,7 +685,7 @@ function validateProductionGate(order, cfg = {}) {
     }
   } else if (chain === "btc") {
     if (network === "mainnet" && !btcInv.BTC_MAINNET_ENABLED) {
-      return bad("MAINNET_DISABLED", "Bitcoin mainnet is disabled (BTC_MAINNET_ENABLED === false).");
+      return bad("MAINNET_DISABLED", "Bitcoin mainnet is switched off in this build (BTC_MAINNET_ENABLED).");
     }
   }
 
@@ -966,7 +995,7 @@ function decodeSolSignature64(sig) {
 
 function sigSyntaxOk(chain, sig) {
   if (typeof sig !== "string") return false;
-  if (chain === "eth") {
+  if (isEvm(chain)) {
     if (!ETH_SIG_RE.test(sig)) return false;
     const v = parseInt(sig.slice(130), 16);
     return v === 27 || v === 28;
@@ -1038,7 +1067,7 @@ function verifyCounterpartySig({ chain, text, sig, address, btcPubkey = null, et
     if (typeof text !== "string" || !text.startsWith(SIGNING_DOMAIN_PREFIX)) return false;
     if (typeof sig !== "string") return false;
 
-    if (chain === "eth") {
+    if (isEvm(chain)) {
       const verifier = ethVerify === undefined || ethVerify === null ? defaultEthVerify : ethVerify;
       if (typeof verifier !== "function") return false;
       if (!sigSyntaxOk("eth", sig)) return false;
@@ -2010,7 +2039,7 @@ class HandoverV2 {
     const minTakePowBits = cfg.minTakePowBits === undefined ? MIN_TAKE_POW_BITS : cfg.minTakePowBits;
     assertPowBits(minTakePowBits);
 
-    const acceptValidS = cfg.acceptValidS === undefined ? DEFAULT_ACCEPT_VALID_S : cfg.acceptValidS;
+    const acceptValidS = cfg.acceptValidS === undefined ? acceptValidSForOrder(cfg.order) : cfg.acceptValidS;
     if (!Number.isSafeInteger(acceptValidS) || acceptValidS < MIN_ACCEPT_VALID_S || acceptValidS > MAX_ACCEPT_VALID_S) {
       throw new Error(`acceptValidS must be an integer between ${MIN_ACCEPT_VALID_S} and ${MAX_ACCEPT_VALID_S}`);
     }
@@ -2861,17 +2890,57 @@ class HandoverV2 {
 
     s.bob = { noid: this.cfg.own.bobNoid, counterAddr, btcPubkey: bobBtcPubkey };
     this.go("bob_signing_addresses", at);
-    this.act(out, "sign_message", {
-      purpose: "addresses",
-      chain: order.chain,
-      text: signingTextV2("addresses", {
+    this.act(out, "sign_message", this._bobSignArgs("addresses"));
+    return out;
+  }
+
+  /** The sign_message arguments of Bob's two signatures ("addresses", "checked"), from the state alone. */
+  _bobSignArgs(purpose) {
+    const s = this.s;
+    const extra =
+      purpose === "addresses"
+        ? { bob_noid: s.bob.noid, bob_counter_addr: s.bob.counterAddr }
+        : { bob_counter_addr: s.bob.counterAddr, digest: s.bundle.digest };
+    return {
+      purpose,
+      chain: this.cfg.order.chain,
+      text: signingTextV2(purpose, {
         ...this._signingContextBase(),
-        bob_noid: s.bob.noid,
-        bob_counter_addr: s.bob.counterAddr,
+        ...extra,
         ...(s.bob.btcPubkey ? { bob_btc_pubkey: s.bob.btcPubkey } : {}),
       }),
-    });
-    return out;
+    };
+  }
+
+  /**
+   * The local step Bob's current phase waits for, as the action that asked for it. A restart loses the helper that was running, and the machine never asks
+   * twice: the caller runs it again from this. Harmless to repeat: every helper result and fact is checked against the phase. Bob only; [] otherwise.
+   */
+  pendingLocalActions() {
+    const out = newOut();
+    const s = this.s;
+    if (s.stopped || s.finished || this.role !== "bob") return out.actions;
+    const order = this.cfg.order;
+    switch (s.phase) {
+      case "bob_setup":
+        this.act(out, "wallet_setup", { role: "bob", chain: order.chain, network: order.network, asset: order.asset, swap_id: s.swapId });
+        break;
+      case "bob_signing_addresses":
+        this.act(out, "sign_message", this._bobSignArgs("addresses"));
+        break;
+      case "bundle_wait_tip":
+        this.act(out, "read_tip", { swap_id: s.swapId });
+        break;
+      case "joining":
+        this.act(out, "join_bob", { swap_id: s.swapId });
+        break;
+      case "bob_signing_checked":
+        this.act(out, "sign_message", this._bobSignArgs("checked"));
+        break;
+      default:
+        break;
+    }
+    return out.actions;
   }
 
   onSigned(out, r, at) {
@@ -2934,7 +3003,7 @@ class HandoverV2 {
     const wantQuote = BigInt(s.lockedQuoteUnits);
     let hc;
 
-    if (order.chain === "eth") {
+    if (isEvm(order.chain)) {
       const params = bundle.params;
       if (!isPlainObject(params)) return fail("bundle", "ETH bundle missing params object");
       hc = params.h_create;
@@ -2953,14 +3022,15 @@ class HandoverV2 {
       }
       const eth = params.eth;
       if (!isPlainObject(eth)) return fail("bundle", "ETH bundle missing params.eth");
-      const expectedChainId = ETH_CHAIN_IDS[order.network];
+      const ids = EVM_CHAIN_IDS[order.chain];
+      const expectedChainId = ids && Object.prototype.hasOwnProperty.call(ids, order.network) ? ids[order.network] : null;
       if (!Number.isSafeInteger(eth.chain_id) || eth.chain_id !== expectedChainId) {
         return fail("terms", "ETH bundle eth.chain_id missing or mismatched");
       }
       if (typeof eth.bob_sender !== "string" || !eqCounterAddr("eth", eth.bob_sender, s.bob.counterAddr)) {
         return fail("bundle", "ETH bundle eth.bob_sender missing or mismatched");
       }
-      const aliceEthChk = validateQuoteAddress("eth", order.network, order.asset, eth.alice_receiver, this.specOpts);
+      const aliceEthChk = validateQuoteAddress(order.chain, order.network, order.asset, eth.alice_receiver, this.specOpts);
       if (
         !aliceEthChk.ok ||
         eqCounterAddr("eth", eth.alice_receiver, s.bob.counterAddr) ||
@@ -3160,21 +3230,11 @@ class HandoverV2 {
 
   maybeSignChecked(out, at) {
     const s = this.s;
-    const order = this.cfg.order;
     if (s.stopped || s.phase !== "await_ready") return;
     if (this._checkCommitmentExpired(out, at)) return;
     if (!(s.facts.bobDepositCovered && s.facts.bobApprovalInForce)) return;
     this.go("bob_signing_checked", at);
-    this.act(out, "sign_message", {
-      purpose: "checked",
-      chain: order.chain,
-      text: signingTextV2("checked", {
-        ...this._signingContextBase(),
-        bob_counter_addr: s.bob.counterAddr,
-        digest: s.bundle.digest,
-        ...(s.bob.btcPubkey ? { bob_btc_pubkey: s.bob.btcPubkey } : {}),
-      }),
-    });
+    this.act(out, "sign_message", this._bobSignArgs("checked"));
   }
 
   // ------------------------------------------------------------------ Alice Steps (NOID seller)
@@ -3435,6 +3495,8 @@ module.exports = {
   MIN_CONFIGURABLE_POW_BITS,
   MAX_TAKE_POW_BITS,
   DEFAULT_ACCEPT_VALID_S,
+  ACCEPT_WINDOWS,
+  acceptValidSForOrder,
   MIN_ACCEPT_VALID_S,
   MAX_ACCEPT_VALID_S,
   ROLLING_DAY_S,
@@ -3444,6 +3506,8 @@ module.exports = {
   COOLDOWN_SCHEDULE_S,
   DEFAULT_LIMITS,
   CHAINS,
+  EVM_CHAINS,
+  EVM_CHAIN_IDS,
   SIDES,
   DECLINE_REASONS,
   REFUSED_CODES,

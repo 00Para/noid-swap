@@ -192,12 +192,52 @@ function runner(opts) {
   return { env, exec };
 }
 
-/** The user's SID, from `whoami.exe /user /fo csv /nh`. */
+function asyncRunner(opts) {
+  const env = opts.env || process.env;
+  const execAsync =
+    opts.execAsync ||
+    ((file, args, o) =>
+      new Promise((resolve, reject) => {
+        childProcess.execFile(
+          file,
+          args,
+          { ...o, shell: false, windowsHide: true, encoding: "utf8", timeout: EXEC_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+          (err, stdout, stderr) => {
+            if (err) {
+              if (stderr !== undefined && err.stderr === undefined) err.stderr = stderr;
+              if (typeof err.code === "number" && err.status === undefined) err.status = err.code;
+              reject(err);
+              return;
+            }
+            resolve(String(stdout || ""));
+          },
+        );
+      }));
+  return { env, execAsync };
+}
+
+let cachedProcessUserSid = null;
+
+/** The user's SID, from `whoami.exe /user /fo csv /nh`. Cached for the process lifetime when using the real system runner. */
 function windowsUserSid(opts = {}) {
+  const customRunner = !!(opts && (opts.exec || opts.env));
+  if (!customRunner && cachedProcessUserSid) return cachedProcessUserSid;
   const { env, exec } = runner(opts);
   const out = String(exec(winPath(env, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { env: childEnv(env, {}) }));
   const m = /,"(S-1-[0-9-]+)"\s*$/m.exec(out);
   if (!m) throw new Error("the user's identity could not be read");
+  if (!customRunner) cachedProcessUserSid = m[1];
+  return m[1];
+}
+
+async function windowsUserSidAsync(opts = {}) {
+  const customRunner = !!(opts && (opts.execAsync || opts.exec || opts.env));
+  if (!customRunner && cachedProcessUserSid) return cachedProcessUserSid;
+  const { env, execAsync } = asyncRunner(opts);
+  const out = String(await execAsync(winPath(env, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { env: childEnv(env, {}) }));
+  const m = /,"(S-1-[0-9-]+)"\s*$/m.exec(out);
+  if (!m) throw new Error("the user's identity could not be read");
+  if (!customRunner) cachedProcessUserSid = m[1];
   return m[1];
 }
 
@@ -341,19 +381,113 @@ function makeOwnerOnlyDir(dir, opts = {}) {
   if (!r.ok) throw Object.assign(new Error(`the folder is not owner-only after it was made so: ${r.why}`), r.detail ? { detail: r.detail } : {});
 }
 
+/** Async counterpart of checkOwnerOnly for non-blocking background cache refreshes (never used for { fresh: true } spend checks). */
+async function checkOwnerOnlyAsync(dir, opts = {}) {
+  const platform = opts.platform || process.platform;
+  const fs = opts.fs || nodeFs;
+  try {
+    if (platform === "win32") {
+      checkWindowsPath(dir);
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return fail("the folder is not a plain folder");
+      const { env, execAsync } = asyncRunner(opts);
+      const cmd = aclReadCommand(dir, env);
+      let sddl;
+      try {
+        sddl = String(await execAsync(cmd.file, cmd.args, { env: cmd.env })).trim();
+      } catch (e) {
+        return { ...fail("the folder's access list could not be read"), detail: execDetail(e) };
+      }
+      let sid;
+      try {
+        sid = opts.userSid || (await windowsUserSidAsync(opts));
+      } catch (e) {
+        return { ...fail("the user's identity could not be read"), detail: execDetail(e) };
+      }
+      const r = sddlOwnerOnly(sddl, sid, { requireProtected: !!opts.requireProtected });
+      return r.ok ? r : { ...r, detail: `descriptor ${sddl.replace(/\s+/g, "").slice(0, 400)}` };
+    }
+    if (platform === "darwin") {
+      if (typeof dir !== "string" || !path.posix.isAbsolute(dir)) return fail("the folder is not an absolute path");
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return fail("the folder is not a plain folder");
+      const uid = (opts.getuid || process.getuid).call(process);
+      if (st.uid !== uid) return fail("the folder is owned by someone else");
+      if ((st.mode & 0o077) !== 0) return fail("the folder is open to its group or to others");
+      const { execAsync } = asyncRunner(opts);
+      let text;
+      try {
+        text = String(await execAsync("/bin/ls", ["-lde", dir], { env: { LC_ALL: "C" } }));
+      } catch {
+        return fail("the folder's access list could not be read");
+      }
+      if (lsHasAcl(text)) return fail("the folder has an access list entry: it is not owner-only");
+      return { ok: true, why: null };
+    }
+    return fail("this system is not supported");
+  } catch {
+    return fail("the folder could not be examined");
+  }
+}
+
 /**
  * The program's `folderGuard(dir, { fresh })`: the result is cached for 10 seconds per folder (for views) unless `fresh` (before a spend). Only the data
  * folder itself must be protected from inheritance; run folders inherit from it.
+ * On non-fresh cache expiry, triggers a deduplicated async refresh (via `execFile`) and returns the last cached result so periodic views never freeze
+ * the main/server event loop. `{ fresh: true }` always runs synchronously and fail-closed.
  */
 function createFolderGuard({ dataDir, now = Date.now, ...opts } = {}) {
   const cache = new Map();
-  const norm = (d) => (opts.platform || process.platform) === "win32" ? path.win32.normalize(String(d)).replace(/[\\/]+$/, "").toLowerCase() : path.posix.normalize(String(d));
+  const refreshing = new Set();
+  const gen = new Map();
+  const platform = opts.platform || process.platform;
+  const norm = (d) => (platform === "win32" ? path.win32.normalize(String(d)).replace(/[\\/]+$/, "").toLowerCase() : path.posix.normalize(String(d)));
   const dataKey = dataDir ? norm(dataDir) : null;
+  const canAsyncRefresh = typeof opts.execAsync === "function" || !opts.exec;
+  let guardUserSid = opts.userSid || null;
+
+  const resolveSyncSid = () => {
+    if (platform !== "win32" || guardUserSid) return guardUserSid;
+    try {
+      guardUserSid = windowsUserSid(opts);
+    } catch {
+      return null;
+    }
+    return guardUserSid;
+  };
+
   return function folderGuard(dir, o = {}) {
     const key = norm(dir);
     const hit = cache.get(key);
-    if (!o.fresh && hit && now() - hit.at < CACHE_MS) return hit.r;
-    const r = checkOwnerOnly(dir, { ...opts, requireProtected: key === dataKey });
+    if (!o.fresh && hit) {
+      if (now() - hit.at < CACHE_MS) return hit.r;
+      if (canAsyncRefresh) {
+        if (!refreshing.has(key)) {
+          refreshing.add(key);
+          const myGen = (gen.get(key) || 0) + 1;
+          gen.set(key, myGen);
+          const reqOpts = { ...opts, ...(guardUserSid ? { userSid: guardUserSid } : {}), requireProtected: key === dataKey };
+          checkOwnerOnlyAsync(dir, reqOpts)
+            .then((r) => {
+              if (gen.get(key) === myGen) {
+                cache.set(key, { at: now(), r });
+              }
+            })
+            .catch(() => {
+              if (gen.get(key) === myGen) {
+                cache.set(key, { at: now(), r: fail("the folder could not be examined") });
+              }
+            })
+            .finally(() => {
+              refreshing.delete(key);
+            });
+        }
+        return hit.r;
+      }
+    }
+    const sid = resolveSyncSid();
+    const r = checkOwnerOnly(dir, { ...opts, ...(sid ? { userSid: sid } : {}), requireProtected: key === dataKey });
+    gen.set(key, (gen.get(key) || 0) + 1);
     cache.set(key, { at: now(), r });
     return r;
   };
@@ -373,6 +507,7 @@ module.exports = {
   windowsUserSid,
   lsHasAcl,
   checkOwnerOnly,
+  checkOwnerOnlyAsync,
   makeOwnerOnlyDir,
   createFolderGuard,
 };

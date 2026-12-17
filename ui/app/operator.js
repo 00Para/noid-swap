@@ -21,6 +21,8 @@
     fetchedAt: 0, // Date.now() of the last successful fetch
     skew: 0, // server clock - browser clock, seconds
     error: null,
+    errorStatus: null,
+    unknownRole: false,
     token: null,
     health: null,
     runResult: null,
@@ -44,17 +46,45 @@
     mainPicture: null, // program mode: { act } while "The two locks, from now" is drawn on the main view (redrawn every second)
     practice: null, // program mode: the answer of GET /api/practice while the practice swap's screen is open (lib/practice.js; memory only, never a swap of the list)
     practiceAskedAt: 0, // Date.now() of the last read the practice's wait count asked for at zero
+    openingSwapId: null, // program mode: newly created/accepted swap id during its brief setup grace window
+    openingSwapSince: 0, // Date.now() when openingSwapId started loading
+    pollFailures: 0, // consecutive transient background poll failures while already loaded
+    pollFailedSince: 0, // Date.now() when consecutive transient background poll failures began
   };
+  const OPENING_GRACE_MS = 12_000;
+  const POLL_LOST_MS = 60_000;
 
   // Concurrency guards & pointer-active render deferral (never wipe a clicked button mid-press)
   let navSeq = 0;
   let pollSeq = 0;
+  let pollInFlight = 0;
+  let forcedInFlight = 0;
   let programBusy = false;
   let boardSlotBusy = false;
   let pointerActive = false;
   let pointerTimer = null;
   let flushTimer = null;
+  let openingGraceTimer = null;
   let pendingRender = false;
+  const clearOpeningGraceTimer = () => {
+    if (openingGraceTimer !== null) {
+      clearTimeout(openingGraceTimer);
+      openingGraceTimer = null;
+    }
+  };
+  const scheduleOpeningGraceExpiry = () => {
+    if (openingGraceTimer !== null || !state.openingSwapId || !state.openingSwapSince) return;
+    const remaining = Math.max(0, OPENING_GRACE_MS - (Date.now() - state.openingSwapSince)) + 20;
+    openingGraceTimer = setTimeout(() => {
+      openingGraceTimer = null;
+      if (state.openingSwapId) {
+        state.openingSwapId = null;
+        state.openingSwapSince = 0;
+        state.lastSig = null;
+        render({ immediate: true });
+      }
+    }, remaining);
+  };
   const flushPendingRender = () => {
     flushTimer = null;
     if (!pointerActive && pendingRender) {
@@ -320,6 +350,15 @@
 
   /** The address cut into groups of four (lib/launchfacts.js), or null for anything that is not an address. */
   const addrGroups = (a) => (window.NoidLaunch && typeof a === "string" ? window.NoidLaunch.groups(a) : null);
+  /** Subtle chain tint class for whole addresses (`addr-noid`, `addr-eth`, `addr-sol`, `addr-btc`). */
+  function addrChainClass(addr) {
+    const s = String(addr || "").trim();
+    if (/^o1/i.test(s)) return "addr-noid";
+    if (/^0x[0-9a-fA-F]{40}$/.test(s)) return "addr-eth";
+    if (/^(?:bc1|tb1|bcrt1|[13mn2])[a-zA-Z0-9]{20,}$/.test(s)) return "addr-btc";
+    if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return "addr-sol";
+    return "";
+  }
   /** The groups of an address as the children of a span.addr-whole: one span.g each. The gaps are margins (launch.css), not characters, so a copy by hand has no spaces. */
   const groupSpans = (g) => g.map((x) => el("span", { class: "g", text: x }));
 
@@ -329,9 +368,10 @@
    */
   function addrWhole(addr, label) {
     const g = addrGroups(addr);
+    const cc = addrChainClass(addr);
     const btn = el("button", { type: "button", class: "copy", title: "Copy", "aria-label": `Copy ${label || "address"}` }, icon("copy"), el("span", { class: "glyph", "aria-hidden": "true", dataset: { rest: "" } }));
     btn.addEventListener("click", () => copyText(String(addr), btn, label || "address"));
-    return el("span", { class: "addr-whole" }, g ? groupSpans(g) : el("span", { class: "g", text: String(addr) }), btn);
+    return el("span", { class: cc ? `addr-whole ${cc}` : "addr-whole" }, g ? groupSpans(g) : el("span", { class: "g", text: String(addr) }), btn);
   }
 
   function copyButton(full, label, text, opts) {
@@ -339,8 +379,9 @@
     const shown = text || short(full);
     if (g) {
       // R3: the whole address, in its groups, inside the button's text (every other call keeps the shortened value)
+      const cc = addrChainClass(full);
       const mk = (cls) => {
-        const b = el("button", { type: "button", class: cls, title: String(full), "aria-label": `Copy ${label || "value"}` }, opts.icon ? icon("copy") : null, el("span", { class: "txt" }, el("span", { class: "addr-whole" }, groupSpans(g))), opts.icon ? null : icon("copy"), el("span", { class: "glyph", "aria-hidden": "true", dataset: { rest: "" } }));
+        const b = el("button", { type: "button", class: cls, title: String(full), "aria-label": `Copy ${label || "value"}` }, opts.icon ? icon("copy") : null, el("span", { class: "txt" }, el("span", { class: cc ? `addr-whole ${cc}` : "addr-whole" }, groupSpans(g))), opts.icon ? null : icon("copy"), el("span", { class: "glyph", "aria-hidden": "true", dataset: { rest: "" } }));
         b.addEventListener("click", () => copyText(String(full), b, label));
         return b;
       };
@@ -580,16 +621,28 @@
   }
 
   // ------------------------------------------------------------ data
+  const FETCH_TIMEOUT_MS = 15_000;
   async function getJson(url, init) {
     // every /api request carries the per-start key (the server answers 401 without it, GETs included)
-    const r = await fetch(url, { cache: "no-store", ...init, headers: { ...(state.token ? { "x-swap-token": state.token } : {}), ...((init && init.headers) || {}) } });
-    const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
-    if (!r.ok) {
-      const err = new Error(j.error || `HTTP ${r.status}`);
-      err.status = r.status;
-      throw err;
+    const ac = typeof AbortController === "function" && !(init && init.signal) ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS) : null;
+    try {
+      const r = await fetch(url, {
+        cache: "no-store",
+        ...init,
+        ...(ac ? { signal: ac.signal } : {}),
+        headers: { ...(state.token ? { "x-swap-token": state.token } : {}), ...((init && init.headers) || {}) },
+      });
+      const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+      if (!r.ok) {
+        const err = new Error(j.error || `HTTP ${r.status}`);
+        err.status = r.status;
+        throw err;
+      }
+      return j;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
-    return j;
   }
 
   const AGE_KEYS = new Set(["age_s", "base_fee_age_s"]);
@@ -641,51 +694,175 @@
     return r;
   }
 
+  /** True while a newly created/accepted swap is still within its brief initial setup grace window (purely initial folder-not-ready, never masking HTTP 401/403/500 or unknown-role errors). */
+  function isOpeningSwapGrace() {
+    if (!state.program || state.screen !== "swap" || !state.swap) return false;
+    if (!state.openingSwapId || state.openingSwapId !== state.swap) return false;
+    if (state.unknownRole) return false;
+    if (state.errorStatus !== null && state.errorStatus !== 404) return false;
+    if (state.payload && state.payload.readable !== false) return false;
+    if (Date.now() - state.openingSwapSince >= OPENING_GRACE_MS) {
+      state.openingSwapId = null;
+      state.openingSwapSince = 0;
+      clearOpeningGraceTimer();
+      return false;
+    }
+    return true;
+  }
+
+  function isTransientPollError(err) {
+    if (!err) return true;
+    if (err.name === "AbortError") return true;
+    const st = typeof err.status === "number" ? err.status : 0;
+    return !st || st === 502 || st === 503 || st === 504;
+  }
+
+  function pollReconnectLevel() {
+    if (state.pollFailures < 3) return null;
+    if (state.pollFailures >= 6 || (state.pollFailedSince > 0 && Date.now() - state.pollFailedSince >= POLL_LOST_MS)) return "danger";
+    return "info";
+  }
+
+  function pollReconnectBanner(swapContext) {
+    const lv = pollReconnectLevel();
+    if (!lv) return null;
+    if (lv === "danger") {
+      return el(
+        "div",
+        { class: "alarm danger poll-reconnect", role: "alert" },
+        icon("alert"),
+        el("span", { class: "lv", text: "Connection lost" }),
+        el("span", { class: "tx", text: "Lost connection to local program — displayed state may be stale." })
+      );
+    }
+    return el(
+      "div",
+      { class: "alarm info poll-reconnect", role: "status" },
+      icon("info"),
+      el("span", { class: "lv", text: "Reconnecting" }),
+      el("span", { class: "tx", text: swapContext ? "Connection to the local program blipped — keeping your swap on screen and retrying…" : "Connection to the local program blipped — retrying…" })
+    );
+  }
+
   async function loadProgram(force, opts) {
-    const myPoll = ++pollSeq;
-    const navAtStart = opts && opts.myNav !== undefined ? opts.myNav : navSeq;
-    const screenAtStart = state.screen;
-    const swapAtStart = state.swap;
-    const settled = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
-    const progP = settled(getJson("/api/program"));
-    const runP = screenAtStart === "swap" && swapAtStart ? settled(getJson("/api/run?swap=" + encodeURIComponent(swapAtStart))) : null;
-    const pracP = screenAtStart === "practice" ? settled(getJson("/api/practice")) : null;
-    const [progR, runR, pracR] = await Promise.all([progP, runP, pracP]);
-    if (myPoll !== pollSeq || navAtStart !== navSeq) return;
-    if (progR.ok) {
-      state.program = progR.v;
-      state.error = null;
-      observeProgramChime(state.program);
-    } else {
-      state.error = progR.e.message || String(progR.e);
-    }
-    if (runR && state.screen === "swap" && state.swap === swapAtStart) {
-      if (runR.ok) {
-        state.payload = runR.v;
-        state.skew = (state.payload.server_now || state.payload.generated_at || 0) - Math.floor(Date.now() / 1000);
-        state.fetchedAt = Date.now();
-        state.error = null;
-        if (!chooseProgramRole()) state.error = "The role of this swap is not known, so nothing of it is shown or run.";
+    // Never let a background non-forced poll overlap an in-flight load or bump pollSeq over an active force:true navigation (e.g. openSwap).
+    if (!force && (pollInFlight > 0 || forcedInFlight > 0)) return;
+    pollInFlight += 1;
+    if (force) forcedInFlight += 1;
+    try {
+      const myPoll = ++pollSeq;
+      const navAtStart = opts && opts.myNav !== undefined ? opts.myNav : navSeq;
+      const screenAtStart = state.screen;
+      const swapAtStart = state.swap;
+      const settled = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
+      const progP = settled(getJson("/api/program"));
+      const runP = screenAtStart === "swap" && swapAtStart ? settled(getJson("/api/run?swap=" + encodeURIComponent(swapAtStart))) : null;
+      const pracP = screenAtStart === "practice" ? settled(getJson("/api/practice")) : null;
+      const [progR, runR, pracR] = await Promise.all([progP, runP, pracP]);
+      if (myPoll !== pollSeq || navAtStart !== navSeq) return;
+      const swapActive = !!(runR && state.screen === "swap" && state.swap === swapAtStart);
+      const keepWarmSwap = !force && swapActive && !!state.payload && state.payload.readable !== false;
+      const keepWarmProg = !force && !swapActive && !!state.program;
+      let anyFailed = false;
+      let anyTransientFailed = false;
+      if (progR.ok) {
+        state.program = progR.v;
+        window.NoidShowTestNetworks = !!(progR.v && progR.v.show_test_networks === true);
+        if (!swapActive || (runR && runR.ok)) {
+          state.error = null;
+          state.errorStatus = null;
+          state.unknownRole = false;
+        }
+        observeProgramChime(state.program);
       } else {
-        state.error = runR.e.message || String(runR.e);
+        anyFailed = true;
+        const transient = isTransientPollError(progR.e);
+        if (transient) anyTransientFailed = true;
+        if (!transient || (!keepWarmSwap && !keepWarmProg)) {
+          state.error = progR.e.message || String(progR.e);
+          state.errorStatus = typeof progR.e.status === "number" ? progR.e.status : null;
+          state.unknownRole = false;
+        }
       }
-    }
-    if (pracR && state.screen === "practice") {
-      // the practice swap's own read: the practice route only; nothing of a real swap is read for it
-      if (pracR.ok) {
-        state.practice = pracR.v;
-        const sn = state.practice.session && state.practice.session.payload ? state.practice.session.payload.server_now : 0;
-        if (sn) state.skew = sn - Math.floor(Date.now() / 1000);
-        state.fetchedAt = Date.now();
-        state.error = null;
+      if (swapActive) {
+        if (runR.ok) {
+          state.payload = runR.v;
+          state.skew = (state.payload.server_now || state.payload.generated_at || 0) - Math.floor(Date.now() / 1000);
+          state.fetchedAt = Date.now();
+          if (progR.ok || (isTransientPollError(progR.e) && keepWarmSwap)) {
+            state.error = null;
+            state.errorStatus = null;
+          }
+          if (!chooseProgramRole()) {
+            state.error = "The role of this swap is not known, so nothing of it is shown or run.";
+            state.errorStatus = null;
+            state.unknownRole = true;
+            state.openingSwapId = null;
+            state.openingSwapSince = 0;
+            clearOpeningGraceTimer();
+          } else {
+            state.unknownRole = false;
+            if (state.payload.readable !== false) {
+              state.openingSwapId = null;
+              state.openingSwapSince = 0;
+              clearOpeningGraceTimer();
+            }
+          }
+        } else {
+          anyFailed = true;
+          const transient = isTransientPollError(runR.e);
+          if (transient) anyTransientFailed = true;
+          if (!transient || !keepWarmSwap) {
+            state.error = runR.e.message || String(runR.e);
+            state.errorStatus = typeof runR.e.status === "number" ? runR.e.status : null;
+            state.unknownRole = false;
+          }
+        }
+      }
+      if (pracR && state.screen === "practice") {
+        // the practice swap's own read: the practice route only; nothing of a real swap is read for it
+        if (pracR.ok) {
+          state.practice = pracR.v;
+          const sn = state.practice.session && state.practice.session.payload ? state.practice.session.payload.server_now : 0;
+          if (sn) state.skew = sn - Math.floor(Date.now() / 1000);
+          state.fetchedAt = Date.now();
+          if (progR.ok || (isTransientPollError(progR.e) && keepWarmProg)) {
+            state.error = null;
+            state.errorStatus = null;
+          }
+        } else {
+          anyFailed = true;
+          const transient = isTransientPollError(pracR.e);
+          if (transient) anyTransientFailed = true;
+          if (!transient || !state.practice || force) {
+            state.error = pracR.e.message || String(pracR.e);
+            state.errorStatus = typeof pracR.e.status === "number" ? pracR.e.status : null;
+          }
+        }
+      }
+      if (anyFailed) {
+        if (anyTransientFailed) {
+          if (state.pollFailures === 0) state.pollFailedSince = Date.now();
+          state.pollFailures += 1;
+        } else {
+          state.pollFailures = 0;
+          state.pollFailedSince = 0;
+        }
       } else {
-        state.error = pracR.e.message || String(pracR.e);
+        state.pollFailures = 0;
+        state.pollFailedSince = 0;
       }
+      const reconnectLevel = pollReconnectLevel() || "";
+      const sig = [window.NoidProgram.signature(state.program), state.screen, state.swap || "", state.error || "", reconnectLevel, isOpeningSwapGrace() ? "opening" : "", state.pgMsg ? state.pgMsg.text : "", state.screen === "swap" && state.payload && !state.error ? signature() : "", state.screen === "practice" && window.NoidPractice ? window.NoidPractice.signature(state.practice) : ""].join("|");
+      if (!force && sig === state.lastSig) return;
+      state.lastSig = sig;
+      // a navigation (openSwap) closes the screen over the page only now, as its own screen is drawn
+      if (opts && typeof opts.beforeShow === "function") opts.beforeShow();
+      render(force ? { immediate: true } : undefined);
+    } finally {
+      pollInFlight = Math.max(0, pollInFlight - 1);
+      if (force) forcedInFlight = Math.max(0, forcedInFlight - 1);
     }
-    const sig = [window.NoidProgram.signature(state.program), state.screen, state.swap || "", state.error || "", state.pgMsg ? state.pgMsg.text : "", state.screen === "swap" && state.payload && !state.error ? signature() : "", state.screen === "practice" && window.NoidPractice ? window.NoidPractice.signature(state.practice) : ""].join("|");
-    if (!force && sig === state.lastSig) return;
-    state.lastSig = sig;
-    render(force ? { immediate: true } : undefined);
   }
 
   function chooseRole() {
@@ -826,11 +1003,14 @@
           return true;
         })
       : [];
-    const sig = JSON.stringify([bSig, view.alarms.length === 0, view.status === "lost", alarms.map((a) => [a.id || "", a.level, a.text])]);
+    const reconnectLevel = state.program ? pollReconnectLevel() : null;
+    const sig = JSON.stringify([bSig, reconnectLevel, view.alarms.length === 0, view.status === "lost", alarms.map((a) => [a.id || "", a.level, a.text])]);
     if (sig === state.alarmsSig && root.firstChild) return;
     state.alarmsSig = sig;
     clear(root);
     for (const b of bNodes) root.appendChild(b);
+    const rb = reconnectLevel ? pollReconnectBanner(true) : null;
+    if (rb) root.appendChild(rb);
     if (!view.alarms.length) {
       if (view.status === "lost") {
         const lostAsset = evmQuoteAsset(view);
@@ -1651,6 +1831,11 @@
       clear($("alarms"));
       addBanners($("alarms"));
       if (window.NoidActions) window.NoidActions.renderPanel(null);
+      if (isOpeningSwapGrace()) {
+        scheduleOpeningGraceExpiry();
+        $("swap-head").appendChild(el("div", { class: "empty" }, el("h2", { text: "Setting up swap…" }), el("p", { class: "plain", text: "Preparing swap keys and reading the chains…" })));
+        return;
+      }
       $("swap-head").appendChild(el("div", { class: "empty" }, el("h2", { text: "This swap cannot be shown" }), el("p", { class: "plain", text: state.error ? `The program did not give it: ${state.error}` : "The swap's folder cannot be read." }), el("button", { type: "button", class: "btn", onclick: () => goScreen("list") }, "Back to your swaps")));
       return;
     }
@@ -1685,7 +1870,7 @@
     if (kind === "join") window.NoidActions.renderJoin(state.payload);
     else window.NoidActions.renderStart(state.payload);
     window.NoidActions.renderPanel(state.payload, { folded: true });
-    document.title = kind === "join" ? "Join a swap, No1d Swap" : "Start a swap, No1d Swap";
+    pageTitle(kind === "join" ? "Join a swap, No1d Swap" : "Start a swap, No1d Swap");
   }
 
   // What this page shows and never shows: in program mode it is the foot of the list and the forms, and inside the "Details" fold on a swap's page.
@@ -1700,7 +1885,7 @@
     addBanners(clear($("alarms")));
     window.NoidActions.program.renderStart(state.payload, state.role, state.cardClaims);
     window.NoidActions.renderPanel(state.payload, { folded: true });
-    document.title = "Your swap, No1d Swap";
+    pageTitle("Your swap, No1d Swap");
   }
 
   const phaseLabel = (role, id) => {
@@ -1709,10 +1894,34 @@
   };
 
   /** What the bar's menu and the list's buttons ask for. */
+  /** The page's own title, unless a screen is open over the page (Offers, Provide Liquidity, Solana, Bitcoin): that screen names the tab, and gives the page's title back when it closes. */
+  function overPanelOpen() {
+    for (const id of ["ob-root", "lp-root", "sol-root", "btc-root"]) {
+      const n = $(id);
+      if (n && !n.hidden) return true;
+    }
+    return false;
+  }
+  function pageTitle(t) {
+    if (overPanelOpen()) return;
+    document.title = t;
+  }
+
   function progHandlers() {
     return {
       go: goScreen,
-      refresh: () => load(true),
+      refresh: () => {
+        const jobs = [Promise.resolve(load(true))];
+        const obRoot = $("ob-root");
+        if (obRoot && !obRoot.hidden && orderbookPanel && typeof orderbookPanel.refresh === "function") {
+          jobs.push(Promise.resolve(orderbookPanel.refresh()));
+        }
+        const lpRoot = $("lp-root");
+        if (lpRoot && !lpRoot.hidden && liquidityPanel && typeof liquidityPanel.refresh === "function") {
+          jobs.push(Promise.resolve(liquidityPanel.refresh()));
+        }
+        return Promise.all(jobs);
+      },
       open: (what) => askProgram(what),
       openSwap,
       openBoard: openSwap,
@@ -1743,7 +1952,7 @@
       const r = await window.NoidProgram.makeSlot(role);
       if (r.ok) {
         await load(true);
-        await openSwap(r.swap);
+        await openSwap(r.swap, { creating: true });
       } else {
         state.pgMsg = { kind: "danger", text: `The board swap was not made: ${r.error}` };
         state.lastSig = null;
@@ -1759,8 +1968,15 @@
     state.payload = null;
     state.view = null;
     state.error = null;
+    state.errorStatus = null;
+    state.unknownRole = false;
     state.runResult = null;
     state.alarmsSig = "";
+    state.openingSwapId = null;
+    state.openingSwapSince = 0;
+    clearOpeningGraceTimer();
+    state.pollFailures = 0;
+    state.pollFailedSince = 0;
     // leaving a swap forgets its approval form (the typed amount and the ticks); a redraw of the same swap keeps it
     if (window.NoidActions && window.NoidActions.clearStart) window.NoidActions.clearStart({ leaving: true });
     if (window.NoidBoard && window.NoidBoard.reset) window.NoidBoard.reset();
@@ -1831,43 +2047,67 @@
     return window.NoidProgramWords ? window.NoidProgramWords.programWords(v) : v;
   }
 
-  async function openSwap(id) {
+  /** Runs a navigation's `beforeShow` (program.js closePanels, the Offers screen's close) once the next screen is ready, right before it is drawn. True when it closed a screen. */
+  function runBeforeShow(opts) {
+    if (!opts || typeof opts.beforeShow !== "function") return false;
+    try {
+      return opts.beforeShow() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function openSwap(id, opts) {
     const myNav = ++navSeq;
     if (state.screen === "practice") {
       await leavePractice();
-      if (myNav !== navSeq) return;
+      if (myNav !== navSeq) return false;
     }
     state.pgForm = null;
     state.pgMsg = null;
     leaveSwap();
     state.swap = id;
     state.screen = "swap";
-    await loadProgram(true, { myNav });
-    if (myNav !== navSeq) return;
+    if (opts && opts.creating) {
+      state.openingSwapId = id;
+      state.openingSwapSince = Date.now();
+    }
+    // an open screen over the page (Offers, Provide Liquidity, Solana, Bitcoin) stays until the swap is read, then closes as the swap is drawn: no flash of the old page
+    await loadProgram(true, { myNav, beforeShow: opts && typeof opts.beforeShow === "function" ? () => runBeforeShow(opts) : null });
+    if (myNav !== navSeq) return false;
+    runBeforeShow(opts);
     // focus goes to the swap's title in the breadcrumb (as New swap and Settings put it on their heading), so that a keyboard user starts at the top of this swap, not on the page
     const t = $("pg-swapbar") ? $("pg-swapbar").querySelector(".pg-label") : null;
     if (t && t.focus) {
       t.setAttribute("tabindex", "-1");
       focusNoScroll(t);
     }
+    return true;
   }
 
+  /**
+   * Opens a screen of the page. `opts.beforeShow` (program.js closePanels, the Offers screen's close) runs once the screen's own reads are done, right before it is
+   * drawn, so an open screen over the page never gives way to the old page first. Focus goes to the heading and the page to its top only on a real change of
+   * screen (another screen, a screen over the page closed, or `opts.transition`), never on the list's own chain filter. True when it drew, false when a newer
+   * navigation took over.
+   */
   async function goScreen(screen, opts) {
     const myNav = ++navSeq;
+    const fromScreen = state.screen;
     state.pgMsg = null;
     state.pgForm = null;
     leaveSwap();
     // leaving the practice ends it (a practice swap is never kept); entering it starts at the chooser
     if (state.screen === "practice" && screen !== "practice") {
       await leavePractice();
-      if (myNav !== navSeq) return;
+      if (myNav !== navSeq) return false;
     }
     const PG = window.NoidProgram;
     if (screen === "new") {
       const ns = (state.program && state.program.new_swap_allowed) || { ok: false };
       if (ns.ok) {
         const st = await PG.loadSettings(); // only to fill the form: a failure leaves the fields empty
-        if (myNav !== navSeq) return;
+        if (myNav !== navSeq) return false;
         const fromOffer = !!(opts && opts.offer === true);
         const initialProfile = opts && typeof opts.profile === "string" ? opts.profile : null;
         state.pgForm = PG.newSwapForm(state.program, st.ok ? st.settings : null, {
@@ -1877,7 +2117,7 @@
             const offerEligible = !fields || (fields.role === "bob" && fields.profile !== "rehearsal");
             if (fromOffer && offerEligible && typeof PG.markOfferFirst === "function") PG.markOfferFirst(id);
             await load(true);
-            await openSwap(id);
+            await openSwap(id, { creating: true });
           },
           cancel: () => goScreen("list"),
         });
@@ -1888,11 +2128,11 @@
       state.practice = null;
       try {
         const pr = await getJson("/api/practice");
-        if (myNav !== navSeq) return;
+        if (myNav !== navSeq) return false;
         state.practice = pr;
         state.screen = "practice";
       } catch (e) {
-        if (myNav !== navSeq) return;
+        if (myNav !== navSeq) return false;
         state.pgMsg = { kind: "danger", text: "The practice could not be opened: " + (e.message || e) };
         state.screen = "list";
       }
@@ -1900,14 +2140,14 @@
       state.pgForm = PG.restoreForm(state.program, {
         restored: async (id) => {
           await load(true);
-          await openSwap(id);
+          await openSwap(id, { creating: true });
         },
         cancel: () => goScreen("list"),
       });
       state.screen = "restore";
     } else if (screen === "settings") {
       const st = await PG.loadSettings();
-      if (myNav !== navSeq) return;
+      if (myNav !== navSeq) return false;
       if (st.ok) {
         state.pgForm = PG.settingsForm(st.settings, { saved: async () => load(true), cancel: () => goScreen("list") });
         state.screen = "settings";
@@ -1916,14 +2156,20 @@
         state.screen = "list";
       }
     } else state.screen = "list";
-    if (myNav !== navSeq) return;
+    if (myNav !== navSeq) return false;
+    const closedPanel = runBeforeShow(opts);
+    const changed = closedPanel || fromScreen !== state.screen || !!(opts && opts.transition === true);
     state.lastSig = null;
     render({ immediate: true });
-    const h = $("pg-root").querySelector("h1");
-    if (h && h.focus) {
-      h.setAttribute("tabindex", "-1");
-      focusNoScroll(h);
+    if (changed) {
+      if (typeof window !== "undefined" && typeof window.scrollTo === "function") window.scrollTo(0, 0);
+      const h = $("pg-root").querySelector("h1");
+      if (h && h.focus) {
+        h.setAttribute("tabindex", "-1");
+        focusNoScroll(h);
+      }
     }
+    return true;
   }
 
   /** The real swaps that need the person now, from the program's own list (the answer `loadProgram` polls whatever screen is open). Never a practice: the practice is not in that list. */
@@ -1984,8 +2230,18 @@
   function renderProgramBar() {
     const bar = $("pg-bar");
     if (!bar) return;
-    const sig = window.NoidProgram.signature(state.program) + "|" + state.screen;
+    const progSig = window.NoidProgram.signature(state.program);
+    const sig = progSig + "|" + state.screen;
     if (sig === state.barSig) return;
+    // only the screen changed (Settings, New swap, a swap, back to the list): the bar is brought along in place instead of being drawn again, so it never blinks
+    // or drops the hover and focus of its buttons. The practice adds and removes its own band and alarm, so it is always drawn again.
+    const prevSig = state.barSig;
+    const prevScreen = prevSig ? prevSig.slice(progSig.length + 1) : null;
+    const onlyScreen = !!(prevSig && state.program && prevSig.startsWith(progSig + "|") && prevScreen !== "practice" && state.screen !== "practice");
+    if (onlyScreen && typeof window.NoidProgram.updateTopBar === "function" && window.NoidProgram.updateTopBar(bar, { screen: state.screen, program: state.program })) {
+      state.barSig = sig;
+      return;
+    }
     state.barSig = sig;
     const old = bar.querySelector(".pg-menu");
     const wasOpen = !!(old && old.open);
@@ -2015,17 +2271,35 @@
     const row = el("div", { class: "pg-swapbar-in" }, el("button", { type: "button", class: "pg-back", onclick: () => goScreen("list") }, icon("chevL"), "Your swaps"), s ? el("span", { class: "sep", "aria-hidden": "true", text: "/" }) : null, s ? el("strong", { class: "pg-label here", text: s.label || "A swap" }) : null, s && isErc20 ? el("span", { class: `tag pill-${swapAsset.toLowerCase()}`, text: `${swapAsset} ERC-20` }) : null, s && s.network === "mainnet" ? el("span", { class: "tag real", text: `${netLabel}: real ${swapAsset} and real NOID` }) : null);
     bar.appendChild(row);
     if (s && s.refused) bar.appendChild(el("div", {}, el("p", { class: "alarm danger", role: "alert" }, icon("alert"), el("span", { class: "lv", text: "Read only" }), el("span", { class: "tx", text: `This swap's folder is read only: ${s.refused}. Nothing can be run from here.` }))));
+    const rb = pollReconnectBanner(true);
+    if (rb) bar.appendChild(rb);
   }
 
   function renderProgramScreen() {
     const root = $("pg-root");
     if (state.pgForm && state.screen !== "list") {
       // a form is built once per visit and kept in place: a poll must not drop what is being typed
-      if (root.firstChild !== state.pgForm.node) {
+      if (!root.contains(state.pgForm.node)) {
         clear(root);
         root.appendChild(state.pgForm.node);
       }
-      document.title = state.screen === "new" ? "New swap, No1d Swap" : state.screen === "restore" ? "Restore a swap, No1d Swap" : "Settings, No1d Swap";
+      const errBanner = state.error ? el("p", { class: "attn", role: "alert", text: `The last read failed: ${state.error}` }) : null;
+      const rb = !errBanner ? pollReconnectBanner(false) : null;
+      const notice = errBanner || rb;
+      let slot = root.querySelector(".pg-form-poll-slot");
+      if (notice) {
+        if (!slot) {
+          slot = el("div", { class: "pg-form-poll-slot" });
+          if (typeof root.insertBefore === "function") root.insertBefore(slot, state.pgForm.node);
+          else root.appendChild(slot);
+        }
+        clear(slot);
+        slot.appendChild(notice);
+      } else if (slot) {
+        if (typeof slot.remove === "function") slot.remove();
+        else clear(slot);
+      }
+      pageTitle(state.screen === "new" ? "New swap, No1d Swap" : state.screen === "restore" ? "Restore a swap, No1d Swap" : "Settings, No1d Swap");
       return;
     }
     clear(root);
@@ -2037,8 +2311,12 @@
       return;
     }
     if (state.error) root.appendChild(el("p", { class: "attn", role: "alert", text: `The last read failed: ${state.error}` }));
+    else {
+      const rb = pollReconnectBanner(false);
+      if (rb) root.appendChild(rb);
+    }
     root.appendChild(window.NoidProgram.swapList(state.program, progHandlers()));
-    document.title = "Your swaps · No1d Swap";
+    pageTitle("Your swaps · No1d Swap");
   }
 
   /** The practice swap's screen (practice.js): the chooser, or the card with its ticket, the explanation and the end. Drawn into the list's own root; the real swap page is hidden. */
@@ -2049,10 +2327,21 @@
       root.appendChild(el("p", { class: "attn", role: "alert", text: "The practice is not available in this page." }));
       return;
     }
-    if (state.error && !state.practice) root.appendChild(el("p", { class: "attn", role: "alert", text: "The practice could not be read: " + state.error }));
+    if (state.error) {
+      root.appendChild(
+        el("p", {
+          class: "attn",
+          role: "alert",
+          text: state.practice ? `The last read failed: ${state.error}` : `The practice could not be read: ${state.error}`,
+        }),
+      );
+    } else {
+      const rb = pollReconnectBanner(false);
+      if (rb) root.appendChild(rb);
+    }
     const r = PR.screen(state.practice, practiceHandlers());
     root.appendChild(r.node);
-    document.title = r.title;
+    pageTitle(r.title);
     if (r.picture) {
       let ok = false;
       try {
@@ -2117,7 +2406,7 @@
     state.cardShows = !!(plan && plan.drawn && node && window.NoidStage && state.payload && state.payload.actions && plan.lookSig !== "draw-failed" && plan.lookSig !== "plan-failed");
     renderOperatorPage();
     renderStageCard(plan, node);
-    if (boardShown && window.NoidBoard.title) document.title = window.NoidBoard.title();
+    if (boardShown && window.NoidBoard.title) pageTitle(window.NoidBoard.title());
   }
 
   // ------------------------------------------------------------ program mode: the stage card and the "Details" fold
@@ -2125,6 +2414,30 @@
   function stagePlan() {
     const S = window.NoidStage;
     if (!S) return null;
+    if (isOpeningSwapGrace()) {
+      scheduleOpeningGraceExpiry();
+      return {
+        drawn: true,
+        kind: "setup",
+        forceOpen: false,
+        headline: "Setting up swap…",
+        status: "Preparing swap keys and reading the chains…",
+        reasons: [],
+        stage: 0,
+        action: { kind: "none" },
+        safety: { loud: [], alarms: [], held: null, heldIntent: null, job: null, autopilot: false },
+        claims: {},
+        lookSig: "",
+        view: null,
+        role: state.role,
+        foot: null,
+        clock: null,
+        tone: null,
+        picture: null,
+        done: null,
+        recordClose: false,
+      };
+    }
     let view = null;
     const p = state.payload;
     if (p && !state.error && p.readable !== false && state.role) {
@@ -2333,7 +2646,7 @@
       const boardShown = renderBoardScreens();
       renderOperatorPage();
       // the board's screen names the tab; the operator page's own title would otherwise win
-      if (boardShown && window.NoidBoard.title) document.title = window.NoidBoard.title();
+      if (boardShown && window.NoidBoard.title) pageTitle(window.NoidBoard.title());
     }
     state.lastRenderedScreen = state.screen;
     state.lastRenderedSwap = state.swap;
@@ -2378,8 +2691,8 @@
     if (state.program) {
       // program mode: the swap's plain label (the swap bar's), never the engine's phase word
       const s = (state.program.swaps || []).find((x) => x && x.swap === state.swap) || null;
-      document.title = `${(s && s.label) || "A swap"} · No1d Swap`;
-    } else document.title = `${view.role === "alice" ? "Alice" : "Bob"}, ${view.phase ? view.phase.id : "no data"}, No1d Swap`;
+      pageTitle(`${(s && s.label) || "A swap"} · No1d Swap`);
+    } else pageTitle(`${view.role === "alice" ? "Alice" : "Bob"}, ${view.phase ? view.phase.id : "no data"}, No1d Swap`);
   }
 
   /** Once a second: only the parts that show a clock, so focus and text selection elsewhere are left alone. */
@@ -2449,6 +2762,7 @@
       const prog = await getJson("/api/program");
       if (prog && typeof prog === "object" && Array.isArray(prog.swaps)) {
         state.program = prog;
+        window.NoidShowTestNetworks = prog.show_test_networks === true;
         observeProgramChime(state.program);
       }
     } catch {
@@ -2492,12 +2806,19 @@
       if (obRoot && obToggle) {
         // "Take this offer" exists only in the program, where New swap does: the Offers screen closes, New swap opens, and the poster's invitation is read as a pasted code would be
         let obPanel = null;
+        // the Offers screen closes only once the next screen is ready (goScreen / openSwap `beforeShow`), so the page under it never flashes in between
+        const closeOb = () => {
+          if (!obPanel || typeof obPanel.close !== "function") return false;
+          const open = typeof obPanel.getState === "function" ? !!(obPanel.getState() || {}).open : !obRoot.hidden;
+          if (!open) return false;
+          obPanel.close();
+          return true;
+        };
         const takeOffer = async (code) => {
           if (!state.program || !window.NoidProgram) return { ok: false, error: "Copy the invitation and paste it into New swap." };
           const ns = state.program.new_swap_allowed || { ok: false };
           if (!ns.ok) return { ok: false, error: ns.why ? String(ns.why) : "A new swap cannot be made right now." };
-          if (obPanel && typeof obPanel.close === "function") obPanel.close();
-          await goScreen("new");
+          await goScreen("new", { beforeShow: closeOb });
           if (state.screen !== "new" || !state.pgForm || typeof state.pgForm.useInvitationCode !== "function") return { ok: false, error: "New swap did not open. Copy the invitation and paste it there." };
           const how = await state.pgForm.useInvitationCode(code);
           // a Solana or Bitcoin code opens that chain's own screen over the page: the page under it is the list, not an empty New swap
@@ -2510,17 +2831,15 @@
           if (!state.token) return { ok: false, error: "This page lost its key (a reload drops it). Close this window and open the program again." };
           const ns = state.program.new_swap_allowed || { ok: false };
           if (!ns.ok) return { ok: false, error: ns.why ? String(ns.why) : "A new swap cannot be made right now." };
-          if (obPanel && typeof obPanel.close === "function") obPanel.close();
-          await goScreen("new", { offer: true });
+          await goScreen("new", { offer: true, beforeShow: closeOb });
           return { ok: true };
         };
         const openHandoverSwap = async (swapId, chainFamily) => {
           const id = typeof swapId === "string" ? swapId.trim() : "";
           if (!id) return { ok: false, error: "Swap ID is not available yet." };
-          if (obPanel && typeof obPanel.close === "function") obPanel.close();
           const family = String(chainFamily || "").toLowerCase();
           if (family === "sol" || family === "solana" || id.startsWith("sol:")) {
-            await goScreen("list");
+            await goScreen("list", { beforeShow: closeOb });
             const solApi = typeof window !== "undefined" ? window.No1dSol || window.NoidSolPanel : null;
             const cleanSolId = id.replace(/^sol:/, "");
             if (solApi && typeof solApi.openSwap === "function") {
@@ -2533,8 +2852,11 @@
             }
             return { ok: false, error: "Solana swap panel is not available." };
           }
-          if (!state.program || !window.NoidProgram) return { ok: false, error: "Open this swap from Your swaps." };
-          await openSwap(id);
+          if (!state.program || !window.NoidProgram) {
+            closeOb();
+            return { ok: false, error: "Open this swap from Your swaps." };
+          }
+          await openSwap(id, { beforeShow: closeOb, creating: true });
           return { ok: true };
         };
         obPanel = window.NoidOrderbookPanel.init({ el, state, toast, root: obRoot, toggleBtn: obToggle, coinGlyph, chainGlyph, onTakeOffer: takeOffer, onPostOffer: postOffer, onOpenSwap: openHandoverSwap });
@@ -2543,15 +2865,26 @@
     const solPanel = window.NoidSolPanel || window.No1dSol;
     if (solPanel && typeof solPanel.init === "function") solPanel.init({ el, state, getToken: () => state.token, toast, reload: load, coinGlyph, chainGlyph });
     if (window.NoidBtcPanel) window.NoidBtcPanel.init({ el, state, getToken: () => state.token, toast, reload: load });
+    if (window.NoidLiquidityPanel) window.NoidLiquidityPanel.init({ getToken: () => state.token, toast, copyButton });
     if (window.NoidActions) {
       window.NoidActions.init({ el, chip, copyButton, addrWhole, toast, short, clock, dayClock, nowS, state, icon, coinGlyph, chainGlyph, reload: load, rerender: () => { state.lastSig = null; render({ immediate: true }); } });
       const foot = $("foot-note");
       if (foot && state.program) foot.textContent = PROGRAM_NOTE;
       else if (foot && op.actions_enabled) foot.textContent = "Actions mode: this page can run the fixed helpers of scripts/live through WSL. Anything that sends to a chain needs a fresh dry run, the engine's tick naming that step and a typed confirmation, and every action is written to the audit log. It still never opens a *.swap.json, a key file or a passphrase, and never shows the secret or a transaction opening.";
     }
+    // the stall recorder: a page task of 200 ms or more is reported as a "[stall] " console line, which the program writes to logs/stalls.log
+    try {
+      if (typeof PerformanceObserver === "function" && (PerformanceObserver.supportedEntryTypes || []).includes("longtask")) {
+        new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) if (e.duration >= 200) console.warn(`[stall] page task ${Math.round(e.duration)} ms on ${state.screen || "?"}${state.mode ? ` (${state.mode})` : ""}`);
+        }).observe({ type: "longtask", buffered: false });
+      }
+    } catch {
+      /* a diagnostic only */
+    }
     await load();
     setInterval(() => {
-      if (!document.hidden && state.mode === "run") load();
+      if (!document.hidden && state.mode === "run" && pollInFlight === 0) load();
     }, POLL_MS);
     setInterval(clockTick, 1000);
   }

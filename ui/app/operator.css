@@ -36,7 +36,7 @@
 }
 
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; background: var(--bg); }
+html { -webkit-text-size-adjust: 100%; background: var(--bg); scrollbar-gutter: stable; }
 html, body { margin: 0; padding: 0; }
 body { background: var(--bg); color: var(--text); font: 400 15px/1.5 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; min-height: 100vh; overflow-wrap: break-word; }
 h1, h2, h3, h4 { margin: 0; font-family: var(--display); font-weight: 600; line-height: 1.2; }
@@ -70,7 +70,7 @@ h1[tabindex="-1"]:focus, h1[tabindex="-1"]:focus-visible, h2[tabindex="-1"]:focu
 .label { font-size: 12.5px; color: var(--faint); }
 
 /* ---- page frame ---- */
-.wrap { max-width: 1180px; margin: 0 auto; padding: 0 var(--s4); min-width: 0; }
+.wrap { width: 100%; max-width: 1180px; margin: 0 auto; padding: 0 var(--s4); min-width: 0; }
 @media (min-width: 720px) { .wrap { padding: 0 var(--s6); } }
 .top { border-bottom: 1px solid var(--rule); }
 .top-in { display: grid; gap: var(--s3); padding-top: var(--s3); padding-bottom: var(--s3); }
@@ -92,7 +92,7 @@ h1[tabindex="-1"]:focus, h1[tabindex="-1"]:focus-visible, h2[tabindex="-1"]:focu
   display: inline-flex; align-items: center; justify-content: center; gap: var(--s2);
   min-height: 40px; padding: 0 var(--s4); border: 1px solid var(--edge); border-radius: var(--r-ctl);
   background: var(--raise); color: var(--text); font: 500 14px/1 var(--sans); cursor: pointer;
-  transition: background-color 90ms var(--ease), border-color 90ms var(--ease), color 90ms var(--ease);
+  transition: background-color 90ms var(--ease), border-color 90ms var(--ease), color 90ms var(--ease), box-shadow 90ms var(--ease);
 }
 .btn:hover { background: #1a2b29; border-color: var(--quiet); }
 .btn:active { filter: brightness(0.92); transform: none; }
@@ -184,15 +184,15 @@ input[type="checkbox"]:disabled { border-color: var(--rule-2); cursor: not-allow
 .node-chip.chain-btc { --chain: #f7931a; }
 .node-chip.ok, .node-chip.idle { color: var(--chain); }
 /* a chain's own button: the same chip, a ring instead of a dot (the ring says which chain; only the node chips say whether it is connected) */
-.chain-btn { background: none; border: 0; padding: 3px 6px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; }
+.chain-btn { background: none; border: 0; padding: 4px 7px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
 .chain-btn::before { background: transparent; box-shadow: inset 0 0 0 1.5px var(--chain); }
-.chain-btn:hover { text-decoration: underline; text-underline-offset: 4px; }
-.chain-btn[aria-expanded="true"] { text-decoration: underline; text-underline-offset: 4px; }
+.chain-btn:hover { background: var(--raise); text-decoration: none; }
+.chain-btn[aria-expanded="true"] { background: var(--raise); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--chain) 45%, var(--rule-2)); }
 .chain-btn:focus-visible { outline: 2px solid var(--chain); outline-offset: 2px; }
 /* a chain chip that is also a button (Parano1d, Ethereum): it keeps its status dot, and shows the person's swaps on that chain */
-.node-btn { background: none; border: 0; padding: 3px 6px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; }
-.node-btn:hover { text-decoration: underline; text-underline-offset: 4px; }
-.node-btn[aria-pressed="true"] { text-decoration: underline; text-underline-offset: 4px; background: var(--raise); }
+.node-btn { background: none; border: 0; padding: 4px 7px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 500; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
+.node-btn:hover { background: var(--raise); text-decoration: none; }
+.node-btn[aria-pressed="true"] { background: var(--raise); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--chain) 45%, var(--rule-2)); }
 .node-btn:focus-visible { outline: 2px solid var(--chain); outline-offset: 2px; }
 /* ended swaps, three or more: a closed fold under the live ones */
 .pg-ended { list-style: none; }
@@ -275,7 +275,7 @@ span.amt.eth .tic { color: var(--eth); }
 .due-do, .due-more { border-top: 1px solid var(--rule); }
 @media (min-width: 980px) {
   .due-say, .due-do, .due-more { padding: var(--s6); }
-  .due.two { grid-template-columns: minmax(0, 1.2fr) minmax(320px, .8fr); }
+  .due.two { grid-template-columns: minmax(0, 1.2fr) minmax(min(320px, 100%), .8fr); }
   .due.two > .loud-notes, .due.two > .due-more { grid-column: 1 / -1; }
   .due.two > .due-do { border-top: 0; border-left: 1px solid var(--rule); }
 }
@@ -649,61 +649,87 @@ body.program .top-in { padding-top: 0; padding-bottom: 0; gap: 0; }
 body.program .top { display: contents; border-bottom: 0; }
 /* one centred column of 1,040 px; the gutter is 32 px, 24 px under 900 px and 16 px under 560 px */
 body.program .wrap, body.program .foot { max-width: 1040px; }
-@media (max-width: 899px) { body.program .wrap, body.program .foot { padding-left: var(--s5); padding-right: var(--s5); } }
+@media (max-width: 1059px) { body.program .wrap, body.program .foot { padding-left: var(--s5); padding-right: var(--s5); } }
 @media (max-width: 559px) { body.program .wrap, body.program .foot { padding-left: var(--s4); padding-right: var(--s4); } }
 .pg-bar { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--rule); }
-body.program .pg-bar > .wrap { max-width: 1180px; }
-.pg-bar-in { display: flex; align-items: center; gap: var(--s5); height: 56px; padding-top: 0; padding-bottom: 0; }
+body.program .pg-bar > .wrap { max-width: 1440px; }
+.pg-bar-in { display: flex; align-items: center; gap: var(--s4); height: 56px; padding-top: 0; padding-bottom: 0; }
 .pg-brand { display: flex; align-items: center; gap: var(--s2); flex: none; }
 .pg-brand .mark { width: 22px; height: 22px; }
 .pg-brand .wordmark { display: inline-flex; align-items: center; gap: 5px; font: 600 16px/1 var(--display); letter-spacing: -.01em; }
 .pg-brand .wordmark .dia { width: 6px; height: 6px; margin: 0; border-radius: 1px; background: var(--text); transform: rotate(45deg); }
-.pg-swaps-btn { white-space: nowrap; position: relative; display: inline-flex; align-items: center; gap: var(--s2); height: 56px; padding: 0 var(--s1); background: none; border: 0; color: var(--quiet); font: 500 14px/1 var(--sans); cursor: pointer; transition: color var(--t-fast) var(--ease); }
+.pg-swaps-btn { white-space: nowrap; position: relative; display: inline-flex; align-items: center; gap: var(--s2); height: 56px; padding: 0 var(--s1); background: none; border: 0; color: var(--quiet); font: 500 14px/1 var(--sans); cursor: pointer; transition: color 140ms var(--ease); }
 .pg-swaps-btn:hover { color: var(--text); }
 .pg-swaps-btn[aria-current="page"] { color: var(--text); }
 .pg-swaps-btn[aria-current="page"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--text); }
+body.program:has(main > :is(#ob-root, #sol-root, #btc-root, #lp-root):not([hidden])) .pg-swaps-btn[aria-current="page"] { color: var(--quiet); }
+body.program:has(main > :is(#ob-root, #sol-root, #btc-root, #lp-root):not([hidden])) .pg-swaps-btn[aria-current="page"]::after { display: none; }
 .pg-count { font: 400 12.5px/1 var(--mono); color: var(--faint); white-space: nowrap; }
-.pg-status { display: flex; align-items: center; gap: 10px; margin-left: auto; min-width: 0; }
+.pg-status { display: flex; align-items: center; gap: 4px 5px; margin-left: auto; min-width: 0; }
 .pg-status .chip { white-space: nowrap; }
 /* the network is a mode, not a state: it is drawn as a tag, whatever level the chip carries */
 .pg-status .chip.quiet { height: 22px; padding: 0 var(--s2); gap: 0; border: 1px solid var(--rule-2); border-radius: 4px; font-size: 12px; line-height: 1; color: var(--quiet); }
 .pg-status .chip.quiet::before { display: none; }
 .pg-tools { display: flex; align-items: center; gap: var(--s1); flex: none; }
-/* the Offers button sits beside "Your swaps" (the two places swaps are found), a rectangle with its own edge, not a bare word among the chains and tools */
-.pg-bar-in #pg-ob-toggle { align-self: center; padding: 0 var(--s4); border-color: var(--rule-2); background: var(--panel); color: var(--text); font-weight: 600; }
+/* the Offers and Provide Liquidity buttons sit beside "Your swaps", with crisp active-state feedback when their screen is open */
+.pg-bar-in #pg-ob-toggle { position: relative; align-self: center; padding: 0 var(--s3); border-color: var(--rule-2); background: var(--panel); color: var(--text); font-weight: 600; white-space: nowrap; }
 .pg-bar-in #pg-ob-toggle:hover { border-color: var(--quiet); background: var(--raise); }
+.pg-bar-in #pg-ob-toggle[aria-expanded="true"] { border-color: var(--safe); background: var(--safe-bg); color: var(--safe); box-shadow: inset 0 -2px 0 var(--safe); }
+.pg-bar-in #pg-lp-toggle { position: relative; align-self: center; gap: 6px; padding: 0 var(--s3); border-color: var(--rule-2); background: var(--panel); color: var(--text); font-weight: 600; white-space: nowrap; }
+.pg-bar-in #pg-lp-toggle:hover { border-color: var(--quiet); background: var(--raise); }
+.pg-bar-in #pg-lp-toggle[aria-expanded="true"] { border-color: var(--safe); background: var(--safe-bg); color: var(--safe); font-weight: 600; box-shadow: inset 0 -2px 0 var(--safe); }
+.pg-bar-in #pg-lp-toggle.is-live:not([aria-expanded="true"]) { color: var(--text); }
+.pg-lp-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--safe); box-shadow: 0 0 0 2px color-mix(in srgb, var(--safe) 22%, transparent); }
+.pg-lp-dot.bad { background: var(--danger, var(--alarm)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger, var(--alarm)) 24%, transparent); }
+.pg-lp-dot.warn { background: var(--warn, var(--due)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn, var(--due)) 24%, transparent); }
+.pg-lp-count { padding: 2px 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--safe) 35%, var(--rule-2)); background: color-mix(in srgb, var(--safe-bg) 75%, var(--panel)); color: var(--safe); font-size: 11.5px; line-height: 1.1; }
+.pg-bar-in #pg-lp-toggle.has-needs .pg-lp-count { border-color: var(--due-rule); background: var(--due-bg); color: var(--due); }
 /* the top bar's node chips: the name beside the dot; the state words stay in sight only when a node needs a look (program.js barChip) */
-.pg-status .node-chip { gap: 0; font-size: 13px; }
-.pg-status .node-chip::before { margin-right: 6px; }
-.pg-status .node-chip svg.chain-glyph { margin-right: 5px; }
+.pg-status .node-chip { gap: 0; font-size: 12px; }
+.pg-status .node-chip::before { margin-right: 5px; }
+.pg-status .node-chip svg.chain-glyph { margin-right: 4px; }
+.pg-status .node-btn, .pg-status .chain-btn { padding: 4px 6px; }
 .pg-status .chip.idle::before { background: none; box-shadow: inset 0 0 0 1px var(--ghost); }
-/* the bar never draws one thing under another, whatever the width and the words: from 560 px it is a grid whose status cell wraps inside itself (right-aligned) while
-   the mark, "Your swaps", Refresh and Menu keep their places; under 980 px the status gets a row of its own below them */
+/* the bar never draws one thing under another, whatever the width and the words: on standard desktop widths (>= 1260 px) all 4 chain chips sit on one balanced row;
+   under 1260 px the status strip gets a clean full-width row of its own below the nav row instead of wrapping unevenly */
 .pg-bar-in { height: auto; min-height: 56px; flex-wrap: wrap; row-gap: 0; }
 .pg-status { flex-wrap: wrap; justify-content: flex-end; row-gap: var(--s1); }
 @media (min-width: 560px) {
-  .pg-bar-in { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps offers status tools"; column-gap: var(--s3); }
+  .pg-bar-in { display: grid; grid-template-columns: auto auto auto auto minmax(0, 1fr) auto; grid-template-areas: "brand swaps offers liquidity status tools"; column-gap: 10px; }
   .pg-offers-btn { grid-area: offers; }
+  .pg-lp-btn { grid-area: liquidity; }
   .pg-brand { grid-area: brand; }
   .pg-swaps-btn { grid-area: swaps; }
   .pg-status { grid-area: status; margin-left: 0; padding: var(--s2) 0; }
   .pg-tools { grid-area: tools; }
 }
-@media (min-width: 560px) and (max-width: 979px) {
-  .pg-bar-in { grid-template-areas: "brand swaps offers . tools" "status status status status status"; }
-  .pg-status { padding: 0 0 var(--s3); }
+@media (min-width: 1260px) {
+  body.program .pg-bar > .wrap { padding-left: var(--s5); padding-right: var(--s5); }
+}
+@media (min-width: 560px) and (max-width: 1259px) {
+  .pg-bar-in { grid-template-areas: "brand swaps offers liquidity . tools" "status status status status status status"; }
+  .pg-status { flex-wrap: wrap; justify-content: flex-start; padding: 0 0 var(--s2); border-top: 1px solid var(--rule); padding-top: var(--s2); }
 }
 body.program :is(h1, h2, h3, section, input, select, textarea, button, summary) { scroll-margin-top: 84px; }
 .btn.icon { width: 32px; min-height: 32px; padding: 0; }
+@keyframes pg-spin { to { transform: rotate(360deg); } }
+.pg-refresh-btn.is-refreshing svg { animation: pg-spin .65s linear infinite; }
+@keyframes pg-menu-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
 .pg-menu { position: relative; }
-.pg-menu > summary { list-style: none; }
+.pg-menu > summary { list-style: none; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
 .pg-menu > summary::-webkit-details-marker { display: none; }
 .pg-menu[open] > summary { color: var(--text); background: var(--raise); }
-.pg-menu-pop { position: absolute; right: 0; top: calc(100% + 8px); z-index: 30; width: 264px; max-width: 90vw; padding: var(--s2); background: var(--panel); border: 1px solid var(--rule-2); border-radius: var(--r-panel); box-shadow: 0 16px 40px rgba(0, 0, 0, .55); }
+.pg-menu-pop { position: absolute; right: 0; top: calc(100% + 8px); z-index: 30; width: 272px; max-width: 90vw; padding: var(--s2); background: var(--panel); border: 1px solid var(--rule-2); border-radius: var(--r-panel); box-shadow: 0 18px 44px rgba(0, 0, 0, .6); animation: pg-menu-in 140ms var(--ease); }
 .pg-menu-list { display: grid; gap: 2px; }
-.pg-menu-list .btn { width: 100%; justify-content: flex-start; min-height: 36px; padding: 0 var(--s3); background: none; border-color: transparent; color: var(--text); font-weight: 400; font-size: 14px; }
+.pg-menu-list .btn { width: 100%; justify-content: flex-start; min-height: 34px; padding: 0 var(--s3); background: none; border-color: transparent; color: var(--text); font-weight: 400; font-size: 13.5px; border-radius: var(--r-ctl); transition: background-color 120ms var(--ease), color 120ms var(--ease); }
 .pg-menu-list .btn:hover { background: var(--raise); border-color: transparent; }
-.pg-menu-pop .pg-update { margin: var(--s2) 0 0; padding: var(--s3); border-top: 1px solid var(--rule); font-size: 12.5px; }
+.pg-menu-sep { height: 1px; margin: 6px var(--s2); background: var(--rule); }
+.pg-menu-head { padding: 4px var(--s3) 2px; font: 600 10.5px/1.2 var(--sans); letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); user-select: none; }
+.pg-menu-pop .pg-update { margin: var(--s2) 0 0; padding: var(--s2) var(--s3) var(--s1); border-top: 1px solid var(--rule); font-size: 12px; line-height: 1.45; }
+@media (prefers-reduced-motion: reduce) {
+  .pg-refresh-btn.is-refreshing svg, .pg-menu-pop { animation: none; }
+  .btn, .chain-btn, .node-btn, .pg-swaps-btn, .pg-menu > summary, .pg-menu-list .btn { transition: none; }
+}
 /* under 560 px the two node states are two dots (their words stay for a screen reader), the network tag and the word Menu go, and the bar stays one row */
 @media (max-width: 559px) {
   .pg-bar-in { gap: var(--s3); }
@@ -737,7 +763,8 @@ body.program main { padding-top: var(--s5); padding-bottom: var(--s8); }
 .pg-row:focus-visible { outline-offset: -2px; }
 .pg-row .ic.go { color: var(--ghost); }
 .pg-row:hover .ic.go { color: var(--text); }
-.pg-pair { display: flex; align-items: center; gap: var(--s3); font-size: 16px; }
+.pg-pair { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); font-size: 16px; }
+.pg-pair span.amt { white-space: normal; overflow-wrap: anywhere; }
 .pg-pair .ic { color: var(--ghost); }
 .pg-row-main { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .pg-label { font-size: 16px; font-weight: 600; }
@@ -758,6 +785,9 @@ body.program main { padding-top: var(--s5); padding-bottom: var(--s8); }
 .pg-group { padding: var(--s3) var(--s5); font: 500 12.5px/1 var(--sans); color: var(--faint); background: var(--bg); border-top: 1px solid var(--rule); }
 .pg-why { margin: calc(-1 * var(--s3)) 0 var(--s4); color: var(--faint); font-size: 13px; text-align: right; max-width: none; }
 .pg-list > .alarm { margin: 0 0 var(--s3); }
+@media (min-width: 900px) and (max-width: 1059px) {
+  .pg-row { grid-template-columns: minmax(0, 1fr) 184px 152px 16px; column-gap: var(--s4); padding: var(--s3) var(--s4); }
+}
 @media (max-width: 899px) {
   .pg-row { grid-template-columns: minmax(0, 1fr) 16px; row-gap: var(--s2); }
   .pg-row-state, .pg-row-chips { grid-column: 1; justify-content: flex-start; }
@@ -848,6 +878,9 @@ body.program.on-swap .foot { display: none; }
 .sc-progress li.done::after { border-color: var(--safe); background: var(--safe) center / 10px 10px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 10 10'%3E%3Cpath d='M2.2 5.2l1.9 1.9 3.7-4' fill='none' stroke='%2304110d' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
 .sc-progress li.now { color: var(--text); font-weight: 600; }
 .sc-progress li.now::after { border-color: var(--text); background: var(--panel); box-shadow: 0 0 0 4px rgba(230, 237, 234, .14); animation: breathe 2.4s ease-in-out infinite; }
+.sc-progress li.stopped { color: var(--due); font-weight: 600; }
+.sc-progress li.stopped::before { background: var(--due-rule); }
+.sc-progress li.stopped::after { border-color: var(--due); background: var(--due-bg); }
 .sc-in.act .sc-progress li.now { color: var(--due); }
 .sc-in.act .sc-progress li.now::after { border-color: var(--due); box-shadow: 0 0 0 4px rgba(240, 180, 76, .2); animation: none; }
 .sc-in.look .sc-progress li.now::after { animation: none; }
@@ -914,14 +947,19 @@ body.program.on-swap .foot { display: none; }
 .autopilot-box .plain { margin: 0; max-width: 66ch; font-size: 13.5px; line-height: 1.55; }
 .autopilot-box .plain .line { display: block; }
 .autopilot-box .plain .line + .line { margin-top: var(--s2); }
-.convert { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr); align-items: stretch; }
-.convert .side { display: grid; gap: var(--s2); padding: var(--s4); border: 1px solid var(--rule); border-radius: var(--r-ctl); background: var(--bg); }
+.convert { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr); align-items: stretch; min-width: 0; }
+.convert .side { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s2); padding: var(--s4); border: 1px solid var(--rule); border-radius: var(--r-ctl); background: var(--bg); min-width: 0; overflow: hidden; }
+.convert .side > * { min-width: 0; }
 .convert .side .k { font-size: 12.5px; color: var(--faint); }
-.convert .side .v { display: flex; align-items: center; gap: var(--s3); font: 500 26px/1.1 var(--mono); }
-.convert .side .v .tic { font: 600 15px/1 var(--sans); }
+.convert .side .v { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--s2); font: 500 26px/1.15 var(--mono); min-width: 0; max-width: 100%; }
+.convert .side .v.long { font-size: 15px; line-height: 1.3; }
+.convert .side .v .num { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.convert .side .v .tic { font: 600 14px/1 var(--sans); flex: none; }
 .convert .side.noid .tic { color: var(--noid); }
 .convert .side.eth .tic { color: var(--eth); }
-.convert .side .on { font-size: 12.5px; color: var(--faint); }
+.convert .side.sol .tic { color: var(--sol); }
+.convert .side.btc .tic { color: var(--btc); }
+.convert .side .on { font-size: 12.5px; color: var(--faint); overflow-wrap: anywhere; }
 .convert .mid { display: grid; place-items: center; }
 .convert .mid i { width: 9px; height: 9px; border-radius: 1.5px; background: var(--text); transform: rotate(45deg); }
 /* facts: a label and a value on a hairline */
@@ -929,11 +967,15 @@ body.program.on-swap .foot { display: none; }
 .facts > div { display: grid; grid-template-columns: minmax(96px, 34%) minmax(0, 1fr); gap: var(--s3); padding: 10px 0; border-top: 1px solid var(--rule); font-size: 13.5px; }
 .facts > div:first-child { border-top: 0; }
 .facts dt { color: var(--faint); }
-.facts dd { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px var(--s2); margin: 0; min-width: 0; text-align: right; color: var(--text); font-family: var(--sans); font-size: inherit; }
+.facts dd { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px var(--s2); margin: 0; min-width: 0; text-align: right; color: var(--text); font-family: var(--sans); font-size: inherit; overflow-wrap: anywhere; }
 .facts dd .sub { flex-basis: 100%; color: var(--faint); font-size: 12.5px; }
 /* a check line that was compared stays readable (mint = checked), not as small grey text */
 .facts dd .cl-done { font: 600 16px/1.35 var(--mono); letter-spacing: .05em; color: var(--safe); }
 .typed { display: grid; gap: var(--s2); }
+.typed-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--s2); }
+.typed-head .typed-label { min-width: 0; }
+.typed-head .typed-label strong { overflow-wrap: anywhere; }
+.typed-head .copy-txt { flex: none; }
 .typed .typed-label { font-size: 14px; color: var(--quiet); }
 .typed .typed-label strong { font: 500 14px/1 var(--mono); color: var(--text); }
 .typed .row { display: flex; flex-wrap: wrap; gap: var(--s3); }
@@ -952,9 +994,12 @@ body.program.on-swap .foot { display: none; }
 .deposit-row .who { display: flex; align-items: center; gap: var(--s2); margin: 0; font: 600 14px/1 var(--sans); }
 .deposit-row .who .dst { margin-left: auto; font-weight: 500; }
 .deposit-row .line { display: grid; grid-template-columns: 112px minmax(0, 1fr) auto; align-items: center; gap: var(--s3); min-height: 32px; margin: 0; }
+.deposit-row .line .paste-note,
+.deposit-row .line .clip-warn { grid-column: 1 / -1; margin: 0; }
+.held-box .deposit-row .line { grid-template-columns: minmax(0, 1fr); }
 .deposit-row .line .k { font-size: 13px; color: var(--faint); }
-.deposit-row .line .leg { display: inline-flex; align-items: baseline; gap: 6px; }
-.deposit-row .line .leg .amt { font: 500 18px/1.2 var(--mono); letter-spacing: 0; color: var(--text); }
+.deposit-row .line .leg { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; }
+.deposit-row .line .leg .amt { font: 500 18px/1.2 var(--mono); letter-spacing: 0; color: var(--text); overflow-wrap: anywhere; }
 .deposit-row .line .leg .unit { margin: 0; font: 600 13px/1 var(--sans); }
 .deposit-row .line .leg.noid .unit { color: var(--noid); }
 .deposit-row .line .leg.eth .unit { color: var(--eth); }
@@ -980,29 +1025,33 @@ body.program.on-swap .foot { display: none; }
 .deposit-details > summary { color: var(--quiet); font-size: 13px; min-height: 28px; }
 .deposit-details > :not(summary) { margin-top: var(--s2); }
 /* ---- a swap's page: the card and the ticket side by side, the picture under the card, Details across ---- */
-body.program.on-swap main { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; column-gap: var(--s5); }
-body.program.on-swap main > * { min-width: 0; }
+body.program.on-swap main { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; column-gap: var(--s5); max-width: 100%; }
+body.program.on-swap main > * { min-width: 0; max-width: 100%; }
 #pg-picture { order: 1; }
 #pg-ticket { order: 2; }
 #pg-details { order: 3; }
 @media (min-width: 900px) {
-  body.program.on-swap main:has(> #pg-ticket:not([hidden])) { grid-template-columns: minmax(0, 1fr) 336px; grid-template-rows: auto 1fr auto; grid-template-areas: "card ticket" "picture ticket" "details details"; }
+  body.program.on-swap main:has(> #pg-ticket:not([hidden])) { grid-template-columns: minmax(0, 1fr) minmax(0, min(336px, 34%)); grid-template-rows: auto 1fr auto; grid-template-areas: "card ticket" "picture ticket" "details details"; }
   body.program.on-swap main:has(> #pg-ticket:not([hidden])) > #pg-card { grid-area: card; }
   body.program.on-swap main:has(> #pg-ticket:not([hidden])) > #pg-ticket { grid-area: ticket; }
   body.program.on-swap main:has(> #pg-ticket:not([hidden])) > #pg-picture { grid-area: picture; }
   body.program.on-swap main:has(> #pg-ticket:not([hidden])) > #pg-details { grid-area: details; }
 }
 /* ---- the ticket: the two legs of this swap ---- */
-.tk { display: grid; gap: var(--s4); padding: var(--s5); border: 1px solid var(--rule); border-radius: var(--r-panel); background: var(--panel); margin-top: var(--s4); }
+.tk { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s4); padding: var(--s5); border: 1px solid var(--rule); border-radius: var(--r-panel); background: var(--panel); margin-top: var(--s4); min-width: 0; max-width: 100%; overflow: hidden; }
+.tk > * { min-width: 0; }
 /* not sticky: a sticky ticket is held against the whole page, not its own column, and slid over Details and the picture when the page was scrolled (rehearsal F3, 2026-11-26) */
 @media (min-width: 900px) { .tk { margin-top: 0; } }
-@media (max-width: 559px) { .tk { padding: var(--s4); } }
+@media (max-width: 1059px) { .tk { padding: var(--s4); } }
 .tk h2 { font-size: 15px; letter-spacing: 0; }
 .tk p { margin: 0; }
-.tk-leg { display: grid; gap: 6px; }
-.tk-leg .k { display: flex; justify-content: space-between; gap: var(--s3); font-size: 12.5px; color: var(--faint); }
-.tk-leg .v { display: flex; align-items: center; gap: var(--s3); font: 500 26px/1.15 var(--mono); }
-.tk-leg .v .tic { font: 600 14px/1 var(--sans); }
+.tk-leg { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+.tk-leg .k { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px var(--s2); font-size: 12.5px; color: var(--faint); min-width: 0; max-width: 100%; }
+.tk-leg .k > span { min-width: 0; overflow-wrap: anywhere; }
+.tk-leg .v { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--s2); font: 500 26px/1.15 var(--mono); min-width: 0; max-width: 100%; }
+.tk-leg .v.long { font-size: 16px; line-height: 1.3; }
+.tk-leg .v .num { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.tk-leg .v .tic { font: 600 14px/1 var(--sans); flex: none; }
 .tk-leg.noid .tic { color: var(--noid); }
 .tk-leg.eth .tic { color: var(--eth); }
 .lockline { height: 3px; margin: 4px 0 2px; border-radius: 2px; border-top: 1px dashed var(--ghost); }
@@ -1020,10 +1069,10 @@ body.program.on-swap main > * { min-width: 0; }
 .tk-key::before, .tk-key::after { content: ""; flex: 1; height: 1px; background: var(--rule); }
 .tk-key i { width: 8px; height: 8px; border: 1.5px solid var(--quiet); border-radius: 1.5px; transform: rotate(45deg); }
 .tk-key.public i { background: var(--text); border-color: var(--text); }
-.tk .facts { padding-top: var(--s2); border-top: 1px solid var(--rule); }
-.tk .facts > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.tk .facts { padding-top: var(--s2); border-top: 1px solid var(--rule); min-width: 0; }
+.tk .facts > div { grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }
 .tk .facts dt { font-size: 12.5px; }
-.tk .facts dd { justify-content: flex-start; text-align: left; }
+.tk .facts dd { justify-content: flex-start; text-align: left; min-width: 0; max-width: 100%; }
 .tk-trust { padding-top: var(--s3); border-top: 1px solid var(--rule); font-size: 12.5px; line-height: 1.5; color: var(--faint); }
 .pg-details > summary { font-size: 14px; font-weight: 600; color: var(--text); }
 .pg-details.flat { margin-top: 0; border-top: 0; padding-top: 0; }
@@ -1216,7 +1265,7 @@ body.program.on-practice .foot { display: none; }
 .pr-grid { display: grid; gap: var(--s5); min-width: 0; align-items: start; }
 .pr-grid > * { min-width: 0; }
 .pr-grid .tk { margin-top: 0; position: static; }
-@media (min-width: 900px) { .pr-grid { grid-template-columns: minmax(0, 1fr) 336px; } }
+@media (min-width: 900px) { .pr-grid { grid-template-columns: minmax(0, 1fr) minmax(0, min(336px, 34%)); } }
 .pr-picture { margin-top: var(--s5); }
 .pr-explain, .pr-summary { margin-top: var(--s5); padding: var(--s5); border: 1px solid var(--rule); border-radius: var(--r-panel); background: var(--panel); }
 @media (max-width: 559px) { .pr-explain, .pr-summary { padding: var(--s4); } }
@@ -1350,12 +1399,10 @@ span.amt.btc .tic { color: var(--btc); }
 /* the trust note at the foot of the list and the forms: still there, quieter */
 body.program #foot-note { font-size: 12.5px; color: var(--quiet); opacity: .85; }
 
-/* An open Offers / Solana / Bitcoin screen replaces the page's own screen instead of sitting above it (every way back closes the screen first: program.js closePanels). */
-body.program main:has(> #ob-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture),
-body.program main:has(> #sol-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture),
-body.program main:has(> #btc-root:not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture) { display: none; }
+/* An open Offers / Solana / Bitcoin / Provide Liquidity screen replaces the page's own screen instead of sitting above it (every way back closes the screen first: program.js closePanels). */
+body.program main:has(> :is(#ob-root, #sol-root, #btc-root, #lp-root):not([hidden])) > :is(#pg-root, #pg-card, #pg-ticket, #pg-picture, #pg-details, #op-view, #bd-root) { display: none; }
 /* the swap's own breadcrumb bar sits above main: it goes too, so the screen keeps one way back */
-body.program:has(main > :is(#ob-root, #sol-root, #btc-root):not([hidden])) #pg-swapbar { display: none; }
+body.program:has(main > :is(#ob-root, #sol-root, #btc-root, #lp-root):not([hidden])) #pg-swapbar { display: none; }
 
 /* The test-network choice of a new swap is hidden in the release; a details element's own display would otherwise win over [hidden]. */
 .newswap-opt.ns-net[hidden] {
@@ -1447,17 +1494,23 @@ svg.chain-glyph.md { width: 22px; height: 22px; }
 .pg-chime-btn.is-muted { color: var(--faint); opacity: .75; }
 
 /* Unified 4-step milestone stepper */
-.sc-stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s2); margin: var(--s3) 0 var(--s4); padding: var(--s2); border: 1px solid var(--rule); border-radius: var(--r-ctl); background: var(--bg); }
-.sc-step { display: flex; align-items: center; gap: var(--s2); padding: 6px 8px; border-radius: 6px; font-size: 12.5px; color: var(--faint); min-width: 0; }
+.sc-stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: var(--s3) 0 var(--s4); padding: 6px; border: 1px solid var(--rule); border-radius: var(--r-ctl); background: var(--bg); }
+.sc-step { display: flex; align-items: center; gap: 6px; padding: 6px 7px; border-radius: 6px; font-size: 12px; line-height: 1.25; color: var(--faint); min-width: 0; }
 .sc-step-num { flex: none; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font: 700 11px/1 var(--sans); border: 1px solid var(--rule-2); color: var(--faint); }
-.sc-step-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-step-lbl { white-space: normal; line-height: 1.25; font-size: 12px; overflow-wrap: break-word; }
 .sc-step.is-done { color: var(--quiet); }
 .sc-step.is-done .sc-step-num { background: var(--safe); color: #08110c; border-color: transparent; }
 .sc-step.is-now { background: var(--raise); color: var(--text); font-weight: 600; box-shadow: inset 0 0 0 1px var(--rule-2); }
 .sc-step.is-now .sc-step-num { background: var(--due); color: #161108; border-color: transparent; }
+.sc-step.is-stopped { background: var(--due-bg); color: var(--due); font-weight: 600; box-shadow: inset 0 0 0 1px var(--due-rule); }
+.sc-step.is-stopped .sc-step-num { background: var(--due); color: #161108; border-color: transparent; }
 
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .sc-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 900px) and (max-width: 1059px) {
+  body.program.on-swap .sc-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  body.program.on-swap .sc-in { padding: var(--s4) var(--s5) var(--s5); }
 }
 
 /* CSP-safe native <progress> finality progress bar */
@@ -1482,5 +1535,91 @@ progress.pg-finbar::-moz-progress-bar { background: var(--safe); border-radius: 
 .qr-svg .qr-fg { fill: #0a0c10; }
 .deposit-qr-meta { display: grid; gap: 4px; min-width: 0; }
 .deposit-qr-title { font-size: 13px; font-weight: 600; color: var(--text); }
-.deposit-qr-amt { font-family: var(--mono); font-size: 13px; color: var(--text); }
+.deposit-qr-amt { font-family: var(--mono); font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
 .deposit-qr-note { font-size: 12px; color: var(--faint); line-height: 1.4; }
+
+/* ---- Approve this swap visual overhaul: cohesive confirmation card & crisp primary green CTA ---- */
+.autopilot-box .stmts {
+  display: grid;
+  gap: var(--s2);
+  margin-top: var(--s2);
+  padding: var(--s4) var(--s4) var(--s3);
+  border: 1px solid var(--rule-2);
+  border-bottom: 0;
+  border-radius: var(--r-panel) var(--r-panel) 0 0;
+  background: color-mix(in srgb, var(--bg) 78%, var(--panel));
+}
+.autopilot-box .stmts .ack { margin: 0; padding: 4px 0; font-size: 14.5px; line-height: 1.45; }
+.autopilot-box .stmts + .typed {
+  margin-top: calc(-1 * var(--s4));
+  padding: var(--s4);
+  border: 1px solid var(--rule-2);
+  border-top: 1px solid var(--rule);
+  border-radius: 0 0 var(--r-panel) var(--r-panel);
+  background: color-mix(in srgb, var(--bg) 78%, var(--panel));
+}
+.autopilot-box .typed .row { align-items: stretch; }
+.autopilot-box .typed input { min-height: 44px; font-size: 14px; }
+.sc-act .autopilot-box .typed .btn.primary:not([disabled]),
+.autopilot-box .typed .btn.primary:not([disabled]) {
+  min-height: 44px;
+  padding: 0 var(--s5);
+  background: var(--safe);
+  border-color: var(--safe);
+  color: var(--on-safe);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--safe) 30%, transparent), 0 6px 18px color-mix(in srgb, var(--safe) 16%, transparent);
+}
+.sc-act .autopilot-box .typed .btn.primary:not([disabled]):hover,
+.autopilot-box .typed .btn.primary:not([disabled]):hover {
+  background: #5ef0c6;
+  border-color: #5ef0c6;
+  color: var(--on-safe);
+}
+.sc-act .autopilot-box .typed .btn.primary[disabled],
+.autopilot-box .typed .btn.primary[disabled] {
+  min-height: 44px;
+  padding: 0 var(--s5);
+  background: var(--off);
+  border-color: var(--rule-2);
+  color: var(--faint);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+/* ---- Calm deposit countdown pill for both Alice and Bob ---- */
+.deposit-timer {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px var(--s2);
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px var(--s3);
+  border: 1px solid var(--rule-2);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg) 82%, var(--panel));
+  font: 500 13.5px/1.3 var(--sans);
+  color: var(--text);
+}
+.deposit-timer > .ic { width: 15px; height: 15px; color: var(--quiet); }
+.deposit-timer .dt-label { font-weight: 600; color: var(--text); }
+.deposit-timer .dt-by { font: 400 12.5px/1 var(--mono); color: var(--faint); }
+.deposit-timer.is-short {
+  border-color: var(--due-rule);
+  background: var(--due-bg);
+  color: var(--due);
+}
+.deposit-timer.is-short > .ic,
+.deposit-timer.is-short .dt-label { color: var(--due); }
+.deposit-timer.is-over {
+  border-color: var(--alarm-rule);
+  background: var(--alarm-bg);
+  color: var(--alarm);
+}
+.deposit-timer.is-over > .ic,
+.deposit-timer.is-over .dt-label { color: var(--alarm); }
+
+/* ---- Non-destructive poll reconnect banner ---- */
+.poll-reconnect { margin-top: var(--s2); padding: var(--s2) var(--s3); }

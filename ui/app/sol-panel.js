@@ -47,7 +47,7 @@
   const usdtOffered = () => release().SOL_USDT_UI_ENABLED === true;
   const startOnMainnet = () => release().SOL_START_ON_MAINNET === true;
   /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): only mainnet is offered, plus the network a page is already on, so a build without an approved mainnet program is not stranded. A page without the flag offers all. */
-  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true;
+  const testNetworksHidden = () => release().TEST_NETWORKS_HIDDEN === true && !(typeof window !== "undefined" && window.NoidShowTestNetworks === true);
   const profilesShown = () => (testNetworksHidden() ? DEFAULT_PROFILES.filter((p) => p === "sol-mainnet" || p === ui.config.profile) : DEFAULT_PROFILES);
 
   const ui = {
@@ -4990,11 +4990,26 @@
     render();
   }
 
+  // The tab's title while this screen is open; the page's own title comes back when it closes (the page does not write its title while a screen is over it).
+  const PANEL_TITLE = "Solana, No1d Swap";
+  let titleBeforeOpen = null;
+  function syncTitle() {
+    if (typeof document === "undefined" || !document) return;
+    if (ui.open) {
+      if (titleBeforeOpen === null) titleBeforeOpen = typeof document.title === "string" ? document.title : "";
+      document.title = PANEL_TITLE;
+    } else if (titleBeforeOpen !== null) {
+      if (document.title === PANEL_TITLE) document.title = titleBeforeOpen;
+      titleBeforeOpen = null;
+    }
+  }
+
   function render() {
     if (!rootEl) rootEl = byId("sol-root");
     if (!rootEl) return;
     setHidden(rootEl, !ui.open);
     syncToggleButtons();
+    syncTitle();
     if (!ui.open) return;
     if (offerUi.on) {
       rootEl.textContent = "";
@@ -5118,18 +5133,37 @@
     rootEl.appendChild(shell);
   }
 
+  /**
+   * Shows another tab of the drawn screen without drawing it again: the tab panels are all there, only `hidden` and `aria-selected` change, so the fields keep
+   * what was typed and the screen does not blink. False when it must be drawn instead (the offers screen was on, or the freeze banner depends on the tab).
+   */
+  function showTabInPlace(next) {
+    if (!rootEl || !ui.open || typeof rootEl.querySelector !== "function") return false;
+    const views = { swaps: rootEl.querySelector("#sol-view-swaps"), new: rootEl.querySelector("#sol-view-new"), settings: rootEl.querySelector("#sol-view-settings") };
+    if (!views.swaps || !views.new || !views.settings || !rootEl.querySelector("#sol-subnav")) return false;
+    const freezeFollowsTab = Boolean(activeFreezeWarning()) && Boolean(ui.selectedSwap && (ui.selectedSwap.asset === "usdc" || ui.selectedSwap.asset === "usdt"));
+    if (freezeFollowsTab) return false;
+    for (const [id, view] of Object.entries(views)) setHidden(view, id !== next);
+    for (const id of ["swaps", "new", "offers", "settings"]) {
+      const b = rootEl.querySelector(`#sol-tab-${id}`);
+      if (b) b.setAttribute("aria-selected", id === next ? "true" : "false");
+    }
+    return true;
+  }
+
   function setTab(tab) {
     const next = String(tab || "swaps").toLowerCase();
     if (next === "offers") {
       return openOfferScreen(offerUi.coin);
     }
+    const wasOffers = offerUi.on;
     offerUi.on = false;
     if (next === "new" || next === "settings" || next === "swaps") {
       ui.activeTab = next;
     } else {
       ui.activeTab = "swaps";
     }
-    render();
+    if (wasOffers || !showTabInPlace(ui.activeTab)) render();
     return Promise.resolve(getState());
   }
 

@@ -11,6 +11,9 @@
  *   - All decimal-to-base-unit conversions use exact BigInt integer arithmetic (zero float math).
  *   - Every API call sends cache: "no-store" and the per-session x-swap-token header.
  *   - Never reads, stores, or displays any private key, secret, or swap file.
+ *   - Taking a liquidity provider's offer (v0.8.0, lib/takeview.js `window.NoidTakeView`, program only): Take shows only on rows the server
+ *     marked takeable (take_v2.ok). The page sends the offer's reference and, after the person ticks the confirmation, the reviewed terms'
+ *     hash: never an address, an amount of its own or a key. The take then runs in the program; the page only shows it and can cancel it.
  *   - Offer cards (lib/offercard.js, `window.NoidOfferCard`, optional): "Copy card" only writes the card text of a listed offer to the
  *     clipboard; "Offer card" reads a pasted card into a read-only review (`state.card`) that holds no function and starts nothing. Reading
  *     a card makes no request, does not touch the post form, and never reaches take, preview, confirm, withdraw, signing or locking.
@@ -61,7 +64,7 @@
   /** The release hides the test networks (release-scope.js TEST_NETWORKS_HIDDEN): offers, filter and post form are mainnet only. A page without the flag shows all. */
   function testNetworksHidden() {
     const r = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : null;
-    return Boolean(r && r.NoidRelease && r.NoidRelease.TEST_NETWORKS_HIDDEN === true);
+    return Boolean(r && r.NoidRelease && r.NoidRelease.TEST_NETWORKS_HIDDEN === true) && !(r && r.NoidShowTestNetworks === true);
   }
 
   function postNetworksFor(chain) {
@@ -284,7 +287,7 @@
       exchanging: "Exchanging bundle",
       exchanging_bundle: "Exchanging bundle",
       bundle_sent: "Exchanging bundle",
-      await_checked: "Exchanging bundle",
+      await_checked: "Waiting for maker to approve & deposit",
       verified: "Check line verified ✓",
       checked: "Check line verified ✓",
       finished: "Check line verified ✓",
@@ -850,6 +853,15 @@
         ? Math.floor(o.handoverPollMs)
         : HANDOVER_POLL_MS_DEFAULT;
     const setTimeoutFn = typeof o.setTimeoutFn === "function" ? o.setTimeoutFn : typeof setTimeout === "function" ? setTimeout : null;
+    // the take's words (lib/takeview.js): optional; without it no Take control is drawn
+    const TV =
+      o.takeView && typeof o.takeView.takeModel === "function"
+        ? o.takeView
+        : typeof globalThis !== "undefined" && globalThis.NoidTakeView && typeof globalThis.NoidTakeView.takeModel === "function"
+          ? globalThis.NoidTakeView
+          : null;
+    const nowS = typeof o.nowFn === "function" ? () => o.nowFn() : () => Math.floor(Date.now() / 1000);
+    const takePollMs = typeof o.takePollMs === "number" && Number.isFinite(o.takePollMs) && o.takePollMs >= 10 ? Math.floor(o.takePollMs) : 2000;
     const clearTimeoutFn = typeof o.clearTimeoutFn === "function" ? o.clearTimeoutFn : typeof clearTimeout === "function" ? clearTimeout : null;
 
     const state = {
@@ -857,6 +869,7 @@
       tab: "all", // "all" | "buy-noid" | "sell-noid"
       filters: { chain: "", network: "", asset: "" },
       loading: false,
+      loadedOnce: false, // a snapshot came in once: later reads keep the drawn offers on screen while they run
       error: null,
       statusMsg: null,
       noticeMsg: null,
@@ -883,6 +896,8 @@
       handoverContext: null, // { order, invite, noidDisplay, quoteDisplay, asset, chain } for manual fallback
       handoverCancelling: false,
       handoverPollError: null,
+      take: null, // the v2 take dialog: { row, mode: "review"|"live", loading, review, model, refusal, confirmed, busy, fill, fillError, view }
+      liveTakes: [], // takes in progress (from /api/orderbook/v2/takes), for the strip that brings the dialog back
     };
 
     let refreshSeq = 0;
@@ -890,6 +905,10 @@
     let handoverSeq = 0;
     let handoverPollTimer = null;
     let handoverPollErrors = 0;
+    let takeSeq = 0;
+    let takePollTimer = null;
+    let takeTickTimer = null;
+    let takeCountdownNode = null;
 
     function rehydrateActiveOrder(active) {
       if (!active || typeof active !== "object" || active.expired === true) return;
@@ -1461,6 +1480,226 @@
       }
     }
 
+    // ------------------------------------------------------------------ v0.8.0: taking a liquidity provider's offer
+
+    const offerRef = (row) => ({ maker: String(row.pubkey || ""), d: String(row.d || ""), event_id: String(row.id || "") });
+    const latestRowFor = (row) => {
+      if (!row || !state.snapshot) return row;
+      const rows = [...(Array.isArray(state.snapshot.asks) ? state.snapshot.asks : []), ...(Array.isArray(state.snapshot.bids) ? state.snapshot.bids : [])];
+      return rows.find((x) => x && x.pubkey === row.pubkey && x.d === row.d) || row;
+    };
+    const postJson = (url, body) => apiRequest(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+    function stopTakeTimers() {
+      if (takePollTimer !== null && clearTimeoutFn) clearTimeoutFn(takePollTimer);
+      if (takeTickTimer !== null && clearTimeoutFn) clearTimeoutFn(takeTickTimer);
+      takePollTimer = null;
+      takeTickTimer = null;
+    }
+
+    /** Opens the review of a row (or a new review of the same row, `fillRaw` a NOID amount the person typed). Nothing is taken here. */
+    async function openTakeReview(row, fillRaw, opts) {
+      if (!TV || !row) return;
+      stopTakeTimers();
+      const seq = ++takeSeq;
+      let fill = null;
+      if (typeof fillRaw === "string" && fillRaw.trim()) {
+        const parsed = decimalToBaseUnits(fillRaw.trim(), 6);
+        if (!parsed || !parsed.ok) {
+          state.take = {
+            ...(state.take || {}),
+            row,
+            mode: "review",
+            fill: fillRaw,
+            fillError: (parsed && parsed.error) || "Type an amount of NOID, like 12.5.",
+            confirmed: false,
+          };
+          render();
+          return;
+        }
+        fill = parsed.units;
+      }
+      let target = latestRowFor(row);
+      state.take = { row: target, mode: "review", loading: true, review: null, model: null, refusal: null, confirmed: false, busy: false, fill: fillRaw || "", fillError: null, view: null };
+      render();
+      if (opts && opts.refreshFirst) {
+        try {
+          await refresh({ preserveAlert: true });
+        } catch {
+          /* review still tries the server directly */
+        }
+        if (seq !== takeSeq || !state.take) return;
+        target = latestRowFor(row);
+        state.take.row = target;
+      }
+      try {
+        const r = await postJson("/api/orderbook/v2/review", { ...offerRef(target), ...(fill !== null ? { fill_noid_micro: fill } : {}) });
+        if (seq !== takeSeq || !state.take) return;
+        const freshId =
+          (r && typeof r.event_id === "string" && r.event_id) ||
+          (r && r.terms && r.terms.order && typeof r.terms.order.id === "string" ? r.terms.order.id : null);
+        if (freshId && freshId !== target.id) {
+          target = { ...target, id: freshId };
+          state.take.row = target;
+        }
+        state.take.review = r;
+        state.take.model = TV.reviewModel(r, target);
+        if (!state.take.model) state.take.refusal = { code: "BAD_REVIEW", text: "The program's review could not be read. Try again." };
+      } catch (e) {
+        if (seq !== takeSeq || !state.take) return;
+        state.take.refusal = TV.refusal(e);
+      }
+      state.take.loading = false;
+      render();
+      focusTake();
+    }
+
+    /** The person ticked the confirmation and pressed Take: the reviewed terms' hash goes with the offer's reference, nothing else. */
+    async function confirmTake() {
+      const t = state.take;
+      if (!TV || !t || t.mode !== "review" || !t.model || !t.model.hash || t.confirmed !== true || t.busy) return;
+      const seq = ++takeSeq;
+      t.busy = true;
+      t.refusal = null;
+      render();
+      try {
+        const body = { ...offerRef(t.row), terms_hash: t.model.hash };
+        if (t.review && t.review.terms && t.review.terms.whole_offer === false) body.fill_noid_micro = String(t.review.terms.fill_noid_micro);
+        const r = await postJson("/api/orderbook/v2/take", body);
+        if (seq !== takeSeq || state.take !== t) return;
+        t.mode = "live";
+        t.view = r && r.take ? r.take : null;
+        t.busy = false;
+        render();
+        scheduleTakePoll();
+        scheduleTakeTick();
+      } catch (e) {
+        if (seq !== takeSeq || state.take !== t) return;
+        t.busy = false;
+        t.refusal = TV.refusal(e);
+        // the reviewed terms no longer hold (or the offer is gone): no second Take with them, only a new review
+        if (["TERMS_CHANGED", "OFFER_GONE", "OFFER_EXPIRING", "OFFER_CLOSED", "LIVE_TAKE_EXISTS"].includes(t.refusal.code)) {
+          t.stale = true;
+          t.confirmed = false;
+        }
+        render();
+      }
+    }
+
+    function scheduleTakePoll() {
+      if (!setTimeoutFn || takePollTimer !== null) return;
+      takePollTimer = setTimeoutFn(async () => {
+        takePollTimer = null;
+        await pollTake();
+        const t = state.take;
+        if (t && t.mode === "live" && t.view && !t.view.end) scheduleTakePoll();
+      }, takePollMs);
+    }
+
+    /** The live countdown: only its own text changes each second (no redraw of the board, no lost focus). */
+    function scheduleTakeTick() {
+      if (!setTimeoutFn || takeTickTimer !== null) return;
+      takeTickTimer = setTimeoutFn(() => {
+        takeTickTimer = null;
+        const t = state.take;
+        if (!t || t.mode !== "live" || !t.view || t.view.end) return;
+        const m = TV.takeModel(t.view, nowS());
+        if (takeCountdownNode && m && m.countdown) {
+          takeCountdownNode.textContent = m.countdown.text;
+          takeCountdownNode.className = `ob-take-countdown${m.countdown.left <= 60 ? " is-short" : ""}`;
+        }
+        scheduleTakeTick();
+      }, 1000);
+    }
+
+    async function pollTake() {
+      const t = state.take;
+      if (!t || !t.view || !t.view.take_id) return;
+      const before = JSON.stringify([t.view, t.pollError || null]);
+      try {
+        const r = await apiRequest("/api/orderbook/v2/takes");
+        const v = r && Array.isArray(r.takes) ? r.takes.find((x) => x && x.take_id === t.view.take_id) : null;
+        if (state.take !== t) return;
+        if (v) t.view = v;
+        t.pollError = null;
+      } catch (e) {
+        if (state.take !== t) return;
+        t.pollError = "The program did not answer; the take goes on in the program. Retrying…";
+      }
+      // redrawn only when the take changed (a redraw every poll would take the keyboard focus away)
+      if (JSON.stringify([t.view, t.pollError || null]) !== before) render();
+    }
+
+    async function cancelTake() {
+      const t = state.take;
+      if (!t || !t.view || !t.view.take_id || t.busy) return;
+      t.busy = true;
+      render();
+      try {
+        const r = await postJson("/api/orderbook/v2/cancel", { take_id: t.view.take_id });
+        if (state.take === t && r && r.take) t.view = r.take;
+      } catch (e) {
+        if (state.take === t) t.refusal = TV.refusal(e);
+      }
+      if (state.take === t) t.busy = false;
+      render();
+      if (state.take === t && t.view && !t.view.end) scheduleTakePoll();
+    }
+
+    async function openTakeSwap() {
+      const t = state.take;
+      if (!t || !t.view || !t.view.run_id) return;
+      if (typeof o.onOpenSwap !== "function") {
+        state.noticeMsg = "The swap is in Your swaps.";
+        render();
+        return;
+      }
+      const r = await o.onOpenSwap(t.view.run_id, t.view.chain || "eth");
+      if (r && r.ok === false) {
+        t.refusal = { code: "OPEN", text: safeText(r.error || "Open the swap from Your swaps.", 200) };
+        render();
+      }
+    }
+
+    function closeTake() {
+      stopTakeTimers();
+      takeSeq += 1;
+      state.take = null;
+      takeCountdownNode = null;
+      render();
+      const back = root.querySelector ? root.querySelector("[data-ob-action=\"take-v2\"]") : null;
+      if (back && typeof back.focus === "function") back.focus();
+    }
+
+    function focusTake() {
+      const d = root.querySelector ? root.querySelector("#ob-take-dialog") : null;
+      if (d && typeof d.focus === "function") d.focus();
+    }
+
+    /** The takes in progress: a strip brings the dialog back after the board was closed or the page reloaded. */
+    async function loadLiveTakes() {
+      if (!TV) return false;
+      const before = JSON.stringify(state.liveTakes);
+      try {
+        const r = await apiRequest("/api/orderbook/v2/takes");
+        state.liveTakes = r && Array.isArray(r.takes) ? r.takes.filter((x) => x && x.end === null) : [];
+      } catch {
+        state.liveTakes = [];
+      }
+      return JSON.stringify(state.liveTakes) !== before;
+    }
+
+    function showLiveTake(view) {
+      stopTakeTimers();
+      state.take = { row: null, mode: "live", view, refusal: null, busy: false };
+      render();
+      focusTake();
+      scheduleTakePoll();
+      scheduleTakeTick();
+    }
+
+    const API_TIMEOUT_MS = 15000;
+
     async function apiRequest(url, init) {
       if (!fetchFn) {
         const err = new Error("Network fetch is unavailable in this environment.");
@@ -1472,11 +1711,27 @@
         ...(token ? { "x-swap-token": token } : {}),
         ...((init && init.headers) || {}),
       };
-      const res = await fetchFn(url, {
-        cache: "no-store",
-        ...init,
-        headers,
-      });
+      const ctrl = typeof AbortController === "function" && !(init && init.signal) ? new AbortController() : null;
+      const timer = ctrl && typeof setTimeout === "function" ? setTimeout(() => ctrl.abort(), API_TIMEOUT_MS) : null;
+      let res;
+      try {
+        res = await fetchFn(url, {
+          cache: "no-store",
+          ...init,
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+          headers,
+        });
+      } catch (e) {
+        if (ctrl && ctrl.signal && ctrl.signal.aborted) {
+          const err = new Error("Request timed out.");
+          err.status = 0;
+          err.code = "TIMEOUT";
+          throw err;
+        }
+        throw e;
+      } finally {
+        if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+      }
       const json = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
       if (!res.ok) {
         const msg =
@@ -1566,19 +1821,27 @@
     }
 
     async function refresh(refreshOpts) {
+      if (TV && !(state.take && state.take.mode === "live")) {
+        loadLiveTakes().then((changed) => {
+          if (changed && state.open) render();
+        }, () => {});
+      }
       const preserveAlert = Boolean(refreshOpts && refreshOpts.preserveAlert === true);
       const seq = ++refreshSeq;
+      const alertsGo = !preserveAlert && Boolean(state.error || state.noticeMsg);
       state.loading = true;
       if (!preserveAlert) {
         state.error = null;
         state.noticeMsg = null;
       }
-      render();
+      // the offers already on screen stay while the next read is under way: only the controls show it (the whole screen is drawn once, when the answer is in)
+      if (alertsGo || !state.loadedOnce || !syncControlsInPlace()) render();
       try {
         const url = buildSnapshotUrl(state.filters);
         const data = await apiRequest(url, { method: "GET" });
         if (seq !== refreshSeq) return state.snapshot;
         state.snapshot = normalizeSnapshotPayload(data);
+        state.loadedOnce = true;
         rehydrateActiveOrder(state.snapshot.active_order);
         if (!preserveAlert) state.error = null;
       } catch (e) {
@@ -1852,26 +2115,76 @@
         o.toggleBtn.setAttribute("aria-expanded", state.open ? "true" : "false");
         o.toggleBtn.setAttribute("aria-controls", root.getAttribute("id") || "ob-root");
       }
+      const pgOb = doc && typeof doc.getElementById === "function" ? doc.getElementById("pg-ob-toggle") : null;
+      if (pgOb && pgOb !== o.toggleBtn) {
+        pgOb.setAttribute("aria-expanded", state.open ? "true" : "false");
+      }
     }
 
+    // The tab's title while the offers are open; the page's own title comes back when they close (the page does not write its title while a screen is over it).
+    const PANEL_TITLE = "Offers, No1d Swap";
+    let titleBeforeOpen = null;
+    function setPanelTitle(on) {
+      if (typeof document === "undefined" || !document) return;
+      if (on) {
+        if (titleBeforeOpen === null) titleBeforeOpen = typeof document.title === "string" ? document.title : "";
+        document.title = PANEL_TITLE;
+      } else if (titleBeforeOpen !== null) {
+        if (document.title === PANEL_TITLE) document.title = titleBeforeOpen;
+        titleBeforeOpen = null;
+      }
+    }
+
+    let initialRepollTimers = [];
+    function clearInitialRepoll() {
+      for (const id of initialRepollTimers) clearTimeout(id);
+      initialRepollTimers = [];
+    }
+
+    // refresh() draws the screen (or keeps the one already drawn): no draw here first, so opening never draws it twice
     function open() {
       state.open = true;
       root.hidden = false;
       prefillAddressesIfEmpty();
       syncToggleButton();
-      render();
-      return refresh();
+      setPanelTitle(true);
+      clearInitialRepoll();
+      const p = refresh();
+      p.then((snap) => {
+        if (!state.open) return;
+        const count = snap && Array.isArray(snap.offers) ? snap.offers.length : 0;
+        if (count > 0) return;
+        // Relays often finish their first EOSE ~1-2 s after app launch; quietly re-poll so live offers appear without clicking Refresh.
+        for (const delayMs of [1500, 4000]) {
+          const tid = setTimeout(() => {
+            if (!state.open) return;
+            const cur = state.snapshot && Array.isArray(state.snapshot.offers) ? state.snapshot.offers.length : 0;
+            if (cur > 0 || state.loading) return;
+            refresh({ preserveAlert: true });
+          }, delayMs);
+          if (tid && typeof tid.unref === "function") tid.unref();
+          initialRepollTimers.push(tid);
+        }
+      }, () => {});
+      return p;
     }
 
     function close() {
+      clearInitialRepoll();
       stopHandoverPoll();
       handoverSeq += 1;
       reviewSeq += 1;
       state.handoverReview = null;
+      // a review is dropped; a take goes on in the program (the strip brings it back when the board opens again)
+      stopTakeTimers();
+      takeSeq += 1;
+      state.take = null;
+      takeCountdownNode = null;
       state.open = false;
       root.hidden = true;
       clearNode(root);
       syncToggleButton();
+      setPanelTitle(false);
     }
 
     function toggle() {
@@ -2083,9 +2396,10 @@
 
     function renderFilterBar() {
       const snap = state.snapshot;
-      const buyCount = snap.bids.length;
-      const sellCount = snap.asks.length;
-      const totalCount = buyCount + sellCount;
+      const initialLoad = state.loading && !state.loadedOnce;
+      const buyCount = initialLoad ? "…" : snap.bids.length;
+      const sellCount = initialLoad ? "…" : snap.asks.length;
+      const totalCount = initialLoad ? "…" : snap.bids.length + snap.asks.length;
 
       const makeTab = (id, label, count, subtext) =>
         el(
@@ -2099,7 +2413,7 @@
             title: subtext || label,
             onclick: () => {
               state.tab = id;
-              render();
+              if (!showTabInPlace()) render();
             },
           },
           el("span", { class: "ob-tab-top" }, el("span", { class: "ob-tab-label", text: label }), el("span", { class: "ob-tab-count", text: String(count) })),
@@ -2202,7 +2516,12 @@
         ),
       );
 
-      return el("div", { class: "ob-controls" }, tabs, chainPills, filters);
+      return el(
+        "div",
+        { class: "ob-controls" },
+        el("div", { class: "ob-controls-top" }, tabs),
+        el("div", { class: "ob-controls-bar" }, chainPills, filters),
+      );
     }
 
     function renderSummaryStrip(snap) {
@@ -2344,6 +2663,24 @@
         );
       }
       const openOffer = order.status === undefined || order.status === null || order.status === "open";
+      // v0.8.0: a liquidity provider's offer the program can take (the server's own verdict on this very event)
+      if (!isBuy && TV && openOffer && !canWithdraw && TV.rowTakeable(rowOrder, { take: true })) {
+        const buyLabel = noidDisplay !== "—" ? `Buy ${noidDisplay} NOID` : "Take";
+        actionButtons.push(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn primary sm ob-take-cta",
+              title: buyLabel,
+              dataset: { obAction: "take-v2" },
+              disabled: state.take && state.take.mode === "live" && !(state.take.view && state.take.view.end) ? true : null,
+              onclick: () => openTakeReview(rowOrder),
+            },
+            buyLabel,
+          ),
+        );
+      }
       if (isBuy && inviteCode && !canTakeBtc && !canWithdraw && openOffer && chain !== "btc" && typeof o.onTakeOffer === "function") {
         const hasAmounts = noidDisplay !== "—" && quoteDisplay !== "—" && Boolean(asset);
         const takeLabel = hasAmounts
@@ -2355,6 +2692,7 @@
             {
               type: "button",
               class: "btn primary sm ob-take-cta",
+              title: takeLabel,
               dataset: { obAction: "take-offer" },
               onclick: () => (handoverCap ? openHandoverReview(rowOrder, inviteCode) : takeOffer(rowOrder, inviteCode)),
             },
@@ -2406,22 +2744,22 @@
         pairCell,
         el(
           "td",
-          { class: "ob-cell-mono" },
-          el("span", { text: noidDisplay }),
+          { class: "ob-cell-mono ob-cell-noid" },
+          el("span", { class: "ob-amt-val", text: noidDisplay }),
           " ",
           coinMark("noid"),
-          el("span", { class: "ob-c-noid", text: "NOID" }),
+          el("span", { class: "ob-c-noid ob-amt-tic", text: "NOID" }),
         ),
         el(
           "td",
-          { class: "ob-cell-mono" },
-          el("span", { text: quoteDisplay }),
+          { class: "ob-cell-mono ob-cell-quote" },
+          el("span", { class: "ob-amt-val", text: quoteDisplay }),
           asset ? " " : null,
           asset ? coinMark(assetClass(asset)) : null,
-          asset ? el("span", { class: `ob-c-${assetClass(asset)}`, text: asset }) : null,
+          asset ? el("span", { class: `ob-c-${assetClass(asset)} ob-amt-tic`, text: asset }) : null,
           showSats ? el("span", { class: "ob-sats-hint", text: `(${satsRaw} sats)` }) : null,
         ),
-        el("td", { class: "ob-cell-mono", text: priceDisplay }),
+        el("td", { class: "ob-cell-mono ob-cell-price", text: priceDisplay }),
         el(
           "td",
           {},
@@ -2430,7 +2768,7 @@
             text: sourceText,
           }),
         ),
-        el("td", { class: "ob-cell-mono", text: expiryText }),
+        el("td", { class: "ob-cell-mono ob-cell-exp", text: expiryText }),
         el(
           "td",
           {},
@@ -2443,10 +2781,16 @@
 
     function renderSideTable(sideKey, title, rows, totalDisplay, subtext) {
       const isBuy = sideKey === "buy-noid";
+      const initialLoad = !rows.length && state.loading && !state.loadedOnce;
       const header = el(
         "div",
         { class: `ob-side-head ${isBuy ? "sell" : "buy"}` },
-        el("div", { class: "ob-side-title-wrap" }, el("h3", { text: `${title} (${rows.length})` }), subtext ? el("p", { class: "ob-side-sub", text: subtext }) : null),
+        el(
+          "div",
+          { class: "ob-side-title-wrap" },
+          el("h3", { text: initialLoad ? title : `${title} (${rows.length})` }),
+          subtext ? el("p", { class: "ob-side-sub", text: subtext }) : null,
+        ),
         totalDisplay ? el("span", { class: "ob-side-total", text: `${safeText(totalDisplay, 32)} NOID` }) : null,
       );
 
@@ -2455,7 +2799,10 @@
           "section",
           { class: "ob-side-card", "aria-label": title, dataset: { side: sideKey } },
           header,
-          el("p", { class: "ob-empty", text: `No open ${title} orders match the current filters.` }),
+          el("p", {
+            class: "ob-empty",
+            text: initialLoad ? "Loading live offers…" : `No open ${title} orders match the current filters.`,
+          }),
         );
       }
 
@@ -2922,6 +3269,15 @@
             const isWithdrawPending = item.status === "withdraw-pending";
             const isPostPending = item.status === "post-pending";
             const badgeCls = withdrawn ? "dry-run" : isWithdrawPending || isPostPending ? "warn" : "live";
+            const statusLabel = isPostPending
+              ? "Pending relay"
+              : isWithdrawPending
+                ? "Withdrawing…"
+                : withdrawn
+                  ? "Withdrawn"
+                  : item.status === "open"
+                    ? "Open"
+                    : safeText(item.status || "Open", 32);
             const btnLabel = withdrawn ? "Withdrawn" : isWithdrawPending ? "Retry withdraw" : "Withdraw";
             return el(
               "li",
@@ -2938,7 +3294,7 @@
                 el("span", { title: item.order_id, text: shortId(item.order_id) }),
                 el("span", {
                   class: `ob-badge ${badgeCls}`,
-                  text: item.status,
+                  text: statusLabel,
                 }),
               ),
               el(
@@ -3280,6 +3636,221 @@
       );
     }
 
+    function renderTakeStrip() {
+      if (!TV || state.take || !state.liveTakes.length) return null;
+      return el(
+        "div",
+        { class: "ob-take-strip", role: "status" },
+        state.liveTakes.slice(0, 3).map((v) => {
+          const m = TV.takeModel(v, nowS());
+          return el(
+            "div",
+            { class: "ob-take-strip-row" },
+            el("span", { class: "ob-take-strip-label", text: `Take in progress: ${m ? m.title : "running"}` }),
+            el("button", { type: "button", class: "btn ghost sm", onclick: () => showLiveTake(v), text: "Show" }),
+          );
+        }),
+      );
+    }
+
+    function takeHeader(title, sub) {
+      return el(
+        "div",
+        { class: "ob-take-head" },
+        el("div", {}, el("h3", { id: "ob-take-title", text: title }), sub ? el("p", { class: "ob-take-sub", text: sub }) : null),
+        el("button", { type: "button", class: "btn ghost sm ob-take-x", "aria-label": "Close", onclick: () => closeTake(), text: "×" }),
+      );
+    }
+
+    function renderTakeReview(t) {
+      const kids = [];
+      const row = t.row || {};
+      const provider = typeof row.pubkey === "string" && row.pubkey.length === 64 ? `${row.pubkey.slice(0, 8)}…${row.pubkey.slice(-6)}` : null;
+      kids.push(takeHeader("Take this offer", provider ? `From the liquidity provider ${provider}` : null));
+      if (t.loading) {
+        kids.push(el("p", { class: "ob-take-wait", role: "status", text: "Checking the offer against your settings…" }));
+      } else if (t.model) {
+        const m = t.model;
+        if (m.mainnet) kids.push(el("p", { class: "ob-take-real", text: "Real funds on mainnet." }));
+        kids.push(el("dl", { class: "ob-take-kv" }, m.rows.map(([k, v]) => el("div", {}, el("dt", { text: k }), el("dd", { text: v })))));
+        const r = t.review && t.review.range;
+        if (r && r.min && r.max && r.min !== r.max) {
+          const inp = el("input", { id: "ob-take-fill", type: "text", inputmode: "decimal", autocomplete: "off", spellcheck: "false", class: "ob-take-fill", value: t.fill || "", placeholder: `${TV.units(r.max, 6, 6)} (the whole offer)` });
+          inp.value = t.fill || "";
+          inp.addEventListener("input", () => {
+            t.fill = inp.value;
+          });
+          kids.push(
+            el(
+              "div",
+              { class: "ob-take-fillrow" },
+              el("label", { for: "ob-take-fill", text: "NOID to buy" }),
+              inp,
+              el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => openTakeReview(t.row, t.fill), text: "Check this amount" }),
+            ),
+          );
+          if (t.fillError) kids.push(el("p", { class: "ob-alert", role: "alert", text: t.fillError }));
+        }
+        kids.push(el("div", { class: "ob-take-order" }, el("h4", { text: "How it goes" }), el("ol", {}, m.order.map((x) => el("li", { text: x.replace(/^\d\.\s*/, "") })))));
+        const box = el("input", { id: "ob-take-confirm", type: "checkbox", disabled: t.busy || t.stale ? true : null });
+        box.checked = t.confirmed === true;
+        box.addEventListener("change", () => {
+          t.confirmed = box.checked === true;
+          const go = root.querySelector ? root.querySelector("#ob-take-go") : null;
+          if (go) go.disabled = !(t.confirmed && !t.busy);
+        });
+        kids.push(el("label", { class: "ob-take-confirm", for: "ob-take-confirm" }, box, el("span", { text: m.confirm })));
+      }
+      if (t.refusal) {
+        kids.push(el("p", { class: "ob-alert", role: "alert", text: t.refusal.text }));
+      }
+      const actions = [];
+      if (t.model && !t.loading && !t.stale) {
+        actions.push(el("button", { id: "ob-take-go", type: "button", class: "btn primary sm", disabled: !(t.confirmed && !t.busy) ? true : null, onclick: () => confirmTake() }, t.busy ? "Sending the take…" : "Take the offer"));
+      }
+      if (t.refusal && !t.loading) actions.push(el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => openTakeReview(t.row, t.fill, { refreshFirst: true }), text: t.refusal.code === "TERMS_CHANGED" ? "Review again" : "Try again" }));
+      actions.push(el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => closeTake(), text: "Cancel" }));
+      kids.push(el("div", { class: "ob-form-actions" }, actions));
+      return kids;
+    }
+
+    function renderTakeLive(t) {
+      const v = t.view || {};
+      const m = TV.takeModel(v, nowS()) || { tone: "busy", title: "Working", text: "", step: 0, actions: ["close"], countdown: null };
+      const kids = [takeHeader(m.ended ? "Your take" : "Your take is running", null)];
+      kids.push(
+        el(
+          "ol",
+          { class: "ob-take-steps", "aria-label": "Steps" },
+          TV.STEPS.map((label, i) => {
+            const done = m.step > i || (m.ended && m.reason === "settled");
+            const now = !done && m.step === i && !m.ended;
+            return el("li", { class: done ? "done" : now ? "now" : m.ended && i === m.step ? "stopped" : "todo", "aria-current": now ? "step" : null, text: label });
+          }),
+        ),
+      );
+      const status = el(
+        "div",
+        { class: `ob-take-state tone-${m.tone}`, role: "status" },
+        el("strong", { text: m.title }),
+        el("p", { text: m.text }),
+        !m.ended && m.error
+          ? el("details", { class: "ob-take-details" }, el("summary", { text: "Technical details" }), el("p", { class: "ob-take-code", text: `Error code: ${m.error}` }))
+          : null,
+      );
+      kids.push(status);
+      if (m.countdown) {
+        takeCountdownNode = el("p", { class: `ob-take-countdown${m.countdown.left <= 60 ? " is-short" : ""}`, text: m.countdown.text });
+        kids.push(takeCountdownNode);
+      } else {
+        takeCountdownNode = null;
+      }
+      if (t.pollError) kids.push(el("p", { class: "ob-notice", role: "note", text: t.pollError }));
+      if (t.refusal) kids.push(el("p", { class: "ob-alert", role: "alert", text: t.refusal.text }));
+      const btns = [];
+      for (const a of m.actions) {
+        if (a === "open_swap") btns.push(el("button", { type: "button", class: "btn primary sm", onclick: () => openTakeSwap(), text: "Open the swap" }));
+        if (a === "cancel") btns.push(el("button", { type: "button", class: "btn ghost sm", disabled: t.busy ? true : null, onclick: () => cancelTake(), text: t.busy ? "Cancelling…" : "Cancel the take" }));
+        if (a === "again" && t.row) btns.push(el("button", { type: "button", class: "btn ghost sm", onclick: () => openTakeReview(t.row, null, { refreshFirst: true }), text: "Review the offer again" }));
+        if (a === "close") btns.push(el("button", { type: "button", class: "btn ghost sm", onclick: () => closeTake(), text: "Close" }));
+      }
+      if (!m.ended && !m.actions.includes("close")) btns.push(el("button", { type: "button", class: "btn ghost sm", onclick: () => closeTake(), text: "Hide (the take goes on)" }));
+      kids.push(el("div", { class: "ob-form-actions" }, btns));
+      return kids;
+    }
+
+    function renderTake() {
+      const t = state.take;
+      if (!TV || !t) return null;
+      const body = t.mode === "live" ? renderTakeLive(t) : renderTakeReview(t);
+      const dialog = el("section", { id: "ob-take-dialog", class: "ob-take-modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "ob-take-title", tabindex: "-1" }, body);
+      dialog.addEventListener("keydown", (ev) => {
+        if (ev && ev.key === "Escape" && !(t.busy)) closeTake();
+      });
+      return el("div", { class: "ob-take-backdrop" }, dialog);
+    }
+
+    /** The two tables of offers (or one, by the chosen tab): the only part a tab click changes. */
+    function renderGrid(snap) {
+      const showBuy = state.tab === "all" || state.tab === "buy-noid";
+      const showSell = state.tab === "all" || state.tab === "sell-noid";
+      return el(
+        "div",
+        { class: showBuy && showSell ? "ob-grid two-col" : "ob-grid" },
+        showBuy
+          ? renderSideTable(
+              "buy-noid",
+              "Sell NOID",
+              snap.bids,
+              snap.totals ? snap.totals.bid_noid_display : null,
+              "Swap your NOID for ETH / POL / BNB / USDC / USDT / SOL",
+            )
+          : null,
+        showSell
+          ? renderSideTable(
+              "sell-noid",
+              "Buy NOID",
+              snap.asks,
+              snap.totals ? snap.totals.ask_noid_display : null,
+              "Swap ETH / POL / BNB / USDC / USDT / SOL for NOID",
+            )
+          : null,
+      );
+    }
+
+    /** A tab click: the tabs' marks and the tables change, the header, controls, take and forms stay as they are (no blink, focus kept). False: draw it all. */
+    function showTabInPlace() {
+      if (!state.open || typeof root.querySelector !== "function") return false;
+      const oldGrid = root.querySelector(".ob-grid");
+      if (!oldGrid || !oldGrid.parentNode || typeof oldGrid.parentNode.replaceChild !== "function") return false;
+      for (const b of root.querySelectorAll("[data-ob-tab]")) {
+        const id = b.getAttribute("data-ob-tab");
+        b.setAttribute("aria-selected", id === state.tab ? "true" : "false");
+      }
+      oldGrid.parentNode.replaceChild(renderGrid(state.snapshot), oldGrid);
+      return true;
+    }
+
+    /**
+     * While a read is under way on a drawn screen: only the controls strip (tabs, chain pills, filters, Refresh) is drawn again, in place, so the new choice and
+     * its own network and asset lists show at once; the header, the take, the forms and the offers stay until the answer is in. False: draw it all.
+     */
+    function syncControlsInPlace() {
+      if (!state.open || typeof root.querySelector !== "function") return false;
+      const old = root.querySelector(".ob-controls");
+      if (!old || !old.parentNode || typeof old.parentNode.replaceChild !== "function") return false;
+      const focusKey = focusKeyInRoot();
+      old.parentNode.replaceChild(renderFilterBar(), old);
+      restoreFocus(focusKey);
+      return true;
+    }
+
+    /** What had the focus inside the screen, so a full draw can give it back (a click on a filter must not drop the keyboard's place). */
+    function focusKeyInRoot() {
+      const d = typeof document !== "undefined" ? document : null;
+      const a = d ? d.activeElement : null;
+      if (!a || a === root || typeof root.contains !== "function" || !root.contains(a)) return null;
+      if (a.id) return `[id="${String(a.id).replace(/["\\]/g, "")}"]`;
+      const tab = typeof a.getAttribute === "function" ? a.getAttribute("data-ob-tab") : null;
+      if (tab) return `[data-ob-tab="${String(tab).replace(/["\\]/g, "")}"]`;
+      const chain = typeof a.getAttribute === "function" ? a.getAttribute("data-ob-chain") : null;
+      if (chain) return `[data-ob-chain="${String(chain).replace(/["\\]/g, "")}"]`;
+      return null;
+    }
+
+    /** Gives the focus back after a redraw, only when the redraw dropped it (a take or a form that put the focus somewhere itself keeps it). */
+    function restoreFocus(focusKey) {
+      if (!focusKey || typeof document === "undefined" || !document) return;
+      if (document.activeElement && document.activeElement !== document.body) return;
+      let back = null;
+      try {
+        back = root.querySelector(focusKey);
+      } catch {
+        back = null;
+      }
+      if (back && typeof back.focus === "function") back.focus({ preventScroll: true });
+    }
+
     function render() {
       syncToggleButton();
       if (!state.open) return;
@@ -3291,6 +3862,7 @@
         if (EVM_L2_CHAINS.includes(state.filters.chain)) state.filters.chain = "";
         if (EVM_L2_CHAINS.includes(state.form.chain)) state.form.chain = "eth";
       }
+      const focusKey = focusKeyInRoot();
       clearNode(root);
       const snap = state.snapshot;
 
@@ -3330,30 +3902,7 @@
         ),
       );
 
-      const showBuy = state.tab === "all" || state.tab === "buy-noid";
-      const showSell = state.tab === "all" || state.tab === "sell-noid";
-      const grid = el(
-        "div",
-        { class: showBuy && showSell ? "ob-grid two-col" : "ob-grid" },
-        showBuy
-          ? renderSideTable(
-              "buy-noid",
-              "Sell NOID",
-              snap.bids,
-              snap.totals ? snap.totals.bid_noid_display : null,
-              "Swap your NOID for ETH / POL / BNB / USDC / USDT / SOL",
-            )
-          : null,
-        showSell
-          ? renderSideTable(
-              "sell-noid",
-              "Buy NOID",
-              snap.asks,
-              snap.totals ? snap.totals.ask_noid_display : null,
-              "Swap ETH / POL / BNB / USDC / USDT / SOL for NOID",
-            )
-          : null,
-      );
+      const grid = renderGrid(snap);
 
       const warningsBox =
         snap.warnings && snap.warnings.length > 0
@@ -3371,6 +3920,7 @@
         state.error ? el("p", { id: "ob-error", class: "ob-alert", role: "alert", text: state.error }) : null,
         state.statusMsg ? el("p", { id: "ob-status", class: "ob-status-ok", role: "status", text: state.statusMsg }) : null,
         state.noticeMsg ? el("p", { id: "ob-notice", class: "ob-notice", role: "note", text: state.noticeMsg }) : null,
+        renderTakeStrip(),
         renderHandoverReview(),
         renderHandoverCard(),
         renderSummaryStrip(snap),
@@ -3383,6 +3933,9 @@
       for (const node of parts) {
         if (node) root.appendChild(node);
       }
+      const take = renderTake();
+      if (take) root.appendChild(take);
+      restoreFocus(focusKey);
     }
 
     if (o.toggleBtn) {
@@ -3418,6 +3971,12 @@
       copyCard,
       reviewCard,
       clearCard,
+      openTakeReview,
+      confirmTake,
+      cancelTake,
+      pollTake,
+      closeTake,
+      showLiveTake,
     };
   }
 

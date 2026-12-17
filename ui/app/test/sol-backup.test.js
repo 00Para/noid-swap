@@ -574,6 +574,7 @@ test("C-3: .sol.autopilot.json and .sol.json.wallet-deposit.json are NEVER packe
   const expectedAll = [
     ".sol.json",
     ".sol.json.solkey.json",
+    ".sol.handover.json",
     ".bundle.json",
     ".sol.json.wallet-fund.json",
     ".sol.json.wallet-recover.json",
@@ -589,7 +590,7 @@ test("C-3: .sol.autopilot.json and .sol.json.wallet-deposit.json are NEVER packe
   assert.deepEqual(solBackup.SOL_SWAP_ALICE_ONLY_SUFFIXES, expectedAliceOnly);
   assert.deepEqual(backupfile.SOL_SWAP_ALICE_ONLY_SUFFIXES, expectedAliceOnly);
   assert.deepEqual(solBackup.solSwapCandidateSuffixesForRole("alice"), expectedAll);
-  assert.deepEqual(solBackup.solSwapCandidateSuffixesForRole("bob"), [".sol.json", ".sol.json.solkey.json", ".bundle.json"]);
+  assert.deepEqual(solBackup.solSwapCandidateSuffixesForRole("bob"), [".sol.json", ".sol.json.solkey.json", ".sol.handover.json", ".bundle.json"]);
 
   const srcSolDir = mkDir("no1d-c3-src-");
   const dstSolDir = mkDir("no1d-c3-dst-");

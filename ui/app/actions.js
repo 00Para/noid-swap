@@ -372,7 +372,7 @@
     for (const [id, s] of Object.entries(a.spends || {})) {
       spends[id] = s.relevant ? { e: s.eligible, r: (s.reasons || []).map((x) => x.code), d: s.dry ? [s.dry.hash, s.dry.ok, s.dry.all_ok, s.dry.at, (s.dry.rows || []).map((r) => r.ok)] : null, t: s.expected_typed, c: s.command, tx: s.replace_tx, n: (s.notices || []).map((x) => x.text), sn: s.statements_needed || null } : 0;
     }
-    return JSON.stringify([a.production && a.production.text, a.busy && a.busy.id, (a.jobs || []).map((j) => [j.job, j.state, j.ok, j.finished_at]), a.watch && [a.watch.started_here, a.watch.some_loop_running, a.watch.pid, a.watch.mode], a.first_steps, a.check_line, a.line_match, spends, a.funding, (a.audit && a.audit.tail ? a.audit.tail.map((r) => r.seq) : []), a.audit && a.audit.chain && a.audit.chain.ok, autopilotSignature(a), a.form && [a.form.env_local, a.form.run_number], a.lock && [a.lock.held, a.lock.folder_missing], a.join, walletSignature(a), ui.msg, ui.formMsg, !!H.state.token, ui.sending, ui.folded]);
+    return JSON.stringify([a.production && a.production.text, a.busy && a.busy.id, (a.jobs || []).map((j) => [j.job, j.state, j.ok, j.finished_at]), a.watch && [a.watch.started_here, a.watch.some_loop_running, a.watch.pid, a.watch.mode], a.first_steps, a.check_line, a.line_match, a.by_program, spends, a.funding, (a.audit && a.audit.tail ? a.audit.tail.map((r) => r.seq) : []), a.audit && a.audit.chain && a.audit.chain.ok, autopilotSignature(a), a.form && [a.form.env_local, a.form.run_number], a.lock && [a.lock.held, a.lock.folder_missing], a.join, walletSignature(a), ui.msg, ui.formMsg, !!H.state.token, ui.sending, ui.folded]);
   }
 
   /** What is drawn of the wallet part of a payload, without the ages, poll timestamps and clocks that change every poll. */
@@ -520,11 +520,19 @@
     return !!((payload && payload.board) || (ap && ap.board === true));
   }
 
+  /** Plain-English name for a running action id (preferring its table label over raw hyphenated ids). */
+  function busyActionLabel(a, busyId) {
+    const id = String(busyId || "");
+    const match = (a && Array.isArray(a.table) ? a.table : []).find((e) => e && e.id === id);
+    if (match && typeof match.label === "string" && match.label.trim()) return match.label.trim();
+    return id ? id.replace(/[-_]+/g, " ") : "another step";
+  }
+
   /** Why the button of a table action is disabled, as words, or null: the key, the table's own block, the run folder's lock, a running job. The start screen's buttons use it too. */
   function actionWhy(a, id) {
     const entry = (a.table || []).find((e) => e.id === id);
     const lockWhy = pendingLock(a) && id !== "install" ? lockNote(a) : null;
-    return !H.state.token ? KEY_LOST : entry && entry.blocked ? entry.blocked : entry && entry.mode_blocked ? entry.mode_blocked : lockWhy ? lockWhy : a.busy ? `Busy: ${a.busy.id} is running` : null;
+    return !H.state.token ? KEY_LOST : entry && entry.blocked ? entry.blocked : entry && entry.mode_blocked ? entry.mode_blocked : lockWhy ? lockWhy : a.busy ? `Busy: ${busyActionLabel(a, a.busy.id)} is running` : null;
   }
 
   function actionButton(a, id, label, note, getExtra) {
@@ -1021,14 +1029,96 @@
     // R3: the deposit address is shown whole, in groups of four (an address that does not parse keeps the plain string)
     const parsed = LF() ? LF().groups(String(address)) : null;
     row.appendChild(H.el("p", { class: "line" }, H.el("span", { class: "k", text: toLabel }), H.copyButton(address, `the ${coin} deposit address`, parsed ? undefined : address, { icon: true, mono: true, whole: true })));
-    const qr = depositQrCard(coin, address, figure ? `${figure} ${coin}` : null);
+    const qr = opts && opts.hideQr ? null : depositQrCard(coin, address, figure ? `${figure} ${coin}` : null);
     if (qr) row.appendChild(qr);
     if (exact) row.appendChild(H.el("p", { class: "dim", text: exact }));
     return row;
   }
 
-  /** Alice's clock: how long her deposit has, from the engine's funding-window note on the last tick (display only: the engine decides). Twenty seconds a block, four blocks kept back. */
-  function depositClock(payload) {
+  /** Extracts deposit timing from `autopilot[role].deposit_margin` or falls back to `roles[role].tick.notes` (both Alice and Bob). */
+  function depositMarginInfo(payload, role) {
+    const rName = role === "bob" ? "bob" : "alice";
+    const ap = payload && payload.actions && payload.actions.autopilot && payload.actions.autopilot[rName];
+    const dm = ap && typeof ap === "object" && ap.deposit_margin && typeof ap.deposit_margin === "object" ? ap.deposit_margin : null;
+    if (dm) {
+      if (dm.over === true) return { over: true, seconds: 0, level: "danger", until: null };
+      if (typeof dm.seconds === "number" && Number.isFinite(dm.seconds)) {
+        let secs = dm.seconds;
+        const until = typeof dm.until === "number" && Number.isFinite(dm.until) ? dm.until : null;
+        if (until !== null && H && typeof H.nowS === "function") {
+          const tickNow = until - dm.seconds;
+          if (Math.abs(tickNow - H.nowS()) <= 3600) secs = Math.max(0, until - H.nowS());
+        }
+        const level = dm.level === "short" || dm.level === "warn" || secs <= 300 ? "short" : "quiet";
+        return { over: false, seconds: secs, level, until };
+      }
+    }
+    const r = payload && payload.roles && payload.roles[rName];
+    const tick = r && r.tick;
+    const E = typeof window !== "undefined" ? window.NoidEngineText : null;
+    if (!tick || !Array.isArray(tick.notes) || !E) return null;
+    if (rName === "alice" && typeof E.fundingBlocksLeft === "function") {
+      for (const t of tick.notes) {
+        const k = E.fundingBlocksLeft(t);
+        if (k !== null) {
+          if (k < 0) return { over: true, seconds: 0, level: "danger", until: null };
+          const m = Math.max(0, k - 4);
+          const secs = m * 20;
+          return { over: false, seconds: secs, level: m <= 5 || secs <= 300 ? "short" : "quiet", until: Number.isFinite(tick.now) ? tick.now + secs : null };
+        }
+      }
+      return null;
+    }
+    if (rName === "bob" && typeof E.lockByNote === "function") {
+      const note = E.lockByNote(tick.notes);
+      if (!note) return null;
+      const allowed = /; the lock is still allowed until /.test(note) || (/^lock-by \d+ has passed: /.test(note) && /; the last lock height is /.test(note));
+      if (!allowed && /\bhas passed\b|\bis closed\b/.test(note)) return { over: true, seconds: 0, level: "danger", until: null };
+      const m = /^(?:lock margin|lock-by margin)(?: is short)?: (\d+) blocks\b/.exec(note.trim());
+      if (!m) return null;
+      const blocks = Number(m[1]);
+      if (!Number.isSafeInteger(blocks)) return null;
+      const secs = blocks * 20;
+      const lvl = typeof E.lockByLevel === "function" ? E.lockByLevel(note) : "quiet";
+      return { over: false, seconds: secs, level: lvl === "warn" || secs <= 300 ? "short" : "quiet", until: Number.isFinite(tick.now) ? tick.now + secs : null };
+    }
+    return null;
+  }
+
+  /** Calm deposit countdown pill rendered on the Deposit card for both Alice and Bob. */
+  function depositTimerPill(payload, role) {
+    const info = depositMarginInfo(payload, role);
+    if (!info) return null;
+    if (info.over) {
+      return H.el(
+        "p",
+        { class: "deposit-timer is-over", role: "status" },
+        icon("clock"),
+        H.el("span", { class: "dt-label", text: role === "bob" ? "Lock window closed — do not deposit" : "Funding window closed — do not deposit" })
+      );
+    }
+    if (info.seconds <= 0) {
+      return H.el(
+        "p",
+        { class: "deposit-timer is-short", role: "status" },
+        icon("clock"),
+        H.el("span", { class: "dt-label", text: "Window nearly closed — send now" })
+      );
+    }
+    const mins = Math.max(1, Math.round(info.seconds / 60));
+    const isShort = mins <= 5 || info.level === "short";
+    return H.el(
+      "p",
+      { class: isShort ? "deposit-timer is-short" : "deposit-timer is-calm" },
+      icon("clock"),
+      H.el("span", { class: "dt-label", text: `Send within ~${mins} min` }),
+      info.until ? H.el("span", { class: "dt-by", text: `(by ~${hhmm(info.until)})` }) : null
+    );
+  }
+
+  /** Deposit clock for Alice (funding window, 20 s/block, 4 blocks kept back) and Bob (calm lock-margin timer pill when available). */
+  function depositClock(payload, role = "alice") {
+    if (role === "bob") return depositTimerPill(payload, "bob");
     const r = payload && payload.roles && payload.roles.alice;
     const tick = r && r.tick;
     const E = typeof window !== "undefined" ? window.NoidEngineText : null;
@@ -1042,7 +1132,11 @@
         }
       }
     }
-    if (n === null || !tick || !Number.isFinite(tick.now)) return H.el("p", { class: "dim", text: "The time left shows at the first reading of the chain." });
+    if (n === null || !tick || !Number.isFinite(tick.now)) {
+      const dm = payload && payload.actions && payload.actions.autopilot && payload.actions.autopilot.alice && payload.actions.autopilot.alice.deposit_margin;
+      if (dm && typeof dm === "object") return depositTimerPill(payload, "alice");
+      return H.el("p", { class: "dim", text: "The time left shows at the first reading of the chain." });
+    }
     const m = n - 4;
     if (n < 0) return H.el("p", { class: "attn", text: "The funding window has closed: this swap will not start. Do not deposit." });
     if (m <= 0) return H.el("p", { class: "attn", text: "The funding window is about to close. A deposit now may be too late; then the swap does not start. Anything deposited can then be sent back to your own addresses from this swap's page; while the program runs this swap for you, it does that by itself." });
@@ -1154,8 +1248,12 @@
     }
     if (plain) {
       box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}.` }));
-      if (role === "alice") box.appendChild(depositClock(payload));
-      else box.appendChild(H.el("p", { class: "dim", text: isErc20Bob ? `Deposit both ${asset} and ${nativeCoin} gas now: your lock is sent as soon as the other person's funding is final, and only once both deposits are seen.` : "Deposit now: your lock is sent as soon as the other person's funding is final, and only once your deposit is seen." }));
+      if (role === "alice") box.appendChild(depositClock(payload, "alice"));
+      else {
+        const bobClock = depositClock(payload, "bob");
+        if (bobClock) box.appendChild(bobClock);
+        box.appendChild(H.el("p", { class: "dim", text: isErc20Bob ? `Deposit both ${asset} and ${nativeCoin} gas now: your lock is sent as soon as the other person's funding is final, and only once both deposits are seen.` : "Deposit now: your lock is sent as soon as the other person's funding is final, and only once your deposit is seen." }));
+      }
       box.appendChild(H.el("p", { class: "dim", text: "Send from a wallet you control, not from an exchange: an exchange withdrawal can arrive late. A deposit that arrives too late only means the swap does not start; nothing is locked before the funding." }));
     } else box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}. An exchange withdrawal can arrive later than this swap's window: send from a wallet you control, and early. A deposit that arrives too late only means the swap does not start; nothing is locked before the funding.` }));
     if (w.noid_payout || w.eth_payout) box.appendChild(H.el("p", { class: "dim", text: `What is left when the swap is over is sent to your own addresses: ${role === "alice" && w.noid_payout ? "NOID to " + w.noid_payout + ", " : ""}${isErc20 ? `${asset} and ${nativeCoin}` : nativeCoin} to ${w.eth_payout || "(not set)"}.` }));
@@ -1282,13 +1380,18 @@
       box.appendChild(depositRowPlain(tokAsset, s.token.address, tokenFigure(s.token.required, tokDec), null, s.token.covered === true, { whoLabel: `${tokAsset} to deposit (ERC-20 on ${chainName})` }));
       const st = s.token.covered === true ? null : shortLine(tokAsset, s.token.balance, s.token.required, tokDec);
       if (st) box.appendChild(st);
-      box.appendChild(depositRowPlain(nativeCoin, s.eth.address, ethFigure(s.eth.required_wei), `Pays ${chainName} gas for approve, lock, and refund/sweep.`, s.eth.covered === true, { whoLabel: `${nativeCoin} to deposit (for gas)`, toLabel: `to the same ${chainName} address` }));
+      box.appendChild(depositRowPlain(nativeCoin, s.eth.address, ethFigure(s.eth.required_wei), `Pays ${chainName} gas for approve, lock, and refund/sweep.`, s.eth.covered === true, { whoLabel: `${nativeCoin} to deposit (for gas)`, toLabel: `to the same ${chainName} address`, hideQr: true }));
     } else {
       box.appendChild(depositRowPlain(nativeCoin, s.eth.address, ethFigure(s.eth.required_wei), null, s.eth.covered === true));
     }
     const se = s.eth.covered === true ? null : shortLine(nativeCoin, s.eth.balance_wei, s.eth.required_wei);
     if (se) box.appendChild(se);
-    if (role === "alice") box.appendChild(depositClock(payload));
+    const timerPill = depositTimerPill(payload, role);
+    if (timerPill) box.appendChild(timerPill);
+    if (role === "alice") {
+      const clk = depositClock(payload, "alice");
+      if (clk && (!timerPill || !clk.className || !clk.className.includes("deposit-timer"))) box.appendChild(clk);
+    }
     box.appendChild(H.el("p", { class: "dim", text: "Send from a wallet you control, not from an exchange: an exchange withdrawal can arrive late. The exact figures and the re-read button are in Details." }));
     if (!H.state.token) box.appendChild(keyNote());
     return box;
@@ -1475,13 +1578,34 @@
     const L = LF();
     return L && wei !== null && wei !== undefined ? L.weiToGwei(wei) : null;
   };
+  function addrChainClass(addr) {
+    const s = String(addr || "").trim();
+    if (/^o1/i.test(s)) return "addr-noid";
+    if (/^0x[0-9a-fA-F]{40}$/.test(s)) return "addr-eth";
+    if (/^(?:bc1|tb1|bcrt1|[13mn2])[a-zA-Z0-9]{20,}$/.test(s)) return "addr-btc";
+    if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return "addr-sol";
+    return "";
+  }
+  const COIN_WORD_RE = /(\b(?:NOID|ETH|USDT|USDC|POL|BNB|SOL|BTC)\b[.,]?)/g;
+  function highlightCoins(str) {
+    const parts = String(str).split(COIN_WORD_RE);
+    const nodes = [];
+    for (const p of parts) {
+      if (!p) continue;
+      const m = /^(NOID|ETH|USDT|USDC|POL|BNB|SOL|BTC)([.,]?)$/.exec(p);
+      if (m) nodes.push(H.el("span", { class: `c-${coinClassOf(m[1])} coin-tok`, text: p }));
+      else nodes.push(p);
+    }
+    return nodes;
+  }
   /** An address as groups of four inside a sentence (no copy button): a span.addr-whole of span.g. An address that does not parse is the plain string. */
   /** The groups of an address as one span.addr-whole. `stop` (a full stop or a comma) goes inside the last group, so that it never wraps onto a line of its own; it is not selectable (a copy by hand gets the address only). */
   function groupsSpan(addr, stop) {
     const L = LF();
     const g = L ? L.groups(String(addr)) : null;
     const texts = g || [String(addr)];
-    return H.el("span", { class: "addr-whole" }, texts.map((x, i) => H.el("span", { class: "g" }, x, stop && i === texts.length - 1 ? H.el("span", { class: "stop", text: stop }) : null)));
+    const cc = addrChainClass(addr);
+    return H.el("span", { class: cc ? `addr-whole ${cc}` : "addr-whole" }, texts.map((x, i) => H.el("span", { class: "g" }, x, stop && i === texts.length - 1 ? H.el("span", { class: "stop", text: stop }) : null)));
   }
   /** "2000 NOID" -> "2,000 NOID": the display copy of an amount text (what the person types is never taken from it). Anything else is returned as it is. */
   const groupAmt = (t) => {
@@ -1523,7 +1647,7 @@
     const nativeCoin = nativeCoinOf(payload, view);
     const profile = swapProfileOf(payload, view);
     const out = [];
-    const add = (...parts) => out.push({ text: parts.map((x) => (typeof x === "string" ? x : x.t)).join(""), nodes: parts.map((x) => (typeof x === "string" ? x : x.n)) });
+    const add = (...parts) => out.push({ text: parts.map((x) => (typeof x === "string" ? x : x.t)).join(""), nodes: parts.flatMap((x) => (typeof x === "string" ? highlightCoins(x) : [x.n])) });
     const rp = lp && L ? L.rateParts(lp.rate, profile) : null;
     const keep = "Keep this computer on and online until the swap shows Done.";
     const fees = lp && lp.fees ? lp.fees : null;
@@ -1575,7 +1699,18 @@
     const out = [];
     if (!L || !lp || !lp.fees) return out;
     const fees = lp.fees;
-    const say = (which) => ((which && which.eth_steps) || []).map((s) => `${s.id} ${groupsInt(s.gas)} gas${s.id === "sweep" || s.id === "ethSweep" ? ", counted at your fee cap" : ""}`).join(", ");
+    const nativeCoin = nativeCoinOf(payload);
+    const feeStepName = (id) => {
+      if (id === "erc20Sweep") return `${asset} sweep`;
+      if (id === "ethSweep") return `${nativeCoin} sweep`;
+      if (id === "approve") return "token approval";
+      if (id === "lock") return "lock";
+      if (id === "reveal") return "claim";
+      if (id === "refund") return "refund";
+      if (id === "sweep") return "sweep";
+      return String(id || "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").toLowerCase();
+    };
+    const say = (which) => ((which && which.eth_steps) || []).map((s) => `${feeStepName(s.id)} ${groupsInt(s.gas)} gas${s.id === "sweep" || s.id === "ethSweep" ? ", counted at your fee cap" : ""}`).join(", ");
     const lis = [];
     if (fees.happy) lis.push(`If the swap goes through: ${say(fees.happy)}.`);
     if (fees.stopped) lis.push(`If it stops: ${say(fees.stopped)}.`);
@@ -1750,7 +1885,9 @@
     const chainName = swapChainNameOf(payload, view);
     const side = (m, caption) => {
       const c = coinClassOf(m[2]);
-      return H.el("div", { class: `side ${c}` }, H.el("span", { class: "k", text: caption }), H.el("span", { class: "v" }, coinGlyph(c), H.el("span", { class: "num", text: LF() ? LF().groupDec(m[1]) : m[1] }), H.el("span", { class: "tic", text: m[2] })), H.el("span", { class: "on", text: c === "noid" ? "on Parano1d" : c === "sol" ? "on Solana" : `on ${chainName}` }));
+      const numText = LF() ? LF().groupDec(m[1]) : m[1];
+      const vClass = numText.length >= 12 || m[1].length >= 12 ? "v long" : "v";
+      return H.el("div", { class: `side ${c}` }, H.el("span", { class: "k", text: caption }), H.el("span", { class: vClass }, coinGlyph(c), H.el("span", { class: "num", text: numText }), H.el("span", { class: "tic", text: m[2] })), H.el("span", { class: "on", text: c === "noid" ? "on Parano1d" : c === "sol" ? "on Solana" : `on ${chainName}` }));
     };
     return H.el("div", { class: "convert", "aria-hidden": "true" }, side(g, "You give"), H.el("div", { class: "mid" }, H.el("i", {})), side(t, "You get"));
   }
@@ -1855,7 +1992,11 @@
     if (!opts || opts.needs !== false) for (const n of needsYouElements(f, view)) box.appendChild(n);
     if (f.on) {
       box.appendChild(H.el("p", { class: "plain", text: f.doing || "Starting." }));
-      if (f.waiting_reason) box.appendChild(H.el("p", { class: "dim", text: `Waiting for: ${f.waiting_reason}` }));
+      if (f.waiting_reason) {
+        const rawWr = String(f.waiting_reason).trim();
+        const wr = /started on the tick now on disk/i.test(rawWr) ? "Transaction sent — waiting for confirmation on the chain." : rawWr;
+        box.appendChild(H.el("p", { class: "dim", text: /^waiting for\b/i.test(wr) ? wr : `Waiting for: ${wr}` }));
+      }
       for (const t of f.finished_notes) box.appendChild(H.el("p", { class: "dim", text: t }));
       if (f.approved_at) box.appendChild(H.el("p", { class: "dim", text: `Approved ${isProgram() ? hhmm(f.approved_at) : H.clock(f.approved_at)}. ${isProgram() ? "A change of the terms, of this swap's settings, of the program or of its tools turns it off by itself." : "A change of the terms, of env.local.sh or of the helpers turns it off by itself."}` }));
       if (f.valid_until) box.appendChild(H.el("p", { class: "dim", text: `The two funding statements are good for one automatic funding, until ${H.clock(f.valid_until)}.` }));
@@ -1989,7 +2130,10 @@
           lead: prog,
           onConfirm: async () => {
             const r = await post("/api/autopilot", { on: true, role: f.role, typed, statements });
-            if (!r.ok) return [r.json.error || `HTTP ${r.status}`, ...(r.json.reasons || []).map((x) => x.text)].join(" ");
+            if (!r.ok) {
+              const parts = [r.json.error || `HTTP ${r.status}`, ...(r.json.reasons || []).map((x) => x && x.text).filter(Boolean)];
+              return [...new Set(parts)].join(" ");
+            }
             ui.ap = { key: apKey, typed: "", ticks: {}, cmp: {} };
             ui.msg = null;
             forceRender();
@@ -2009,14 +2153,16 @@
       refresh();
     });
     const typedLabel = H.el("label", { for: "ap-typed", id: "ap-typed-hint", class: "typed-label" }, "To approve, type the amount and unit of your step: ", H.el("strong", { class: "mono", text: f.expected_typed || "?" }));
+    const typedCopy = f.expected_typed && typeof H.copyButton === "function" ? H.copyButton(f.expected_typed, "approval amount", "Copy", { icon: true }) : null;
+    const typedHead = typedCopy ? H.el("div", { class: "typed-head" }, typedLabel, typedCopy) : typedLabel;
     if (prog) {
       // the statements first, then the typed amount with the button beside the field
       if (f.producer_warning) box.appendChild(H.el("p", { class: f.producer_level === "high" || f.producer_level === "unknown" ? "attn producer-warning" : "plain producer-warning", role: "note", text: f.producer_warning }));
       if (isErc20) box.appendChild(issuerRiskBanner(asset, payload, view));
       box.appendChild(H.el("div", { class: "stmts" }, ...ticks.map((t) => t.label)));
-      box.appendChild(H.el("div", { class: "typed" }, typedLabel, H.el("div", { class: "row" }, input, go)));
+      box.appendChild(H.el("div", { class: "typed" }, typedHead, H.el("div", { class: "row" }, input, go)));
     } else {
-      box.appendChild(typedLabel);
+      box.appendChild(typedHead);
       box.appendChild(input);
       if (isErc20) box.appendChild(issuerRiskBanner(asset, payload, view));
       for (const t of ticks) box.appendChild(t.label);
@@ -2933,6 +3079,7 @@
     const a = payload && payload.actions;
     const role = view && view.role;
     if (!a || (role !== "alice" && role !== "bob")) return null;
+    if (a.by_program === true) return programCheckBlock(a, opts);
     const other = "the other person";
     const cl = checkLineOf(a, role);
     const box = H.el("section", { class: "spend-box funding-guide check-line-box sc-part", "aria-label": "Your check line" }, partTitle(opts && opts.n, "Compare the check lines", H.chip("quiet", `with ${other}`)));
@@ -2979,6 +3126,28 @@
     box.appendChild(H.el("div", { class: "row" }, go));
     if (ui.cl.error) box.appendChild(H.el("p", { class: "attn", role: "alert", text: ui.cl.error }));
     if (!H.state.token) box.appendChild(keyNote());
+    return box;
+  }
+
+  /**
+   * A swap from an offer the person took (v2): there is no person on the other side to read digits to. The program checked that the contract Bob
+   * joined is the one the liquidity provider signed for that offer (the same bundle digest) and recorded it when it confirmed the contract. The
+   * person's own confirmation before money moves stays the autopilot's approval below.
+   */
+  function programCheckBlock(a, opts) {
+    const box = H.el("section", { class: "spend-box funding-guide check-line-box sc-part", "aria-label": "Contract check" }, partTitle(opts && opts.n, "Contract check", H.chip("quiet", "done by the program")));
+    box.appendChild(
+      H.el("p", {
+        class: "plain",
+        text: "This swap comes from an offer you took. Your program checks that the contract you joined is exactly the one the liquidity provider signed for that offer (the same bundle digest), so there are no digits to compare with anyone.",
+      }),
+    );
+    const lm = a.line_match;
+    if (lm && typeof lm.hex === "string") {
+      box.appendChild(H.chip("ok", `Checked at ${typeof lm.at === "number" ? hhmm(lm.at) : "--:--"}: it is the contract of the offer you took.`));
+    } else {
+      box.appendChild(H.el("p", { class: "plain", text: "Checking: the program records this as soon as your own check of the contract gives the same digest as the one the liquidity provider sent. Nothing can be locked before that." }));
+    }
     return box;
   }
 
@@ -3454,7 +3623,7 @@ ${entry.command || ""}` : "") }), why };
     while (root.firstChild) root.removeChild(root.firstChild);
     root.classList.toggle("is-folded", ui.folded);
     const wl = a.watch || {};
-    const head = H.el("div", { class: "card-head" }, H.el("h2", { id: "h-actions", text: prog ? "Run controls" : `Run controls, run ${a.run_number}` }), H.el("div", { class: "right" }, a.busy ? H.chip("accent", `running: ${a.busy.id}`) : H.chip("quiet", "idle"), ui.folded ? (wl.started_here ? H.chip("ok", "watch loop running") : wl.some_loop_running ? H.chip("attn", "watch loop not started here") : H.chip("danger", "watch loop not running")) : null, a.role && a.role !== "both" ? H.chip("quiet", `role: ${a.role} only`) : null, H.chip("warn", "actions mode")));
+    const head = H.el("div", { class: "card-head" }, H.el("h2", { id: "h-actions", text: prog ? "Run controls" : `Run controls, run ${a.run_number}` }), H.el("div", { class: "right" }, a.busy ? H.chip("accent", `running: ${busyActionLabel(a, a.busy.id)}`) : H.chip("quiet", "idle"), ui.folded ? (wl.started_here ? H.chip("ok", "watch loop running") : wl.some_loop_running ? H.chip("attn", "watch loop not started here") : H.chip("danger", "watch loop not running")) : null, a.role && a.role !== "both" ? H.chip("quiet", `role: ${a.role} only`) : null, H.chip("warn", "actions mode")));
     // folded: the head is the summary of a closed <details> and everything else is its body
     const body = ui.folded ? H.el("div", { class: "fold-body" }) : root;
     if (ui.folded) root.appendChild(H.el("details", { class: "fold run-fold", open: foldOpen ? true : null }, H.el("summary", {}, head), body));

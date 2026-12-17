@@ -78,6 +78,9 @@ const ORDERBOOK_KIND = 32871;
 const ORDERBOOK_TAG = "no1d-swap-orderbook-v2";
 const LEGACY_BOARD_TAG = "no1d-swap-web-v1";
 const HANDOVER_CAP_KIND = 32872;
+/** [v0.8.0 P1-5] the floor of kind 32872 notes processed per pubkey per minute (the default is twice the stored-caps limit), and how many pubkeys the budget remembers. */
+const DEFAULT_CAP_NOTES_PER_PUBKEY_PER_MIN = 20;
+const CAP_NOTE_BUDGET_KEYS = 4096;
 const HANDOVER_CAP_TAG = "no1d-swap-handover-v1";
 const HANDOVER_CAP_VERSION = "1";
 const HANDOVER_CAP_POW_BITS = 16;
@@ -93,7 +96,7 @@ const NOTE_RAW_MAX = 600;
 const DEFAULT_CLOCK_SKEW_S = 300;
 const DEFAULT_MAX_OPEN_PER_PUBKEY = 12;
 const DEFAULT_MAX_SLOTS = 2000;
-const DEFAULT_MAX_SLOTS_PER_PUBKEY = 24;
+const DEFAULT_MAX_SLOTS_PER_PUBKEY = 128;
 const DEFAULT_MAX_DELETIONS = 4000;
 const MAX_DELETE_REFS_PER_EVENT = 25;
 const DEFAULT_WARN_DEVIATION_BPS = 2000; // 20%, aligned with marketref.FAR_PCT
@@ -115,6 +118,11 @@ const RELAYS = Object.freeze([
 
 const SIDES = Object.freeze(["buy-noid", "sell-noid"]);
 const STATUSES = Object.freeze(["open", "taken", "closed"]);
+/** A plain, frozen copy of a Nostr event's five signed fields and its id/sig (nothing else a relay may have added). */
+function frozenEventCopy(ev) {
+  const tags = Array.isArray(ev.tags) ? ev.tags.map((t) => Object.freeze(Array.isArray(t) ? t.map(String) : [])) : [];
+  return Object.freeze({ id: ev.id, pubkey: ev.pubkey, created_at: ev.created_at, kind: ev.kind, tags: Object.freeze(tags), content: ev.content, sig: ev.sig });
+}
 
 // Pinned ERC-20 token addresses for Ethereum USDT / USDC (aligned with swapform.js & params.rs).
 const ETH_MAINNET_USDT_ADDR = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
@@ -2074,7 +2082,7 @@ function buildOrderDeleteEvent({ secret, pub, d, ids = [], now, reason = "withdr
 
 // ------------------------------------------------------------------ Event Verification & Parsing
 
-function checkRawEventEnvelope(ev) {
+function checkRawEventEnvelope(ev, { preVerified = false } = {}) {
   if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
     return { ok: false, reason: "event is not an object" };
   }
@@ -2086,6 +2094,18 @@ function checkRawEventEnvelope(ev) {
   }
   if (typeof serialized !== "string" || Buffer.byteLength(serialized, "utf8") > EVENT_MAX_BYTES) {
     return { ok: false, reason: `event exceeds ${EVENT_MAX_BYTES} bytes` };
+  }
+  if (preVerified === true) {
+    // Only passed by RelayPool's verified-event listener after RelayPool.onEvent already ran verifyEvent(ev).
+    if (
+      typeof ev.id !== "string" ||
+      typeof ev.pubkey !== "string" ||
+      typeof ev.sig !== "string" ||
+      !Array.isArray(ev.tags)
+    ) {
+      return { ok: false, reason: "invalid event id or Schnorr signature" };
+    }
+    return { ok: true };
   }
   if (!note.verifyEvent(ev)) {
     return { ok: false, reason: "invalid event id or Schnorr signature" };
@@ -2167,7 +2187,7 @@ function parseNoteTag(rawNote, maxLen) {
  */
 function parseOrderEvent(ev, ctx = {}) {
   const bad = (reason) => ({ ok: false, reason });
-  const envCheck = checkRawEventEnvelope(ev);
+  const envCheck = checkRawEventEnvelope(ev, { preVerified: ctx && ctx.preVerified === true });
   if (!envCheck.ok) return bad(envCheck.reason);
   if (ev.kind !== ORDERBOOK_KIND) return bad(`unexpected kind ${ev.kind}`);
   if (ev.content !== "") return bad("order event content must be empty");
@@ -2341,7 +2361,7 @@ function parseOrderEvent(ev, ctx = {}) {
  */
 function parseLegacyOfferEvent(ev, ctx = {}) {
   const bad = (reason) => ({ ok: false, reason });
-  const envCheck = checkRawEventEnvelope(ev);
+  const envCheck = checkRawEventEnvelope(ev, { preVerified: ctx && ctx.preVerified === true });
   if (!envCheck.ok) return bad(envCheck.reason);
   if (ev.kind !== ORDERBOOK_KIND) return bad(`unexpected kind ${ev.kind}`);
   if (ev.content !== "") return bad("legacy offer event content must be empty");
@@ -2597,7 +2617,7 @@ function parseLegacyOfferEvent(ev, ctx = {}) {
  */
 function parseHandoverCapEvent(ev, opts = {}) {
   const bad = (reason) => ({ ok: false, reason });
-  const envCheck = checkRawEventEnvelope(ev);
+  const envCheck = checkRawEventEnvelope(ev, { preVerified: opts && opts.preVerified === true });
   if (!envCheck.ok) return bad(envCheck.reason);
   if (ev.kind !== HANDOVER_CAP_KIND) return bad(`unexpected kind ${ev.kind}`);
   if (ev.content !== "") return bad("handover capability event content must be empty");
@@ -2670,24 +2690,28 @@ function parseAnyBoardEvent(ev, ctx = {}) {
   return { ok: false, reason: `unsupported board topic "${String(topic).slice(0, 32)}"` };
 }
 
+const DEFAULT_FILTER_LIMIT = 200;
+
 /** Subscription filter for pulling companion handover capability notes (`kind: 32872`). */
-function orderbookCapFilter({ now, since } = {}) {
+function orderbookCapFilter({ now, since, limit = DEFAULT_FILTER_LIMIT } = {}) {
   const ts = resolveNow(now);
   const floor = Number.isSafeInteger(since) ? since : ts - MAX_EXPIRY_S - DEFAULT_CLOCK_SKEW_S;
-  return { kinds: [HANDOVER_CAP_KIND], "#t": [HANDOVER_CAP_TAG], since: floor };
+  const lim = Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_FILTER_LIMIT;
+  return { kinds: [HANDOVER_CAP_KIND], "#t": [HANDOVER_CAP_TAG], since: floor, limit: lim };
 }
 
 /** Subscription filters for pulling orderbook + legacy + deletion (+ optional handover capability) events from relays. */
-function orderbookFilters({ now, includeLegacy = true, includeDeletions = true, includeHandoverCaps = false, since } = {}) {
+function orderbookFilters({ now, includeLegacy = true, includeDeletions = true, includeHandoverCaps = false, since, limit = DEFAULT_FILTER_LIMIT } = {}) {
   const ts = resolveNow(now);
   const floor = Number.isSafeInteger(since) ? since : ts - MAX_EXPIRY_S - DEFAULT_CLOCK_SKEW_S;
+  const lim = Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_FILTER_LIMIT;
   const topics = includeLegacy ? [ORDERBOOK_TAG, LEGACY_BOARD_TAG] : [ORDERBOOK_TAG];
-  const filters = [{ kinds: [ORDERBOOK_KIND], "#t": topics, since: floor }];
+  const filters = [{ kinds: [ORDERBOOK_KIND], "#t": topics, since: floor, limit: lim }];
   if (includeDeletions) {
-    filters.push({ kinds: [DELETE_KIND], "#k": [String(ORDERBOOK_KIND)], since: floor });
+    filters.push({ kinds: [DELETE_KIND], "#k": [String(ORDERBOOK_KIND)], since: floor, limit: lim });
   }
   if (includeHandoverCaps) {
-    filters.push(orderbookCapFilter({ now: ts, since: floor }));
+    filters.push(orderbookCapFilter({ now: ts, since: floor, limit: lim }));
   }
   return filters;
 }
@@ -2696,8 +2720,8 @@ function orderbookFilters({ now, includeLegacy = true, includeDeletions = true, 
 
 const A_COORDINATE_RE = /^32871:([0-9a-f]{64}):([0-9a-f]{32})$/;
 
-function parseDeleteEvent(ev, { now, clockSkewS }) {
-  const envCheck = checkRawEventEnvelope(ev);
+function parseDeleteEvent(ev, { now, clockSkewS, preVerified = false }) {
+  const envCheck = checkRawEventEnvelope(ev, { preVerified: preVerified === true });
   if (!envCheck.ok) return { ok: false, reason: envCheck.reason };
   if (ev.kind !== DELETE_KIND) return { ok: false, reason: `unexpected kind ${ev.kind}` };
   if (!(Number.isSafeInteger(ev.created_at) && ev.created_at > 0)) {
@@ -2798,6 +2822,29 @@ function createOrderbook(opts = {}) {
     typeof opts.maxCapsPerPubkey === "number" && Number.isInteger(opts.maxCapsPerPubkey) && opts.maxCapsPerPubkey > 0
       ? opts.maxCapsPerPubkey
       : Math.min(maxHandoverCaps, Math.max(maxSlotsPerPubkey * 2, 48));
+  // [v0.8.0 P1-5] kind 32872 notes PROCESSED per pubkey per minute (signature and PoW checks are paid before the storage caps above
+  // apply, and a pubkey can replace its own note without limit): over budget, a note is dropped unparsed.
+  const maxCapNotesPerPubkeyPerMin =
+    typeof opts.maxCapNotesPerPubkeyPerMin === "number" && Number.isInteger(opts.maxCapNotesPerPubkeyPerMin) && opts.maxCapNotesPerPubkeyPerMin > 0
+      ? opts.maxCapNotesPerPubkeyPerMin
+      : // a relay backfill of one maker's stored notes (up to maxCapsPerPubkey, from two relays) is never dropped
+        Math.max(DEFAULT_CAP_NOTES_PER_PUBKEY_PER_MIN, 2 * maxCapsPerPubkey);
+  const capNoteBudget = new Map(); // pubkey -> { start, count }, at most CAP_NOTE_BUDGET_KEYS entries
+  const capNoteAllowed = (pubkey, now) => {
+    if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey)) return true; // the parser refuses it anyway
+    let b = capNoteBudget.get(pubkey);
+    if (!b || now - b.start >= 60) {
+      if (!b && capNoteBudget.size >= CAP_NOTE_BUDGET_KEYS) {
+        for (const [k, v] of capNoteBudget) if (now - v.start >= 60) capNoteBudget.delete(k);
+        if (capNoteBudget.size >= CAP_NOTE_BUDGET_KEYS) capNoteBudget.delete(capNoteBudget.keys().next().value);
+      }
+      b = { start: now, count: 0 };
+      capNoteBudget.delete(pubkey);
+      capNoteBudget.set(pubkey, b);
+    }
+    b.count += 1;
+    return b.count <= maxCapNotesPerPubkeyPerMin;
+  };
   const capMinPowBits =
     typeof opts.capMinPowBits === "number" && Number.isInteger(opts.capMinPowBits) && opts.capMinPowBits >= 0
       ? opts.capMinPowBits
@@ -2825,17 +2872,24 @@ function createOrderbook(opts = {}) {
   const handoverCaps = new Map();
   const pubkeyCapCounts = new Map();
 
-  function setSlot(slotKey, order) {
+  // The signed event each slot's order was parsed from (a frozen copy), kept apart from the orders so that no snapshot or view ever carries it: the in-app
+  // taker binds its terms to the very event it signs its take against (getOrderEvent).
+  const rawEvents = new Map();
+
+  function setSlot(slotKey, order, ev) {
     if (!slots.has(slotKey)) {
       pubkeySlotCounts.set(order.pubkey, (pubkeySlotCounts.get(order.pubkey) || 0) + 1);
     }
     slots.set(slotKey, order);
+    if (ev && typeof ev === "object" && ev.id === order.id) rawEvents.set(slotKey, frozenEventCopy(ev));
+    else rawEvents.delete(slotKey);
   }
 
   function deleteSlot(slotKey) {
     const existing = slots.get(slotKey);
     if (!existing) return false;
     slots.delete(slotKey);
+    rawEvents.delete(slotKey);
     const n = (pubkeySlotCounts.get(existing.pubkey) || 1) - 1;
     if (n <= 0) pubkeySlotCounts.delete(existing.pubkey);
     else pubkeySlotCounts.set(existing.pubkey, n);
@@ -2953,9 +3007,10 @@ function createOrderbook(opts = {}) {
       return { ok: false, reason: "event is not an object" };
     }
     const now = resolveNow(callOpts.now, clockFn);
+    const preVerified = callOpts.preVerified === true;
 
     if (ev.kind === DELETE_KIND) {
-      const parsedDel = parseDeleteEvent(ev, { now, clockSkewS });
+      const parsedDel = parseDeleteEvent(ev, { now, clockSkewS, preVerified });
       if (!parsedDel.ok) return { ok: false, reason: parsedDel.reason };
       const del = parsedDel.deletion;
 
@@ -2993,7 +3048,7 @@ function createOrderbook(opts = {}) {
     }
 
     if (ev.kind === ORDERBOOK_KIND) {
-      const parsed = parseAnyBoardEvent(ev, { ...parseCtxBase, now });
+      const parsed = parseAnyBoardEvent(ev, { ...parseCtxBase, now, preVerified });
       if (!parsed.ok) return { ok: false, reason: parsed.reason };
       const order = parsed.order;
       const slotKey = `${order.pubkey}:${order.d}`;
@@ -3002,7 +3057,7 @@ function createOrderbook(opts = {}) {
       if (existing) {
         // Replacement of an existing slot (including open -> taken/closed tombstones) never grows memory.
         if (isNewerAddressable(order, existing)) {
-          setSlot(slotKey, order);
+          setSlot(slotKey, order, ev);
           return {
             ok: true,
             kind: ORDERBOOK_KIND,
@@ -3026,7 +3081,7 @@ function createOrderbook(opts = {}) {
       if (slots.size >= maxSlots) {
         return { ok: false, reason: "orderbook slot capacity reached" };
       }
-      setSlot(slotKey, order);
+      setSlot(slotKey, order, ev);
       return {
         ok: true,
         kind: ORDERBOOK_KIND,
@@ -3037,7 +3092,8 @@ function createOrderbook(opts = {}) {
     }
 
     if (ev.kind === HANDOVER_CAP_KIND) {
-      const parsed = parseHandoverCapEvent(ev, { now, clockSkewS, minPowBits: capMinPowBits });
+      if (!capNoteAllowed(ev.pubkey, now)) return { ok: false, reason: "per-pubkey handover note rate exceeded" };
+      const parsed = parseHandoverCapEvent(ev, { now, clockSkewS, minPowBits: capMinPowBits, preVerified });
       if (!parsed.ok) return { ok: false, reason: parsed.reason };
       const cap = parsed.cap;
       const capKey = `${cap.pubkey}:${cap.d}:${cap.offerId}`;
@@ -3101,7 +3157,12 @@ function createOrderbook(opts = {}) {
   function ingestMany(events, callOpts = {}) {
     const accepted = [];
     const rejected = [];
-    for (const ev of Array.isArray(events) ? events : []) {
+    // Process newest created_at first so fresh open offers are never crowded out by older tombstones
+    // while newer closed/taken tombstones and NIP-09 deletions still supersede older open notes.
+    const ordered = Array.isArray(events)
+      ? events.slice().sort((a, b) => (b && typeof b.created_at === "number" ? b.created_at : 0) - (a && typeof a.created_at === "number" ? a.created_at : 0))
+      : [];
+    for (const ev of ordered) {
       const res = ingest(ev, callOpts);
       if (res.ok) accepted.push(res);
       else rejected.push({ id: ev && typeof ev.id === "string" ? ev.id : "?", reason: res.reason });
@@ -3284,6 +3345,28 @@ function createOrderbook(opts = {}) {
     ingestMany,
     prune,
     snapshot,
+    /**
+     * The signed event of slot (pubkey, d) when it is still that slot's current, open order with this event id: a copy, or null. Anything older, replaced,
+     * taken, closed or deleted gives null, so a take is never bound to an offer the maker has moved on from.
+     */
+    getOrderEvent: (pubkey, d, eventId) => {
+      const key = `${pubkey}:${d}`;
+      const order = slots.get(key);
+      const ev = rawEvents.get(key);
+      if (!order || !ev || order.status !== "open" || order.id !== eventId || ev.id !== eventId) return null;
+      return JSON.parse(JSON.stringify(ev));
+    },
+    /**
+     * The current open signed event of slot (pubkey, d), regardless of whether the maker republished it with a newer event_id.
+     * Used by /api/orderbook/v2/review ONLY (never /v2/take, which strictly binds to exact event_id + terms_hash).
+     */
+    getOpenOrderEvent: (pubkey, d) => {
+      const key = `${pubkey}:${d}`;
+      const order = slots.get(key);
+      const ev = rawEvents.get(key);
+      if (!order || !ev || order.status !== "open" || order.id !== ev.id) return null;
+      return JSON.parse(JSON.stringify(ev));
+    },
     getOrder: (pubkey, d, nowArg) => {
       const order = slots.get(`${pubkey}:${d}`) || null;
       if (!order) return null;

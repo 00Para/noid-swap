@@ -51,6 +51,7 @@ const SOL_SWAP_ALICE_ONLY_SUFFIXES = Object.freeze([
 const SOL_SWAP_COMMON_SUFFIXES = Object.freeze([
   ".sol.json",
   ".sol.json.solkey.json",
+  ".sol.handover.json",
   ".bundle.json",
 ]);
 

@@ -8,6 +8,7 @@
 //! - `swap-cli maker run`
 //! - `swap-cli maker status`
 //! - `swap-cli maker halt`
+//! - `swap-cli maker reserve | release | ledger` (the reservation ledger, [`super::ledger`])
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -39,13 +40,15 @@ use super::daemon::{
     format_active_swap_checks, inspect_shard_pool, ChainHealth, LiveAuthorization, MakerEngine,
     MakerTickInputs, MakerTickReport,
 };
+use super::ledger;
+use super::pricing::QuoteSide;
+use super::remote::{enforce_remote_on_report, remote_mode};
 use super::pricing::{FixturePriceFeed, HttpPriceFeed, PriceFeed, QuoteLevel};
 use super::state::MakerState;
 use super::watchers::{
     normalize_eth_address, poll_btc_chain_health, poll_eth_chain_health_for_plan,
     poll_sol_chain_health, validate_btc_esplora_url, validate_btc_esplora_url_basic,
-    BtcEsploraSource, EthHtlcCheckPlan, PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
-    PINNED_ETH_MAINNET_HTLC_ADDR,
+    BtcEsploraSource, EthHtlcCheckPlan,
 };
 use super::{MAX_NOID_DUAL_TIP_DIFF, MIN_NOID_DUST_MICRO};
 
@@ -70,7 +73,7 @@ const DEFAULT_RUN_INTERVAL_SECS: u64 = 30;
 
 const MAKER_USAGE: &str = "usage:
   swap-cli maker init --out CONFIG --state STATE --spending-key HEX --recovery-key HEX
-                      [--payout-recipient HEX] [--chain eth-sepolia|eth-rehearsal|eth-mainnet|sol-devnet|sol-rehearsal|sol-mainnet|btc-signet|btc-mainnet]
+                      [--payout-recipient HEX] [--chain eth-sepolia|eth-rehearsal|eth-mainnet|base-mainnet|base-sepolia|arbitrum-mainnet|arbitrum-sepolia|sol-devnet|sol-rehearsal|sol-mainnet|btc-signet|btc-mainnet]
                       [--asset eth|usdt|usdc|sol|btc] [--btc-pubkey HEX] [--btc-address ADDR]
                       [--start-height N] [--period-blocks N]
                       [--budget-micronoid N] [--max-payout-micronoid N] [--max-fee-micronoid N]
@@ -84,7 +87,7 @@ const MAKER_USAGE: &str = "usage:
                            [--allow-zero-peers] [--allow-testnet] [--allow-pre-v2-1]
                            [--allow-plain-http] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS]
   swap-cli maker tick --config FILE --state STATE
-                      (--price-fixture FILE | --price-url URL)
+                      (--price-fixture FILE | --price-url URL | --price-builtin)
                       (--noid-fixture FILE [--noid-fixture-2 FILE] | --noid-rpc URL [--noid-rpc-2 URL])
                       [--eth-rpc URL [--eth-rpc-2 URL] [--eth-rpc2-is-remote] [--eth-htlc-addr 0x...] [--eth-erc20-htlc-addr 0x...]]
                       [--sol-rpc URL [--sol-rpc-2 URL] [--sol-rpc2-is-remote] [--sol-program-id BASE58] [--sol-genesis-hash BASE58]]
@@ -99,7 +102,16 @@ const MAKER_USAGE: &str = "usage:
                       [--interval-secs N] [--max-ticks K]
   swap-cli maker status --state STATE [--config FILE]
   swap-cli maker halt --config FILE [--state STATE] [--quotes-out FILE] [--kill-switch-file FILE]
-                      [--reason TEXT] [--now UNIX] [--lock-timeout-secs 1..=60]";
+                      [--reason TEXT] [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker reserve --config FILE --ledger FILE --id ID --side buy-noid|sell-noid --chain CHAIN --asset ASSET
+                      --noid-micro N --quote-units N [--gas-wei N]
+                      [--noid-rpc URL [--noid-rpc-2 URL]] [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker release --ledger FILE --id ID --outcome settled|refunded|aborted [--gas-wei-spent N]
+                      [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker ledger --ledger FILE [--check ID [--noid-micro N] [--quote-units N]]
+                      [--noid-rpc URL [--noid-rpc-2 URL]] [--now UNIX] [--lock-timeout-secs 1..=60]
+  swap-cli maker take-check --chain eth-mainnet|eth-sepolia|eth-rehearsal|base-mainnet|base-sepolia|arbitrum-mainnet|arbitrum-sepolia|sol-mainnet|sol-devnet|sol-rehearsal --noid-tip HEIGHT [--now UNIX]
+                      (deadline slack: prints {\"ok\":true,...} or {\"ok\":false,\"code\":...}; exit 0 either way)";
 
 /// Entry point called by `swap-cli/src/main.rs` when the first command is `maker`.
 pub fn run_maker_cmd(args: &[String]) -> Res<()> {
@@ -117,6 +129,10 @@ pub fn run_maker_cmd(args: &[String]) -> Res<()> {
         "run" => cmd_run(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "halt" => cmd_halt(&args[1..]),
+        "reserve" => cmd_reserve(&args[1..]),
+        "release" => cmd_release(&args[1..]),
+        "ledger" => cmd_ledger(&args[1..]),
+        "take-check" => cmd_take_check(&args[1..]),
         other => Err(format!("unknown maker subcommand {other:?}\n{MAKER_USAGE}")),
     }
 }
@@ -427,6 +443,9 @@ struct ExportedQuoteItem {
     btc_pubkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     btc_address: Option<String>,
+    /// [v0.8.0 P1-5] gas (wei) set aside for this swap; the in-app executor passes it to `maker reserve --gas-wei`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gas_reserved_wei: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -470,6 +489,10 @@ fn chain_to_orderbook_network(chain: MakerChain) -> Res<(&'static str, &'static 
             "--quotes-out refuses eth-rehearsal (eth/localnet is not supported on the public orderbook)"
                 .to_string(),
         ),
+        MakerChain::BaseMainnet => Ok(("base", "mainnet")),
+        MakerChain::BaseSepolia => Ok(("base", "sepolia")),
+        MakerChain::ArbitrumMainnet => Ok(("arbitrum", "mainnet")),
+        MakerChain::ArbitrumSepolia => Ok(("arbitrum", "sepolia")),
         MakerChain::SolMainnet => Ok(("sol", "mainnet")),
         MakerChain::SolDevnet => Ok(("sol", "devnet")),
         MakerChain::SolRehearsal => Ok(("sol", "localnet")),
@@ -477,7 +500,7 @@ fn chain_to_orderbook_network(chain: MakerChain) -> Res<(&'static str, &'static 
         MakerChain::BtcMainnet => {
             if !BTC_MAINNET_ENABLED {
                 return Err(
-                    "--quotes-out refuses btc-mainnet (FAIL-CLOSED: BTC_MAINNET_ENABLED = false)"
+                    "--quotes-out refuses btc-mainnet: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)"
                         .to_string(),
                 );
             }
@@ -514,6 +537,7 @@ fn quote_to_exported_item(
         expires_at: q.expires_at,
         btc_pubkey: item_btc_pubkey,
         btc_address: item_btc_address,
+        gas_reserved_wei: q.gas_reserved_wei.clone(),
     })
 }
 
@@ -1329,6 +1353,8 @@ struct TickSources {
     quotes_out: Option<PathBuf>,
     price_fixture: Option<PathBuf>,
     price_url: Option<String>,
+    /// `--price-builtin`: the public sources built in (pricing::BuiltinPriceFeed), no address to give.
+    price_builtin: bool,
     noid_fixture: Option<PathBuf>,
     noid_fixture_2: Option<PathBuf>,
     noid_rpc: Option<String>,
@@ -1357,6 +1383,11 @@ struct TickSources {
 }
 
 impl TickSources {
+    /// [E3] Remote Parano1d mode: any `--noid-rpc` / `--noid-rpc-2` host that is not loopback.
+    fn noid_remote(&self) -> bool {
+        remote_mode(&[self.noid_rpc.as_deref(), self.noid_rpc_2.as_deref()])
+    }
+
     fn sensitive_urls(&self) -> Vec<&str> {
         let mut urls = Vec::new();
         for opt in [
@@ -1443,6 +1474,7 @@ const TICK_VALUE_FLAGS: &[&str] = &[
 ];
 
 const TICK_BOOL_FLAGS: &[&str] = &[
+    "price-builtin",
     "eth-rpc2-is-remote",
     "sol-rpc2-is-remote",
     "t21-marker-tripped",
@@ -1490,8 +1522,12 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
 
     let price_fixture = opt_flag(flags, "price-fixture").map(PathBuf::from);
     let price_url = opt_flag(flags, "price-url").map(str::to_string);
-    if price_fixture.is_some() == price_url.is_some() {
-        return Err("give exactly one of --price-fixture FILE or --price-url URL".to_string());
+    let price_builtin = flags.contains_key("price-builtin");
+    if [price_fixture.is_some(), price_url.is_some(), price_builtin].iter().filter(|&&b| b).count() != 1 {
+        return Err("give exactly one of --price-fixture FILE, --price-url URL or --price-builtin".to_string());
+    }
+    if price_builtin && !flags.get("transport").is_some_and(|t| t == "curl") {
+        return Err("--price-builtin reads https:// sources: it requires --transport curl".to_string());
     }
 
     let noid_fixture = opt_flag(flags, "noid-fixture").map(PathBuf::from);
@@ -1595,6 +1631,7 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
     }
 
     let any_live_network = price_url.is_some()
+        || price_builtin
         || noid_rpc.is_some()
         || eth_rpc.is_some()
         || sol_rpc.is_some()
@@ -1714,6 +1751,7 @@ fn parse_tick_sources(flags: &HashMap<String, String>) -> Res<TickSources> {
         quotes_out,
         price_fixture,
         price_url,
+        price_builtin,
         noid_fixture,
         noid_fixture_2,
         noid_rpc,
@@ -1829,27 +1867,31 @@ fn validate_sources_against_config(src: &TickSources, config: &MakerConfig) -> R
         }
     }
 
-    if let (Some(pinned), Some(given)) = (PINNED_ETH_MAINNET_HTLC_ADDR, &src.eth_htlc_addr) {
-        if enabled.contains(&MakerChain::EthMainnet) {
-            let p_norm = normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned)?;
-            if given != &p_norm {
-                return Err(format!(
-                    "--eth-htlc-addr {given} cannot override pinned eth-mainnet HTLC address {p_norm}"
-                ));
-            }
-        }
-    }
-
-    if let (Some(pinned), Some(given)) = (
-        PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
-        &src.eth_erc20_htlc_addr,
-    ) {
-        if enabled.contains(&MakerChain::EthMainnet) {
-            let p_norm = normalize_eth_address("pinned_eth_mainnet_erc20_htlc_addr", pinned)?;
-            if given != &p_norm {
-                return Err(format!(
-                    "--eth-erc20-htlc-addr {given} cannot override pinned eth-mainnet ERC-20 HTLC address {p_norm}"
-                ));
+    for &chain in &enabled {
+        if let Some(eth_profile) = chain.eth_profile() {
+            if chain.is_mainnet() {
+                if let (Some(pinned), Some(given)) = (
+                    crate::params::pinned_htlc_address_str(eth_profile, crate::params::EthAsset::Eth),
+                    &src.eth_htlc_addr,
+                ) {
+                    let p_norm = normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned)?;
+                    if given != &p_norm {
+                        return Err(format!(
+                            "--eth-htlc-addr {given} cannot override pinned {chain} HTLC address {p_norm}"
+                        ));
+                    }
+                }
+                if let (Some(pinned), Some(given)) = (
+                    crate::params::pinned_htlc_address_str(eth_profile, crate::params::EthAsset::Usdc),
+                    &src.eth_erc20_htlc_addr,
+                ) {
+                    let p_norm = normalize_eth_address("pinned_eth_mainnet_erc20_htlc_addr", pinned)?;
+                    if given != &p_norm {
+                        return Err(format!(
+                            "--eth-erc20-htlc-addr {given} cannot override pinned {chain} ERC-20 HTLC address {p_norm}"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1867,6 +1909,14 @@ fn gather_tick_inputs(
 
     // 1. Price feed fetch (scrub any accidental URL echoes).
     let price_result = match (&src.price_fixture, &src.price_url) {
+        (None, None) if src.price_builtin => {
+            let price_timeout = src.net.timeout.min(Duration::from_secs(60));
+            // v0.8.0 audit P2-7: SOL/USD only when a SOL market is enabled (then it is required)
+            let with_sol = config.markets.iter().any(|m| m.enabled && m.asset == MakerAsset::Sol);
+            crate::maker::pricing::BuiltinPriceFeed::new(src.net.use_curl, src.net.curl_path.clone(), price_timeout, now_unix, with_sol)
+                .and_then(|feed| feed.fetch())
+                .map_err(|e| scrub_sensitive_urls(&e, &sensitive_urls))
+        }
         (Some(path), None) => FixturePriceFeed::from_file(path).fetch(),
         (None, Some(url)) => {
             let price_timeout = src.net.timeout.min(Duration::from_secs(60));
@@ -1887,6 +1937,8 @@ fn gather_tick_inputs(
     };
 
     // 2. Counterparty chain health: offline fixture OR live dual-RPC/dual-explorer ETH/SOL/BTC watchers.
+    let mut eth_gas: Option<crate::maker::pricing::GasQuote> = None;
+    let mut eth_gas_issue: Option<String> = None;
     let chain_health = if let Some(path) = &src.chain_health_fixture {
         load_chain_health_fixture(path)?
     } else {
@@ -1920,6 +1972,12 @@ fn gather_tick_inputs(
                         &raw_eth_urls,
                     );
                     health_list.push(ch);
+                    // [v0.8.0 P1-5 / H1] Chain-aware gas + live L2 L1-data fee oracle from the same two nodes
+                    let url_refs: Vec<&str> = raw_eth_urls.iter().map(String::as_str).collect();
+                    match crate::maker::watchers::poll_eth_gas_price_for_chain(chain, rpc1.as_ref(), rpc2.as_deref(), now_unix, &url_refs) {
+                        Ok(g) => eth_gas = Some(g),
+                        Err(e) => eth_gas_issue = Some(e),
+                    }
                 }
             } else if chain.is_sol() {
                 if let Some(sol_url1) = &src.sol_rpc {
@@ -2066,6 +2124,10 @@ fn gather_tick_inputs(
         )
     };
 
+    if let Some(issue) = eth_gas_issue {
+        // the gas breaker in the ladder then stops the Ethereum quotes (cost terms apply when live)
+        eprintln!("maker: gas oracle unavailable: {issue}");
+    }
     Ok(MakerTickInputs {
         now_unix,
         noid_tip,
@@ -2079,6 +2141,7 @@ fn gather_tick_inputs(
         price_result,
         kill_switch_active: false,
         proof_pool_ready_count: src.proof_pool_ready_count,
+        eth_gas,
     })
 }
 
@@ -2226,7 +2289,11 @@ fn cmd_tick(args: &[String]) -> Res<()> {
             return Err(clean);
         }
     };
-    let report = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+    let mut report = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+    // [E3 / I2, I3, I9] Remote Parano1d mode is decided here from the node addresses (no opt-out flag).
+    if src.noid_remote() {
+        enforce_remote_on_report(&mut report, Some(&inputs), &mut state);
+    }
     persist_tick_outputs(&src, &config, &state, &report, inputs.now_unix)?;
     print_json(&report)
 }
@@ -2339,7 +2406,10 @@ fn cmd_run(args: &[String]) -> Res<()> {
             Ok(mut inputs) => {
                 let kill_before = config.kill_switch_file_present() || inputs.kill_switch_active;
                 inputs.kill_switch_active = kill_before;
-                let rep = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+                let mut rep = MakerEngine::tick(&config, &mut state, &inputs, src.auth);
+                if src.noid_remote() {
+                    enforce_remote_on_report(&mut rep, Some(&inputs), &mut state);
+                }
                 let kill = kill_before || (rep.halted && config.kill_switch_file_present());
                 (rep, inputs.now_unix, kill)
             }
@@ -2405,6 +2475,139 @@ fn cmd_run(args: &[String]) -> Res<()> {
         reports: recent_reports.into_iter().collect(),
     };
     print_json(&summary)
+}
+
+// ---------------------------------------------------------------- maker reserve | release | ledger (v0.8.0 E3)
+
+fn ledger_lock_timeout(flags: &HashMap<String, String>) -> Res<Duration> {
+    let secs = parse_u64_flag(flags, "lock-timeout-secs")?.unwrap_or(DEFAULT_LOCK_TIMEOUT_SECS);
+    if secs == 0 || secs > MAX_LOCK_TIMEOUT_SECS {
+        return Err(format!("--lock-timeout-secs must be 1..={MAX_LOCK_TIMEOUT_SECS}"));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn ledger_u128_flag(flags: &HashMap<String, String>, key: &str) -> Res<Option<u128>> {
+    opt_flag(flags, key).map(|v| ledger::parse_u128(v, &format!("--{key}"))).transpose()
+}
+
+/// [E3] Remote mode from the `--noid-rpc` / `--noid-rpc-2` addresses the caller reads the Parano1d chain through (no opt-out flag).
+fn ledger_remote(flags: &HashMap<String, String>) -> bool {
+    remote_mode(&[opt_flag(flags, "noid-rpc"), opt_flag(flags, "noid-rpc-2")])
+}
+
+fn cmd_reserve(args: &[String]) -> Res<()> {
+    let flags = parse_flags(
+        args,
+        &["config", "ledger", "id", "side", "chain", "asset", "noid-micro", "quote-units", "gas-wei", "noid-rpc", "noid-rpc-2", "now", "lock-timeout-secs"],
+        &[],
+    )?;
+    let config = MakerConfig::load(Path::new(req_flag(&flags, "config")?))?;
+    config.validate()?;
+    let side = match req_flag(&flags, "side")? {
+        "buy-noid" => QuoteSide::BuyNoid,
+        "sell-noid" => QuoteSide::SellNoid,
+        other => return Err(format!("--side: unknown side {other:?} (expected buy-noid or sell-noid)")),
+    };
+    let chain = MakerChain::from_str(req_flag(&flags, "chain")?)?;
+    let asset = MakerAsset::from_str(req_flag(&flags, "asset")?)?;
+    let market = config
+        .markets
+        .iter()
+        .find(|m| m.chain == chain && m.asset == asset && m.enabled)
+        .ok_or_else(|| format!("no enabled market {chain}/{} in the config", asset.as_str()))?;
+    let side_on = match side {
+        QuoteSide::BuyNoid => market.buy_noid_enabled,
+        QuoteSide::SellNoid => market.sell_noid_enabled,
+    };
+    if !side_on {
+        return Err(format!("{} is not enabled for {chain}/{}", side.as_str(), asset.as_str()));
+    }
+    let req = ledger::ReserveRequest {
+        id: req_flag(&flags, "id")?.to_string(),
+        side,
+        chain,
+        asset,
+        noid_micro: parse_u64_flag(&flags, "noid-micro")?.ok_or("missing --noid-micro")?,
+        quote_units: ledger_u128_flag(&flags, "quote-units")?.ok_or("missing --quote-units")?,
+        gas_reserved: ledger_u128_flag(&flags, "gas-wei")?.unwrap_or(0),
+        remote: ledger_remote(&flags),
+        now: parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix),
+    };
+    let path = PathBuf::from(req_flag(&flags, "ledger")?);
+    let limits = ledger::LedgerLimits::from_config(&config);
+    let summary = ledger::with_locked(&path, ledger_lock_timeout(&flags)?, Some(limits), true, |l| {
+        l.reserve(&req)?;
+        Ok(l.summary(req.now))
+    })?;
+    print_json(&json!({ "ok": true, "reserved": req.id, "remote": req.remote, "ledger": summary }))
+}
+
+fn cmd_release(args: &[String]) -> Res<()> {
+    let flags = parse_flags(args, &["ledger", "id", "outcome", "gas-wei-spent", "now", "lock-timeout-secs"], &[])?;
+    let id = req_flag(&flags, "id")?.to_string();
+    let outcome = ledger::ReservationStatus::parse_outcome(req_flag(&flags, "outcome")?)?;
+    let spent = ledger_u128_flag(&flags, "gas-wei-spent")?.unwrap_or(0);
+    let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
+    let path = PathBuf::from(req_flag(&flags, "ledger")?);
+    let summary = ledger::with_locked(&path, ledger_lock_timeout(&flags)?, None, true, |l| {
+        l.release(&id, outcome, spent, now)?;
+        Ok(l.summary(now))
+    })?;
+    print_json(&json!({ "ok": true, "released": id, "ledger": summary }))
+}
+
+fn cmd_ledger(args: &[String]) -> Res<()> {
+    let flags = parse_flags(
+        args,
+        &["ledger", "check", "noid-micro", "quote-units", "noid-rpc", "noid-rpc-2", "now", "lock-timeout-secs"],
+        &[],
+    )?;
+    let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
+    let path = PathBuf::from(req_flag(&flags, "ledger")?);
+    let check = opt_flag(&flags, "check").map(str::to_string);
+    let noid = parse_u64_flag(&flags, "noid-micro")?;
+    let quote = ledger_u128_flag(&flags, "quote-units")?;
+    if check.is_none() && (noid.is_some() || quote.is_some()) {
+        return Err("--noid-micro and --quote-units need --check ID".to_string());
+    }
+    let remote = ledger_remote(&flags);
+    let out = ledger::with_locked(&path, ledger_lock_timeout(&flags)?, None, false, |l| {
+        if let Some(id) = &check {
+            l.recheck(id, noid, quote, remote, now)?;
+        }
+        Ok(json!({ "ok": true, "checked": check, "remote": remote, "ledger": l.summary(now), "reservations": l.reservations }))
+    })?;
+    print_json(&out)
+}
+
+/// v0.8.0 P1 deadline slack (`T_slack`): may a take be accepted at this Parano1d tip? A refusal is an answer (exit 0), not an error.
+/// The slack is the chain profile's own ([`crate::maker::slack::SlackPolicy::for_profile`]); no flag changes it, and any other flag is
+/// a usage error (mainnet included: its 1,800 s / 60 blocks cannot be overridden).
+fn cmd_take_check(args: &[String]) -> Res<()> {
+    let flags = parse_flags(args, &["chain", "noid-tip", "now"], &[])?;
+    let chain: MakerChain = req_flag(&flags, "chain")?.parse()?;
+    let tip = parse_u64_flag(&flags, "noid-tip")?.ok_or_else(|| "--noid-tip HEIGHT is required".to_string())?;
+    let now = parse_u64_flag(&flags, "now")?.unwrap_or_else(system_now_unix);
+    if let Some(profile) = chain.eth_profile() {
+        let (policy, answer) = crate::maker::slack::check_take_slack(profile.gates(), tip, now);
+        let profile_name = profile.to_string();
+        return match answer {
+            Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "profile": profile_name, "window": w, "policy": policy })),
+            Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "profile": profile_name, "code": r.code, "reason": r.reason, "window": r.window, "policy": policy })),
+        };
+    }
+    if let Some(sol_profile) = chain.sol_profile() {
+        let (policy, answer) = crate::maker::slack::check_sol_take_slack(sol_profile.gates(), tip, now);
+        let profile_name = sol_profile.to_string();
+        return match answer {
+            Ok(w) => print_json(&json!({ "ok": true, "chain": chain.as_str(), "profile": profile_name, "window": w, "policy": policy })),
+            Err(r) => print_json(&json!({ "ok": false, "chain": chain.as_str(), "profile": profile_name, "code": r.code, "reason": r.reason, "window": r.window, "policy": policy })),
+        };
+    }
+    print_json(&json!({
+        "ok": false, "code": "unsupported_chain", "reason": format!("{chain}: only Ethereum/L2 and Solana takes are judged in this release"),
+    }))
 }
 
 // ---------------------------------------------------------------- maker status

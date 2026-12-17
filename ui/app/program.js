@@ -97,7 +97,7 @@
    * The top bar's chip of one node: the same words, in two parts. While the node is fine (connected) or not asked for (not checked), only its name is drawn beside the
    * dot and the state stays for a screen reader and in the title; a node that needs a look keeps its words in sight. The bar then fits one row with four chips.
    */
-  const barChip = (name, w, pick, chainKey) => {
+  const barChip = (name, w, pick, chainKey, extraTitle) => {
     const idle = w.state === "idle";
     const level = idle ? "idle" : w.level === "ok" ? "ok" : w.level === "danger" ? "danger" : "attn";
     const label = name; // a chip names a chain (Parano1d, Ethereum, Solana); "mainnet" is a fact about the network and lives in the tag beside them, never in a chip of its own
@@ -107,11 +107,12 @@
     const chain = `chain-${ck}`;
     const mark = chainMark(ck, "sm");
     const state = H.el("span", { class: calm ? "node-state sr-only" : "node-state", text: `: ${word}` });
+    const titleSuffix = extraTitle ? ` (${extraTitle})` : "";
     // the name is the chip's own text and the state one span after it, so the chip's text is exactly "Name: state" (no space before the colon)
     const labelKids = mark ? [mark, H.el("span", { class: "node-label", text: label }, state)] : [state];
     // a chain's chip with a `pick` is a button: it shows the person's swaps on that chain (a second press shows them all again); the status dot keeps its meaning
-    if (pick) return H.el("button", { id: `pg-chain-${pick.chain}`, type: "button", class: `chip ${level} node-chip ${chain} node-btn`, title: `${label}: ${word}. Show your swaps on ${label}`, "aria-pressed": chainFilter === pick.chain ? "true" : "false", onclick: pick.onclick, ...(mark ? {} : { text: label }) }, ...labelKids);
-    return H.el("span", { class: `chip ${level} node-chip ${chain}`, title: `${label}: ${word}`, ...(mark ? {} : { text: label }) }, ...labelKids);
+    if (pick) return H.el("button", { id: `pg-chain-${pick.chain}`, type: "button", class: `chip ${level} node-chip ${chain} node-btn`, title: `${label}: ${word}${titleSuffix}. Show your swaps on ${label}`, "aria-pressed": chainFilter === pick.chain ? "true" : "false", onclick: pick.onclick, ...(mark ? {} : { text: label }) }, ...labelKids);
+    return H.el("span", { class: `chip ${level} node-chip ${chain}`, title: `${label}: ${word}${titleSuffix}`, ...(mark ? {} : { text: label }) }, ...labelKids);
   };
 
   /**
@@ -208,7 +209,19 @@
     const chimeMuted = !!(H && typeof H.chimeMuted === "function" && H.chimeMuted());
     const solMainnetActive = hasSolMainnetActive(prog);
     const btcMainnetActive = hasBtcMainnetActive(prog);
-    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, sol_swaps: prog.sol_swaps || null, btc_swaps: prog.btc_swaps || null, sol_mainnet: solMainnetActive, btc_mainnet: btcMainnetActive, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, cm: chimeMuted, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
+    const mk = prog.maker && typeof prog.maker === "object"
+      ? {
+          available: !!prog.maker.available,
+          live: !!prog.maker.live,
+          running: !!prog.maker.running,
+          halted: !!prog.maker.halted,
+          waiting: !!prog.maker.waiting,
+          has_error: !!prog.maker.has_error,
+          active_swaps: Number.isFinite(Number(prog.maker.active_swaps)) ? Math.max(0, Math.floor(Number(prog.maker.active_swaps))) : 0,
+          needs_you: Number.isFinite(Number(prog.maker.needs_you)) ? Math.max(0, Math.floor(Number(prog.maker.needs_you))) : 0,
+        }
+      : null;
+    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, sol_swaps: prog.sol_swaps || null, btc_swaps: prog.btc_swaps || null, sol_mainnet: solMainnetActive, btc_mainnet: btcMainnetActive, maker: mk, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, cm: chimeMuted, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
   }
 
   // the "Limits and risks" screen is a state of the list screen: the page's screen switch (operator.js) knows "list", "new", "settings" and "swap", so the menu item sets this flag and asks for the list
@@ -216,18 +229,97 @@
   // the chain chips in the bar ("Parano1d", "Ethereum") show the swaps with a leg on that chain: null shows them all. Like limitsOpen it is a state of the list screen, cleared by every other way out.
   let chainFilter = null;
 
+  /** Normalised live/active/health maker state from `/api/program` (`prog.maker`), guarding older mocks that omit `maker`. */
+  function makerBadgeInfo(prog) {
+    const mk = prog && prog.maker && typeof prog.maker === "object" ? prog.maker : null;
+    if (!mk) return { live: false, halted: false, waiting: false, hasError: false, activeSwaps: 0, needsYou: 0 };
+    const activeSwaps = Number.isFinite(Number(mk.active_swaps)) ? Math.max(0, Math.floor(Number(mk.active_swaps))) : 0;
+    const needsYou = Number.isFinite(Number(mk.needs_you)) ? Math.max(0, Math.floor(Number(mk.needs_you))) : 0;
+    return {
+      live: mk.live === true,
+      halted: mk.halted === true,
+      waiting: mk.waiting === true,
+      hasError: mk.has_error === true,
+      activeSwaps,
+      needsYou,
+    };
+  }
+
+  /** Renders or updates the inline status dot and active-swap pill inside `#pg-lp-toggle`. */
+  function syncLpButton(btn, prog) {
+    if (!btn || !H || typeof H.el !== "function") return;
+    const mk = makerBadgeInfo(prog);
+    const bad = mk.halted || mk.needsYou > 0 || mk.hasError;
+    const warn = !bad && mk.waiting;
+    const liveOk = !bad && !warn && mk.live;
+    if (btn.classList) {
+      btn.classList.toggle("is-live", liveOk);
+      btn.classList.toggle("is-bad", bad);
+      btn.classList.toggle("is-warn", warn);
+      btn.classList.toggle("has-active", mk.activeSwaps > 0);
+      btn.classList.toggle("has-needs", mk.needsYou > 0 || mk.halted || mk.hasError);
+    }
+    while (btn.firstChild) btn.removeChild(btn.firstChild);
+    if (bad) btn.appendChild(H.el("span", { class: "pg-lp-dot bad", "aria-hidden": "true" }));
+    else if (warn) btn.appendChild(H.el("span", { class: "pg-lp-dot warn", "aria-hidden": "true" }));
+    else if (mk.live) btn.appendChild(H.el("span", { class: "pg-lp-dot", "aria-hidden": "true" }));
+    btn.appendChild(H.el("span", { class: "pg-lp-lbl", text: "Provide Liquidity" }));
+    if (mk.activeSwaps > 0) {
+      btn.appendChild(H.el("span", { class: "pg-count pg-lp-count", text: mk.activeSwaps === 1 ? "1 active" : `${mk.activeSwaps} active` }));
+    }
+    const parts = ["Provide Liquidity"];
+    if (mk.halted) parts.push("stopped for safety — needs attention");
+    else if (mk.needsYou > 0) parts.push("needs attention");
+    else if (mk.hasError) parts.push("error — needs attention");
+    else if (mk.waiting) parts.push("waiting");
+    else if (mk.live) parts.push("live");
+    if (mk.activeSwaps > 0) parts.push(mk.activeSwaps === 1 ? "1 active swap" : `${mk.activeSwaps} active swaps`);
+    btn.setAttribute("title", parts.join(" · "));
+  }
+
+  /**
+   * The bar drawn by topBar, brought to another screen in place (no redraw, so the buttons under the pointer keep their hover and focus). Only the screen-bound
+   * marks change: "Your swaps" is the current page on the list. False when a redraw is needed instead (the list's own limits or chain filter would be cleared,
+   * which changes the bar's signature, or the bar is not there).
+   */
+  function updateTopBar(bar, ui) {
+    if (!bar || typeof bar.querySelector !== "function") return false;
+    const screen = ui && ui.screen;
+    if (screen && screen !== "list" && (limitsOpen || chainFilter)) return false;
+    const swapsBtn = bar.querySelector(".pg-swaps-btn");
+    if (!swapsBtn) return false;
+    if (screen === "list" && !limitsOpen && !chainFilter) swapsBtn.setAttribute("aria-current", "page");
+    else swapsBtn.removeAttribute("aria-current");
+    const lpBtn = bar.querySelector("#pg-lp-toggle");
+    if (lpBtn && ui && ui.program) syncLpButton(lpBtn, ui.program);
+    return true;
+  }
+
   // ------------------------------------------------------------------ transport
-  async function request(method, path, body) {
-    const init = { method, cache: "no-store", headers: { "x-swap-token": H.state.token || "", ...(body !== undefined ? { "content-type": "application/json" } : {}) } };
-    if (body !== undefined) init.body = JSON.stringify(body);
-    const r = await fetch(path, init);
-    const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
-    return { ok: r.ok, status: r.status, json: j };
+  const REQUEST_TIMEOUT_MS = 15_000;
+  async function request(method, path, body, opts) {
+    const timeoutMs = opts && typeof opts.timeoutMs === "number" ? opts.timeoutMs : REQUEST_TIMEOUT_MS;
+    const ac = typeof AbortController === "function" && timeoutMs > 0 ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
+    try {
+      const init = {
+        method,
+        cache: "no-store",
+        ...(ac ? { signal: ac.signal } : {}),
+        headers: { "x-swap-token": H.state.token || "", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      };
+      if (body !== undefined) init.body = JSON.stringify(body);
+      const r = await fetch(path, init);
+      const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+      return { ok: r.ok, status: r.status, json: j };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
   const errorText = (r) => (r.json && typeof r.json.error === "string" && r.json.error) || `HTTP ${r.status}`;
 
   // ------------------------------------------------------------------ the top bar
-  const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true);
+  const testNetworksHidden = () => !!(window.NoidRelease && window.NoidRelease.TEST_NETWORKS_HIDDEN === true) && window.NoidShowTestNetworks !== true;
   const evmL2UiEnabled = () => !!(window.NoidRelease && window.NoidRelease.EVM_L2_UI_ENABLED === true);
   const MAINNET_PROFILE_SET = new Set(["production", "base", "optimism", "arbitrum", "polygon", "bsc"]);
   const isMainnetProf = (p) => typeof p === "string" && MAINNET_PROFILE_SET.has(p);
@@ -325,6 +417,8 @@
     ["help", "Help"],
   ];
 
+  let refreshingCount = 0;
+
   /**
    * The bar over every screen: the mark, "Your swaps" with the number of active ones, the network in words, the two node states in words and the menu. No Alice/Bob switch:
    * each swap has its own role. `h`: { go(screen), open(what), refresh() }.
@@ -382,28 +476,49 @@
     }
     // every way out of the limits screen but its own menu item: the flag is cleared, then the screen is asked for
     // The Offers, Solana (and Bitcoin) screens open over the page; while one is open the page's own screen is hidden (operator.css), so every way back closes them first.
+    // Returns true when it closed at least one screen (the caller then treats the navigation as a screen change: focus and scroll go to the top).
     const closePanels = (except) => {
+      let closed = false;
       const d = typeof document !== "undefined" && document && typeof document.getElementById === "function" ? document : null;
       const ob = d ? d.getElementById("ob-root") : null;
       if (except !== "ob" && ob && !ob.hidden) {
         const back = d.getElementById("ob-back-btn");
-        if (back) back.click();
+        if (back) {
+          back.click();
+          closed = true;
+        }
       }
-      for (const [name, P] of [["sol", solPanelApi()], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null]]) {
-        if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) P.close();
+      for (const [name, P] of [["sol", solPanelApi()], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null], ["lp", typeof window !== "undefined" ? window.NoidLiquidityPanel : null]]) {
+        if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) {
+          P.close();
+          closed = true;
+        }
       }
+      return closed;
+    };
+    // The open screen (Offers, Provide Liquidity, Solana, Bitcoin) stays until the page's next screen is ready: goScreen calls `beforeShow` after its own reads
+    // (settings, the new-swap form) and right before it draws, so the old page never flashes between the two.
+    // A host whose go() does not know `beforeShow` still gets the screens closed once it has drawn; a navigation that lost to a newer one (goScreen answers false) leaves them to that one.
+    const navigate = (screen, opts) => {
+      const r = h.go(screen, opts);
+      if (r && typeof r.then === "function") return r.then((drawn) => {
+        if (drawn !== false) closePanels();
+        return drawn;
+      });
+      if (r !== false) closePanels();
+      return r;
     };
     const goTo = (screen) => {
+      const wasLimits = limitsOpen;
       limitsOpen = false;
       chainFilter = null;
-      closePanels();
-      return h.go(screen);
+      return navigate(screen, { beforeShow: closePanels, transition: wasLimits });
     };
     const showChain = (chain) => () => {
+      const wasLimits = limitsOpen;
       limitsOpen = false;
       chainFilter = chainFilter === chain ? null : chain;
-      closePanels();
-      return h.go("list");
+      return navigate("list", { beforeShow: closePanels, transition: wasLimits });
     };
     const ic = (name) => (H.icon ? H.icon(name) : null);
     const summary = el("summary", { class: "btn ghost sm", "aria-label": "Menu" }, ic("menu"), el("span", { text: "Menu" }));
@@ -417,14 +532,32 @@
     });
     const list = el("ul", { class: "pg-menu-list" });
     const item = (label, fn) => list.appendChild(el("li", {}, el("button", { type: "button", class: "btn sm", onclick: async () => { menu.removeAttribute("open"); await fn(); } }, label)));
+    const sep = (heading) => {
+      list.appendChild(el("li", { class: "pg-menu-sep", role: "separator", "aria-hidden": "true" }));
+      if (heading) list.appendChild(el("li", { class: "pg-menu-head", "aria-hidden": "true", text: heading }));
+    };
+    const openLabel = (what) => {
+      const pair = OPEN_ITEMS.find(([k]) => k === what);
+      return pair ? pair[1] : what;
+    };
+    // Primary workspace & trading controls
     item("Settings", () => goTo("settings"));
     item("Practice swap", () => goTo("practice"));
-    item("Restore a swap\u2026", () => goTo("restore"));
+    item(openLabel("invite"), () => h.open("invite"));
     item("Limits and risks", () => {
+      const wasLimits = limitsOpen;
       limitsOpen = true;
-      return h.go("list");
+      return navigate("list", { beforeShow: closePanels, transition: !wasLimits });
     });
-    for (const [what, label] of OPEN_ITEMS) item(label, () => h.open(what));
+    // Recovery & backup tools
+    sep("Recovery & backup");
+    item(openLabel("recovery-code"), () => h.open("recovery-code"));
+    item("Restore a swap\u2026", () => goTo("restore"));
+    item(openLabel("restore"), () => h.open("restore"));
+    item(openLabel("import"), () => h.open("import"));
+    // Help & updates
+    sep();
+    item(openLabel("help"), () => h.open("help"));
     // the program runs the check and answers in its own dialog; the line below the menu shows the result at the next read
     item("Check for a new version", async () => {
       await h.open("update-check");
@@ -471,12 +604,74 @@
       el("span", { class: "sr-only", text: chimeMuted ? "Unmute chime" : "Mute chime" })
     );
     const hasSwapOnChain = (ck) => rawSwaps.some((s) => !isSolSwapItem(s) && swapChainKey(s) === ck);
+    const MIN_REFRESH_SPIN_MS = 450;
+    const refreshBtn = el(
+      "button",
+      {
+        type: "button",
+        class: refreshingCount > 0 ? "btn ghost icon pg-refresh-btn is-refreshing" : "btn ghost icon pg-refresh-btn",
+        "aria-label": "Refresh",
+        title: "Refresh",
+        onclick: () => {
+          refreshingCount += 1;
+          const startedAt = Date.now();
+          if (refreshBtn.classList) refreshBtn.classList.add("is-refreshing");
+          const finish = () => {
+            refreshingCount = Math.max(0, refreshingCount - 1);
+            if (refreshingCount === 0) {
+              const live = (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector(".pg-refresh-btn")) || refreshBtn;
+              if (live && live.classList) live.classList.remove("is-refreshing");
+              if (refreshBtn && refreshBtn !== live && refreshBtn.classList) refreshBtn.classList.remove("is-refreshing");
+            }
+          };
+          const done = () => {
+            const wait = Math.max(0, MIN_REFRESH_SPIN_MS - (Date.now() - startedAt));
+            if (wait > 0 && typeof setTimeout === "function") {
+              const tid = setTimeout(finish, wait);
+              // Headless test harnesses stub setTimeout as () => 0; settle immediately when no real timer was scheduled.
+              if (!tid) finish();
+            } else {
+              finish();
+            }
+          };
+          let p;
+          try {
+            p = h.refresh();
+          } catch (e) {
+            finish();
+            throw e;
+          }
+          if (p && typeof p.then === "function") p.then(done, done);
+          else done();
+        },
+      },
+      ic("refresh"),
+      el("span", { class: "sr-only", text: "Refresh" }),
+    );
+    const obOpen = !!(typeof document !== "undefined" && typeof document.getElementById === "function" && document.getElementById("ob-root") && !document.getElementById("ob-root").hidden);
+    const ethExtraTitle = mainnetOnTest ? `Ethereum mainnet: ${nodes.mainnet.state === "idle" ? "not checked" : nodes.mainnet.word}` : null;
     return el(
       "div",
       { class: "wrap pg-bar-in" },
       el("div", { class: "pg-brand" }, el("img", { class: "mark", src: "/mark.svg", alt: "", width: 22, height: 22 }), el("span", { class: "wordmark", "aria-label": "No1d Swap" }, "No1d", el("i", { class: "dia", "aria-hidden": "true" }), "Swap")),
       el("button", { type: "button", class: "pg-swaps-btn", "aria-current": ui && ui.screen === "list" && !limitsOpen && !chainFilter ? "page" : null, onclick: () => goTo("list") }, el("span", { class: "lbl", text: "Your swaps" }), el("span", { class: "pg-count", text: n === 1 ? "1 active" : `${n} active` })),
-      el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm pg-offers-btn", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }),
+      el("button", { id: "pg-ob-toggle", type: "button", class: "btn ghost sm pg-offers-btn", "aria-expanded": obOpen ? "true" : "false", onclick: () => { closePanels("ob"); const t = window.document && window.document.getElementById("orderbook-toggle"); if (t) t.click(); }, text: "Offers" }),
+      // v0.8.0 P1: the program's own liquidity engine (the operator strip, and its #lp-toggle, is hidden in program mode)
+      (() => {
+        if (!(typeof window !== "undefined" && window.NoidLiquidityPanel)) return null;
+        const lpBtn = el("button", {
+          id: "pg-lp-toggle",
+          type: "button",
+          class: "btn ghost sm pg-lp-btn",
+          "aria-expanded": window.NoidLiquidityPanel.getState().open ? "true" : "false",
+          onclick: () => {
+            closePanels("lp");
+            window.NoidLiquidityPanel.toggle();
+          },
+        });
+        syncLpButton(lpBtn, prog);
+        return lpBtn;
+      })(),
       el(
         "div",
         { class: "pg-status", "aria-label": "Network and nodes" },
@@ -484,13 +679,12 @@
         solMainnetTag,
         btcMainnetTag,
         barChip(nodes.noid.remote ? "Parano1d (public nodes)" : "Parano1d", nodes.noid, { chain: "noid", onclick: showChain("noid") }, "noid"),
-        barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }, "eth"),
+        barChip("Ethereum", ethBarWords, { chain: "eth", onclick: showChain("eth") }, "eth", ethExtraTitle),
         ...degradedExtra.map((d) => barChip(d.label, d.words, hasSwapOnChain(d.chain) ? { chain: d.chain, onclick: showChain(d.chain) } : null, d.chain)),
-        mainnetOnTest ? barChip("Ethereum mainnet", nodes.mainnet, null, "eth") : null,
         chainButton("pg-sol-toggle", "Solana", "sol", solTitle, () => { closePanels("sol"); const sp = solPanelApi(); if (sp && typeof sp.toggle === "function") sp.toggle(); else if (sp && typeof sp.open === "function") sp.open(); }, solPanel, nodes.solana.level),
         btcUiEnabled() ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { closePanels("btc"); const bp = btcPanelApi(); if (bp && typeof bp.toggle === "function") bp.toggle(); else if (bp && typeof bp.open === "function") bp.open(); }, btcPanelApi()) : null
       ),
-      el("div", { class: "pg-tools" }, el("button", { type: "button", class: "btn ghost icon", "aria-label": "Refresh", onclick: () => h.refresh() }, ic("refresh"), el("span", { class: "sr-only", text: "Refresh" })), chimeBtn, menu)
+      el("div", { class: "pg-tools" }, refreshBtn, chimeBtn, menu)
     );
   }
 
@@ -1430,7 +1624,7 @@
       const isMain = isMainnetProf(pName);
       if (coin === "noid") {
         const cap = p && p.max_noid;
-        if (isMain) return cap !== undefined && cap !== null ? `At most ${fmtCap(cap)} NOID per swap on mainnet.` : "Mainnet swap limit applies.";
+        if (isMain) return cap !== undefined && cap !== null ? `At least 5 NOID and at most ${fmtCap(cap)} NOID per swap on mainnet.` : "Mainnet swap limit applies (minimum 5 NOID).";
         if (pName === "sepolia") return cap !== undefined && cap !== null ? `Sepolia cap: at most ${fmtCap(cap)} real NOID per swap.` : "Sepolia cap applies; NOID is always real.";
         return cap !== undefined && cap !== null ? `Test limit: at most ${fmtCap(cap)} NOID per swap.` : "The program refuses more than its test limit and says how much that is.";
       }
@@ -1914,7 +2108,7 @@
       invButton.disabled = true;
       general.textContent = "";
       try {
-        const r = await request("POST", "/api/invitation/open", {});
+        const r = await request("POST", "/api/invitation/open", {}, { timeoutMs: 0 });
         if (r.ok && r.json && r.json.ok === true) {
           if (r.json.chosen === true && r.json.fields && typeof r.json.fields === "object") fillInvitation(r.json.fields);
         } else general.textContent = errorText(r);
@@ -2015,6 +2209,13 @@
       setErrors(null);
       try {
         const collected = collect();
+        const rawNoid = String((collected.fields && collected.fields.noid_amount) || "").trim();
+        if (/^\d+(?:\.\d+)?$/.test(rawNoid) && Number(rawNoid) > 0 && Number(rawNoid) < 5) {
+          const msg = "At least 5 NOID is needed so the Parano1d close fee stays ≤ 1%.";
+          setErrors({ noid_amount: msg });
+          general.textContent = "The form has errors; nothing was made.";
+          return { ok: false, status: 400, json: { error: msg, errors: { noid_amount: msg } } };
+        }
         const r = await request("POST", "/api/newswap", collected);
         if (r.ok && r.json && r.json.ok === true && typeof r.json.swap === "string") {
           if (h && h.created) await h.created(r.json.swap, collected.fields);
@@ -2495,6 +2696,8 @@
     { group: "Updates", line: "The program never installs anything by itself." },
     { path: ["update_check"], label: "Check for a new version", kind: "select", options: [["ask", "Ask me"], ["daily", "Once a day"], ["off", "Never"]] },
     // the closed fold "Advanced": the test networks and the offer board
+    { group: "Test networks", line: "Practice with test coins that have no value. Off: Offers, New swap and Provide Liquidity show mainnet only.", advanced: true },
+    { path: ["show_test_networks"], label: "Show test networks (Sepolia and the others)", kind: "check", optional: true },
     { group: "Ethereum test node (Sepolia)", line: "Sepolia, the public test network.", advanced: true, one: true },
     T(["eth", "sepolia", "rpc"], "Sepolia node", "An https:// address."),
     T(["eth", "sepolia", "rpc2"], "Sepolia, second node (optional)", "", { nullable: true }),
@@ -2613,7 +2816,8 @@
           if (spec.kind === "int") v = t === "" ? (spec.nullable ? null : "") : /^\d+$/.test(t) ? Number(t) : t;
           else v = t === "" ? (spec.nullable ? null : "") : t;
         }
-        if ((spec.multichain || spec.optional) && getPath(S, spec.path) === undefined && v === null) continue;
+        // a key the loaded file lacks stays out while it is empty or unticked (an older program can still read the file)
+        if ((spec.multichain || spec.optional) && getPath(S, spec.path) === undefined && (v === null || (spec.kind === "check" && v === false))) continue;
         setPath(out, spec.path, v);
       }
       if (alertOff.checked) out.alert_url = null;
@@ -2720,7 +2924,7 @@
       const body = Object.keys(overrides).length ? { node_overrides: overrides } : {};
       let r;
       try {
-        r = await request("POST", "/api/backup/restore", body);
+        r = await request("POST", "/api/backup/restore", body, { timeoutMs: 0 });
       } catch {
         r = { ok: false, status: 0, json: { error: "The program could not be reached. Nothing was written." } };
       }
@@ -2818,7 +3022,7 @@
     return r.ok && r.json && r.json.ok === true && typeof r.json.swap === "string" ? { ok: true, swap: r.json.swap } : { ok: false, error: errorText(r) };
   }
   async function saveBackup(swap, autoRefresh) {
-    const r = await request("POST", "/api/backup/save", { swap, keep_updated: autoRefresh === true });
+    const r = await request("POST", "/api/backup/save", { swap, keep_updated: autoRefresh === true }, { timeoutMs: 0 });
     return { ok: r.ok, status: r.status, json: r.json && typeof r.json === "object" ? r.json : {} };
   }
   // 0.4.1: "Remove this swap" (POST /api/swap/remove): a swap that provably never began leaves the list. The server checks again and refuses in fixed words; answers { ok, status, json }
@@ -2831,8 +3035,8 @@
     return { ok: r.ok, status: r.status, json: r.json && typeof r.json === "object" ? r.json : {} };
   }
   // "Post to the offers board" (lib/offerpost.js): the preview, the confirmed post and the status change; each answers { ok, status, json }
-  const offerCall = async (path, body) => {
-    const r = await request("POST", path, body);
+  const offerCall = async (path, body, opts) => {
+    const r = await request("POST", path, body, opts);
     return { ok: r.ok, status: r.status, json: r.json && typeof r.json === "object" ? r.json : {} };
   };
   const offerPreview = (swap, note, markTaken) => offerCall("/api/offerpost/preview", { swap, note, mark_taken: markTaken === true });
@@ -2849,7 +3053,7 @@
       mark_taken: markTaken === true,
       digest,
       ...(typeof enableHandover === "boolean" ? { enable_handover: enableHandover } : {}),
-    });
+    }, { timeoutMs: 30_000 });
   };
   const offerStatus = (swap, status, withdraw, d) =>
     offerCall("/api/offerpost/status", {
@@ -2896,6 +3100,7 @@
     signature,
     vaultNotes,
     topBar,
+    updateTopBar,
     swapList,
     loadingList,
     newSwapForm,

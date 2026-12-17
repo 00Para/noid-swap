@@ -215,6 +215,24 @@ test("the check line: a numbered part, the four groups in four cells with the te
   assert.equal(give.all((n) => has(n, "chip")).length, 0);
 });
 
+test("a take of a provider's offer (by_program): Bob's check-line part is the program's Contract check: no digits, no Confirm box, no stop rule; checking, then checked at a time", async () => {
+  for (const [lm, want] of [
+    [null, /^Checking: the program records this as soon as your own check of the contract gives the same digest as the one the liquidity provider sent\. Nothing can be locked before that\.$/],
+    [LM, /^Checked at \d\d:\d\d: it is the contract of the offer you took\.$/],
+  ]) {
+    const page = await openSwap(F.SWAP_B, (r) => cardPayload(r, { line_match: lm, actions: { by_program: true } }));
+    const part = page.document.body.all((n) => has(n, "check-line-box"))[0];
+    assert.ok(part, "the part is drawn");
+    assert.match(squash(textOf(part.querySelector("h3"))), /Contract check done by the program$/);
+    assert.equal(part.all((n) => has(n, "bundle-check")).length, 0, "no digits to read out");
+    assert.equal(part.all((n) => has(n, "stop-rule")).length, 0);
+    assert.equal(ids(page, "cl-match"), 0, "no Confirm box");
+    assert.match(squash(textOf(part)), /no digits to compare with anyone/);
+    const last = part.children[part.children.length - 1];
+    assert.match(squash(textOf(last)), want);
+  }
+});
+
 test("Bob: the invitation and Alice's file are two numbered parts, each a file row with its button", async () => {
   const page = await openSwap(F.SWAP_B, (r) => startPayload(r, { jobs: [F.job("setup"), F.job("wallet-setup-bob")], run: { wallet: { roles: { alice: {}, bob: { swap_file: false, addresses_file: true, key_address: KEY_ADDR, status: null } } } }, check_line: null }));
   const parts = card0(page).all((n) => has(n, "sc-part"));

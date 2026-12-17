@@ -267,4 +267,40 @@ const boardSign = (purpose) => ({
   ],
 });
 
-module.exports = [lock, reveal, claim, refundEth, walletFund, walletRecover, walletRecoverRecord, walletSweepNoid, ethSweep("alice"), ethSweep("bob"), boardSign("addresses"), boardSign("checked")];
+// the in-app v2 taker's signed answers (steps/takersign.js): the folder's origin is a take of a 5 NOID / 0.001 ETH fill, the harness's own run.json terms
+const TAKER_ORIGIN = {
+  v: 1,
+  kind: "taker_v2",
+  take_id: "71".repeat(32),
+  order: { pubkey: "a1".repeat(32), d: "d1".repeat(16), id: "e1".repeat(32) },
+  sign: { order_d: "d1".repeat(16), swap: "5a".repeat(32), maker: "a1".repeat(32), taker: "7a".repeat(32), side: "sell-noid", chain: "eth", network: "sepolia", asset: "ETH", target: "0xd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", fill_noid_micro: "5000000", locked_quote_units: "1000000000000000" },
+};
+const takerSign = (purpose) => ({
+  name: `takerSign (${purpose})`,
+  role: "bob",
+  exports: ["takerSign"],
+  passphraseFor: ["ethkey emit"],
+  codes: codesOf("boardSign"), // steps/takersign.js: "Codes as steps/boardsign.js"
+  prepare: (h) => {
+    h.swapFile("bob");
+    h.write("taker-v2.json", `${JSON.stringify(TAKER_ORIGIN)}\n`);
+    h.write("wallet-setup/eth-key.json", '{"sealed":"k"}\n');
+  },
+  scenario: () => ({
+    swapCli: { bundle: { stdout: "{}\n", stderr: `bundle check: ${F.DIGEST.slice(0, 16)} (x)\nbundle digest: ${F.DIGEST}\n` } },
+    liveJs: { "sign-message": { stdout: JSON.stringify({ address: BOB_ETH, signature: F.SIG }) } },
+  }),
+  run: (ctx) => steps.takerSign(ctx, purpose),
+  senders: (c) => isLive(c, "sign-message"),
+  afterKill: process.platform === "win32" ? [null, 1, 3] : [null],
+  cases: [
+    { label: "signed", expect: 0 },
+    { label: "live.js refuses", expect: 3, scenario: () => ({ swapCli: { bundle: { stdout: "{}\n", stderr: `bundle check: ${F.DIGEST.slice(0, 16)} (x)\nbundle digest: ${F.DIGEST}\n` } }, liveJs: { "sign-message": { stdout: "", stderr: "error: no\n", code: 1 } } }) },
+    { label: "the signer is not Bob's swap key", expect: 3, scenario: () => ({ swapCli: { bundle: { stdout: "{}\n", stderr: `bundle check: ${F.DIGEST.slice(0, 16)} (x)\nbundle digest: ${F.DIGEST}\n` } }, liveJs: { "sign-message": { stdout: JSON.stringify({ address: ALICE_ETH, signature: F.SIG }) } } }) },
+    { label: "live.js cannot be started", expect: null, ctx: badLive },
+    { label: "no taker-v2.json", expect: 2, prepare: (h) => h.swapFile("bob") },
+    { label: "another role's step", expect: 2, settings: { role: "alice" } },
+  ],
+});
+
+module.exports = [lock, reveal, claim, refundEth, walletFund, walletRecover, walletRecoverRecord, walletSweepNoid, ethSweep("alice"), ethSweep("bob"), boardSign("addresses"), boardSign("checked"), takerSign("addresses"), takerSign("checked")];

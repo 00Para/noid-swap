@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const { spawnSync } = require("child_process");
 const S = require("../../../scripts/smoke-remote-noid");
-const { CHECKPOINT, NOID_SKEW_MAX, NOID_BEHIND_S } = require("../../../desktop/lib/nodecheck");
+const { CHECKPOINT, CHECKPOINTS, NOID_SKEW_MAX, NOID_BEHIND_S } = require("../../../desktop/lib/nodecheck");
 
 const SCRIPT = path.join(__dirname, "..", "..", "..", "scripts", "smoke-remote-noid.js");
 const NOW = 1_800_000_000_000;
@@ -68,6 +68,8 @@ test("happy path: exit 0, a PASS row for every check of both nodes and the pair,
 });
 
 test("the pinned checkpoint is the one of nodecheck.js (height 279,370) and only read-only height queries go to the two https nodes", async () => {
+  assert.ok(Array.isArray(CHECKPOINTS) && Object.isFrozen(CHECKPOINTS));
+  assert.strictEqual(CHECKPOINT, CHECKPOINTS[0]);
   assert.equal(CHECKPOINT.height, 279370);
   assert.match(CHECKPOINT.hash, /^[0-9a-f]{64}$/);
   const r = await run(["--noid-rpc=" + A, "--noid-rpc=" + B], good());
@@ -319,4 +321,49 @@ test("H2 regression: oversized/unsafe numeric values and far-future header times
   // Exactly NOID_BEHIND_S in the future still passes
   const edge = await run(["--noid-rpc", A, "--noid-rpc", B], { [A]: node({ age: -NOID_BEHIND_S }), [B]: node() });
   assert.equal(edge.code, 0);
+});
+
+test("multi-checkpoint list: skips checkpoints > tip, verifies all checkpoints <= tip, and fails closed on post-fork mismatch", async () => {
+  const CP1 = CHECKPOINT;
+  const CP2 = { height: 500000, hash: "22".repeat(32) };
+  const CP_FUTURE = { height: 700000, hash: "33".repeat(32) };
+  const runWithCps = async (handlers, checkpoints) => {
+    const log = [];
+    let stdout = "";
+    let stderr = "";
+    const code = await S.main(["--noid-rpc", A, "--noid-rpc", B], {
+      post: fakePost(handlers, log),
+      stdout: { write: (s) => (stdout += s) },
+      stderr: { write: (s) => (stderr += s) },
+      now: () => NOW,
+      checkpoints,
+    });
+    return { code, stdout, stderr, log };
+  };
+
+  // 1. Tip at 500010: CP1 & CP2 verified and match; CP_FUTURE (> tip) skipped without querying height 700000
+  const ok = await runWithCps(
+    {
+      [A]: node({ tip: 500010, hashes: { [CP2.height]: CP2.hash } }),
+      [B]: node({ tip: 500010, hashes: { [CP2.height]: CP2.hash } }),
+    },
+    [CP1, CP2, CP_FUTURE]
+  );
+  assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+  assert.equal(ok.log.some((l) => l.method === "paranoid_getBlockHeader" && l.params[0] === CP_FUTURE.height), false, "future checkpoint above tip must be skipped");
+  assert.ok(ok.log.some((l) => l.method === "paranoid_getBlockHeader" && l.params[0] === CP2.height), "checkpoint <= tip must be queried");
+  assert.match(rowOf(ok.stdout, "checkpoint", "noid-aaa.example.com"), /279370, 500000.*PASS$/);
+  noLeak(ok.stdout, ok.stderr);
+
+  // 2. Mismatched hash at CP2 (<= tip) on node B fails closed
+  const bad = await runWithCps(
+    {
+      [A]: node({ tip: 500010, hashes: { [CP2.height]: CP2.hash } }),
+      [B]: node({ tip: 500010, hashes: { [CP2.height]: "ff".repeat(32) } }),
+    },
+    [CP1, CP2]
+  );
+  assert.equal(bad.code, 1);
+  assert.match(rowOf(bad.stdout, "checkpoint", "noid-bbb.example.org"), /500000.*wrong chain.*FAIL$/);
+  noLeak(bad.stdout, bad.stderr);
 });

@@ -603,4 +603,301 @@ test("the server answers only a request the scheme adapter made: the handler han
   }
 });
 
+test("audit H4: GET /api/program exposes maker halted, waiting, has_error, active_swaps, needs_you (and false/0 when unavailable)", async () => {
+  const env = makeEnv();
+  try {
+    const { api } = await env.start();
+    const r0 = await api("GET", "/api/program");
+    assert.equal(r0.status, 200);
+    assert.deepEqual(r0.body.maker, {
+      available: false,
+      live: false,
+      running: false,
+      halted: false,
+      waiting: false,
+      has_error: false,
+      active_swaps: 0,
+      needs_you: 0,
+    });
+  } finally {
+    await env.cleanup();
+  }
+
+  const env2 = makeEnv();
+  try {
+    env2.program.maker = {
+      status: () => ({
+        live: true,
+        engineRunning: true,
+        halted: true,
+        waiting: { code: "NODE_LAG", reasons: ["lagging"] },
+        lastError: "claim gas too low",
+        activeSwaps: [{ swap_id: "a1" }, { swap_id: "a2" }],
+        needsYou: [{ swap_id: "a1", reason: "cold recovery" }],
+      }),
+    };
+    const { api } = await env2.start();
+    const r1 = await api("GET", "/api/program");
+    assert.equal(r1.status, 200);
+    assert.deepEqual(r1.body.maker, {
+      available: true,
+      live: true,
+      running: true,
+      halted: true,
+      waiting: true,
+      has_error: true,
+      active_swaps: 2,
+      needs_you: 1,
+    });
+  } finally {
+    await env2.cleanup();
+  }
+});
+
+test("audit H5: active BTC swaps surface in SwapSet extraAtStake and mutating /api/btc/* POST emits stake", async () => {
+  const env = makeEnv();
+  try {
+    const btcDir = path.join(env.dataDir, "btc");
+    fs.mkdirSync(btcDir, { recursive: true });
+    const makeBtc = (role, phase) => ({
+      version: 1,
+      chain: "btc",
+      role,
+      phase,
+      created_at: 1700000000,
+      public: {
+        profile: "btc-signet",
+        network: "signet",
+        variant: "raw",
+        contract_version: 1,
+        hashlock: "0x" + "ab".repeat(32),
+        noid_claim_authority: "o1qjnr505ua8gg63enxsjq9a4rsvlfg3nkx7zy5pfsdudy9ktuajlq786367",
+        contract_opening_hex: "de".repeat(120),
+        contract_root: "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg",
+        alice_noid: "o1lqvrmvsyl7mkt3cptkz3c965ujt5ce6mjawxwwxe7mgn36mjzt8sn69xw2",
+        bob_noid: "o125qayvgtmvqnlhqmqwe08dza3acaax5mct3u5h4uen3qtrds3jfset7wlk",
+        amount_micronoid: 5_000_000,
+        max_fee_micronoid: 50_000,
+        h_create: 300_000,
+        deadline_height: 301_500,
+        lock_by_height: 300_078,
+        sats: 15_000_000,
+        locktime: 1_800_000_000,
+        alice_btc_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        bob_btc_pubkey: "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        redeem_script_hex: "6382012088a820" + "ab".repeat(32) + "88210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817986703a02526b1752102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee568ac",
+        p2wsh_address: "tb1q050pzk5rhgck75kyvymgeva80pka5g005mh6fz7vv6qxhaml3ajscrlwxt",
+      },
+      sealed_secret: null,
+      sealed_btc_key: null,
+      history: [],
+    });
+    fs.writeFileSync(path.join(btcDir, "bob-locked.btc.json"), JSON.stringify(makeBtc("bob", "btc_locked")));
+    fs.writeFileSync(path.join(btcDir, "alice-funded.btc.json"), JSON.stringify(makeBtc("alice", "noid_funded")));
+    fs.writeFileSync(path.join(btcDir, "idle-created.btc.json"), JSON.stringify(makeBtc("bob", "created")));
+    fs.writeFileSync(path.join(btcDir, "done-refunded.btc.json"), JSON.stringify(makeBtc("alice", "refunded")));
+
+    const { srv, api } = await env.start({
+      btc: {
+        btcDir,
+        btcOps: {
+          runBtcIntentClear: async () => {
+            // Mutate idle-created to btc_locked so emitStake picks up the newly at-stake swap
+            fs.writeFileSync(path.join(btcDir, "idle-created.btc.json"), JSON.stringify(makeBtc("bob", "btc_locked")));
+            return { ok: true };
+          },
+          scrubUrlCreds: (s) => String(s || ""),
+        },
+      },
+    });
+
+    const initialStake = srv.swapSet.atStake();
+    assert.deepEqual(
+      initialStake.map((x) => x.swap_id),
+      ["btc:alice-funded", "btc:bob-locked"],
+      "only at-stake BTC phases appear in SwapSet.atStake()",
+    );
+    assert.equal(initialStake[0].coins.noid_micronoid, "5000000");
+    assert.equal(initialStake[0].in_contract, true);
+    assert.equal(initialStake[1].coins.btc_sats, "15000000");
+    assert.equal(initialStake[1].in_contract, true);
+    assert.equal(initialStake[1].until_unix, 1_800_000_000);
+
+    // Mutating /api/btc/* POST triggers swapSet.emitStake()
+    const stakesBefore = env.stakes.length;
+    const post = await api("POST", "/api/btc/swaps/intent", { id: "idle-created", op: "clear" });
+    assert.equal(post.status, 200);
+    assert.ok(env.stakes.length > stakesBefore, "mutating BTC POST emits updated stake list");
+    assert.deepEqual(
+      env.stakes.at(-1).map((x) => x.swap_id),
+      ["btc:alice-funded", "btc:bob-locked", "btc:idle-created"],
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("audit M9: POST unexpected 500 returns fixed safe message, and 4xx errors scrub URLs and OS paths", async () => {
+  const env = makeEnv();
+  try {
+    const { srv, api } = await env.start();
+    // 1. Unexpected internal error (no e.status) in POST handler -> 500 with fixed safe message
+    srv.swapSet.createBoardSlot = () => {
+      throw new Error("boom at /Users/cash/secret/vault.json via https://user:pass@rpc.secret.example/v2/KEY");
+    };
+    const r500 = await api("POST", "/api/board/slot", { role: "alice" });
+    assert.equal(r500.status, 500);
+    assert.equal(r500.body.error, "the program could not answer this request");
+    assert.doesNotMatch(r500.text, /\/Users\/cash|rpc\.secret\.example|user:pass|KEY|boom/);
+
+    // 2. Intentional 4xx error with URL and OS path -> 4xx with URLs and OS paths scrubbed
+    srv.swapSet.createBoardSlot = () => {
+      const err = new Error("bad config at /home/alice/.noid/file.json using wss://tok:sec@relay.example/ws");
+      err.status = 409;
+      throw err;
+    };
+    const r409 = await api("POST", "/api/board/slot", { role: "alice" });
+    assert.equal(r409.status, 409);
+    assert.doesNotMatch(r409.body.error, /\/home\/alice|relay\.example|tok:sec/);
+    assert.match(r409.body.error, /\[redacted-path\]/);
+    assert.match(r409.body.error, /\[redacted-url\]/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("audit M9: standalone createServer /api/helper and ACTION_POSTS return fixed 500 on unexpected 5xx and scrub 4xx errors", async () => {
+  const { Readable } = require("node:stream");
+  const { createServer } = require("../server");
+
+  const invoke = async (srv, method, reqPath, bodyObj) => {
+    const rawBody = JSON.stringify(bodyObj);
+    const req = Readable.from([Buffer.from(rawBody, "utf8")]);
+    req.method = method;
+    req.url = reqPath;
+    req.socket = { localPort: 4173 };
+    req.headers = {
+      host: "127.0.0.1:4173",
+      origin: "http://127.0.0.1:4173",
+      "content-type": "application/json",
+      "x-swap-token": srv.runToken,
+    };
+    let status = 0;
+    let payload = "";
+    const res = {
+      writeHead(code) {
+        status = code;
+      },
+      end(chunk) {
+        if (chunk) payload += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      },
+    };
+    await srv.requestHandler(req, res);
+    return { status, text: payload, body: JSON.parse(payload) };
+  };
+
+  const APP_DIR = path.join(__dirname, "..");
+  const STANDALONE_BASE = { mock: false, host: "127.0.0.1", port: 4173, config: path.join(APP_DIR, "swaps.json"), mockDir: path.join(APP_DIR, "mock") };
+
+  // 1. Standalone /api/helper
+  const sHelp = createServer({
+    ...STANDALONE_BASE,
+    runDirs: [],
+    allowRunReadonly: true,
+    wslDistro: "Ubuntu-24.04",
+    wslRunDir: "/home/u/live-run-4",
+    helpersDir: "/home/u/live-run-4/bin",
+  });
+  try {
+    sHelp.runner.run = async (id) => {
+      if (id === "boom500") throw new Error("crash /Users/cash/Library/Application Support/No1d Swap/s.json https://u:p@rpc.example/k");
+      const err = new Error("refused /Users/cash/Library/Application Support/No1d Swap/x.json via https://u:p@rpc.example/k");
+      err.status = 409;
+      throw err;
+    };
+    const h500 = await invoke(sHelp, "POST", "/api/helper", { id: "boom500" });
+    assert.equal(h500.status, 500);
+    assert.equal(h500.body.error, "the program could not answer this request");
+    assert.doesNotMatch(h500.text, /\/Users\/cash|No1d Swap|rpc\.example|crash/);
+
+    const h409 = await invoke(sHelp, "POST", "/api/helper", { id: "bad409" });
+    assert.equal(h409.status, 409);
+    assert.doesNotMatch(h409.body.error, /\/Users\/cash|Application Support|No1d Swap|rpc\.example/);
+    assert.match(h409.body.error, /\[redacted-path\]/);
+    assert.match(h409.body.error, /\[redacted-url\]/);
+  } finally {
+    sHelp.close();
+  }
+
+  // 2. Standalone ACTION_POSTS (/api/action)
+  const tmpRun = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "noid-m9-act-"));
+  const sAct = createServer({
+    ...STANDALONE_BASE,
+    runDirs: [tmpRun],
+    runNumber: 7,
+    auditDir: tmpRun,
+    allowActions: true,
+    skipFolderCheck: true,
+    wslDistro: "Ubuntu-24.04",
+    wslRunDir: "/home/u/live-run-7",
+    helpersDir: "/home/u/live-run-7/bin",
+    autopilotIntervalMs: 0,
+  });
+  try {
+    sAct.actions.startAction = (id) => {
+      if (id === "boom500") throw new Error("unexpected at C:\\Program Files (x86)\\No1d Swap\\x.exe https://u:p@eth.example/v2/SECRET");
+      const err = new Error("bad at \\\\fileserver\\share\\No1d Swap\\state.json via https://u:p@eth.example/v2/SECRET");
+      err.status = 409;
+      err.reasons = ["reason at /Users/cash/Library/Application Support/No1d Swap/r.json"];
+      throw err;
+    };
+    const a500 = await invoke(sAct, "POST", "/api/action", { id: "boom500" });
+    assert.equal(a500.status, 500);
+    assert.equal(a500.body.error, "the program could not answer this request");
+    assert.doesNotMatch(a500.text, /Program Files|No1d Swap|eth\.example|SECRET|unexpected/);
+
+    const a409 = await invoke(sAct, "POST", "/api/action", { id: "bad409" });
+    assert.equal(a409.status, 409);
+    assert.doesNotMatch(a409.body.error, /fileserver|No1d Swap|eth\.example|SECRET/);
+    assert.match(a409.body.error, /\[redacted-path\]/);
+    assert.match(a409.body.error, /\[redacted-url\]/);
+    assert.doesNotMatch(a409.body.reasons[0], /\/Users\/cash|Application Support|No1d Swap/);
+    assert.match(a409.body.reasons[0], /\[redacted-path\]/);
+  } finally {
+    sAct.close();
+    fs.rmSync(tmpRun, { recursive: true, force: true });
+  }
+});
+
+test("audit M9 final sign-off: removeSwapRoute returns SAFE_INTERNAL_ERROR on 500 and scrubs 4xx paths/URLs", async () => {
+  const env = makeEnv();
+  try {
+    const a = env.addSwap({ role: "alice" });
+    const { srv, api } = await env.start();
+
+    // 1. Unexpected 500 from removeUnstarted -> fixed SAFE_INTERNAL_ERROR
+    srv.swapSet.removeUnstarted = () => {
+      throw new Error("EACCES /Users/cash/Library/Application Support/No1d Swap/runs/a.json https://u:p@rpc.priv.example/k");
+    };
+    const r500 = await api("POST", "/api/swap/remove", { swap: a.id, confirm: true });
+    assert.equal(r500.status, 500);
+    assert.equal(r500.body.error, "the program could not answer this request");
+    assert.doesNotMatch(JSON.stringify(r500.body), /EACCES|\/Users\/cash|No1d Swap|rpc\.priv\.example/);
+
+    // 2. 409 error from removeUnstarted -> scrubbed of URLs and OS paths
+    srv.swapSet.removeUnstarted = () => {
+      const err = new Error("cannot remove /Users/cash/Library/Application Support/No1d Swap/runs/a.json via https://u:p@rpc.priv.example/k");
+      err.status = 409;
+      throw err;
+    };
+    const r409 = await api("POST", "/api/swap/remove", { swap: a.id, confirm: true });
+    assert.equal(r409.status, 409);
+    assert.doesNotMatch(r409.body.error, /\/Users\/cash|Application Support|No1d Swap|rpc\.priv\.example|u:p/);
+    assert.match(r409.body.error, /\[redacted-path\]/);
+    assert.match(r409.body.error, /\[redacted-url\]/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 void BY_ID;

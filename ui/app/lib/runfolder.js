@@ -30,7 +30,7 @@ const ROLES = ["alice", "bob"];
 
 // scripts/live/tick.sh truncates last-tick-ROLE.json, runs the tick for 10 to 20 s and only then writes the content: for that long a read
 // sees an empty or half-written file. An empty / unparsable tick file whose own time is at most this old is "being written", not "broken".
-const TICK_WRITING_S = 90;
+const TICK_WRITING_S = 150;
 const CLOCK_SKEW_S = 30;
 
 /**

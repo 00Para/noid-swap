@@ -62,7 +62,7 @@ async function openNewSwap() {
 test("new swap: amount hints follow the chosen network and state each coin's own limit", async () => {
   const { g } = await openNewSwap();
   assert.equal(g("ns-profile").value, "production");
-  assert.equal(textOf(g("ns-hint-noid_amount")), "At most 20,000 NOID per swap on mainnet.");
+  assert.equal(textOf(g("ns-hint-noid_amount")), "At least 5 NOID and at most 20,000 NOID per swap on mainnet.");
   assert.equal(textOf(g("ns-hint-eth_amount")), "At most 1 ETH per swap on mainnet.");
   assert.doesNotMatch(textOf(g("ns-hint-noid_amount")), /test limit/i);
   assert.doesNotMatch(textOf(g("ns-hint-eth_amount")), /Same limit rule/i);

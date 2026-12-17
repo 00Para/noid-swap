@@ -35,6 +35,30 @@ const { execFile } = require("node:child_process");
 
 const ob = require("./orderbook");
 const obView = require("./orderbook-view");
+
+/**
+ * The NOID HTLC contract version the engine quotes and swaps with on a network. Every mainnet uses v1: v2 (the fixed-fee close) has
+ * never run live (docs/htlc-v2-fixed-fee.md), the program refuses it on mainnet (runsettings.js, swapset.js) and `swap-cli new-bob`
+ * requires the bundle's version, so a v2 mainnet offer could not be taken in the app. A test network uses its default.
+ */
+function engineContractVersion(netSpec) {
+  if (!netSpec || typeof netSpec !== "object") throw new Error("engineContractVersion: a network spec is required");
+  const cv = netSpec.isMainnet === true ? 1 : netSpec.defaultContractVersion;
+  if (!Array.isArray(netSpec.contractVersions) || !netSpec.contractVersions.includes(cv)) {
+    throw new Error(`contract version ${cv} is not allowed on ${netSpec.chain}/${netSpec.network}`);
+  }
+  return cv;
+}
+
+/** The version a swap runs with: the engine's for its network, and it must equal the one its order was published with (fail closed). */
+function swapContractVersion(swap, netSpec) {
+  const cv = engineContractVersion(netSpec);
+  const snap = swap && swap.order_snapshot;
+  if (snap && snap.contract_version !== undefined && snap.contract_version !== null && Number(snap.contract_version) !== cv) {
+    throw new Error(`swap ${String(swap.swap_id || "").slice(0, 16)}: its order names contract version ${snap.contract_version}, the engine uses ${cv} on this network`);
+  }
+  return cv;
+}
 const HV2 = require("./board/handover-v2");
 const note = require("./board/note");
 const giftwrap = require("./board/giftwrap");
@@ -49,6 +73,9 @@ const {
   MAX_TERMINAL_SWAPS_RETAINED,
   CLOSED_QUOTE_RETENTION_S,
   normalizeHashlock,
+  marketProblem,
+  marketSpec,
+  isEvmChain,
   fsyncDirBestEffort,
   readBoundedNoFollow,
   acquireExecutorLock,
@@ -56,12 +83,29 @@ const {
   saveExecutorState,
 } = stateStore;
 
+// [E7] An argv placeholder the adapters put after --key-file when the key is piped on stdin; invoke() swaps it for --key-stdin.
+const KEY_STDIN_TOKEN = "\u0001key-stdin";
+// [E7] Likewise after --passphrase-env when the passphrase is piped: invoke() swaps the pair for --passphrase-stdin.
+const PASS_STDIN_TOKEN = "\u0001passphrase-stdin";
 const ROLLING_HOUR_S = 3600;
 const ROLLING_DAY_S = 86_400;
 const QUOTE_FUTURE_SKEW_S = 300;
 const DEFAULT_MAX_CONCURRENT_SWAPS = 4;
 const DEFAULT_MAX_QUOTE_AGE_S = 120;
 const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3;
+// F5 (Sepolia soak, 2026-12): a node whose newest block is older than swap-cli's limit (MAX_NOID_TIP_LAG_S = 300 s for Parano1d, the
+// Ethereum head limit) refuses the call. Parano1d mining leaves 6-minute gaps now and then (30 s target; 180 s and 363 s gaps seen), so a
+// lag is a WAIT: no new offers until a fresh block lands, funding and claims retry on later ticks, nothing counts towards the breaker.
+// Only a lag that lasts NODE_LAG_HALT_S without a break stops the engine (a halt the person clears, with an alert).
+// The quote producer says "stale Ethereum finalized block timestamp: lag ..." for its own Ethereum-type node (watchers.rs).
+const NODE_LAG_RE = /trails (?:the )?(?:wall )?clock|node lags|is not synced|tip skew too large|stale \w+ finalized block timestamp/i;
+// Which node a lag message is about: an Ethereum-type one (Ethereum, Base, Arbitrum; swap-cli calls them all "eth") when it carries one of
+// swap-cli's own Ethereum lag phrases (engine.rs eth_head_time_blocker / eth_lag_alarm, watchers.rs), else Parano1d. Phrases, not loose
+// words: a Parano1d message may name "--eth-rpc" or "eth-sepolia", and Bob's Ethereum alarm names "the NOID claim branch".
+const EVM_LAG_RE = /eth latest block time trails|ethereum node lags|stale \w+ finalized block timestamp|ethereum node: no head block time/i;
+// engine.rs MAX_ETH_HEAD_LAG_S: the head-time limit swap-cli applies to lock_eth and reveal_eth (and to Bob's watch).
+const MAX_EVM_HEAD_LAG_S = 600;
+const DEFAULT_NODE_LAG_HALT_S = 1800;
 const DEFAULT_MAX_DRY_RUN_LOG = 500;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
 const DEFAULT_TIMEOUTS_MS = Object.freeze({
@@ -72,6 +116,10 @@ const DEFAULT_TIMEOUTS_MS = Object.freeze({
 const DEFAULT_EXEC_MAX_BUFFER = 2 * 1024 * 1024;
 const MAX_DECLINED_TAKE_CACHE = 4096;
 const DEFAULT_MAX_IN_FLIGHT_WRAPS = 32;
+/** [v0.8.0 P1-5] Giftwraps taken in per minute (on top of the in-flight cap); over it, a wrap is dropped silently (no decline, no event). */
+const DEFAULT_MAX_WRAPS_PER_MINUTE = 60;
+/** [v0.8.0 P1-5] Live quoting needs at least this many relays configured, and stops while none of them is reachable. */
+const MIN_LIVE_RELAYS = 2;
 const DEFAULT_MAX_DECLINES_PER_MINUTE = HV2.MAX_DECLINES * 4;
 const PRESETS = Object.freeze(["standard", "miner-auto-sell"]);
 // N-4: with no swap in flight and no vault transaction pending, `mm-vault sync` is only a heartbeat.
@@ -82,19 +130,73 @@ const DEFAULT_INTENT_REDISPATCH_MAX = 5;
 // N-2: a reveal that is still in the mempool this long after it was sent is replaced with a higher fee.
 const DEFAULT_REVEAL_BUMP_AFTER_S = 120;
 const DEFAULT_REVEAL_BUMP_MAX = 8;
+// Bounded cap on fresh non-`--replace` reveal resends (after mempool eviction or mined revert) so a stuck reveal never loops forever.
+const MAX_REVEAL_RESEND_RETRIES = 4;
 // N-3: a funding that is refused before anything is persisted is retried with a growing delay, and at most this often.
 const DEFAULT_FUNDING_REFUSAL_RETRY_BASE_S = 30;
 const DEFAULT_FUNDING_REFUSAL_MAX = 10;
+// Bounded automatic retry cap when `mm-vault sync` proves (18-block finality + unspent input) a pending fund_htlc expired.
+const MAX_EXPIRED_FUNDING_RETRIES = 3;
 // N-10: how far behind the Ethereum tip a new swap's `eth_getLogs` scan starts.
 const DEFAULT_ETH_FROM_BLOCK_LOOKBACK = 1000;
 // N-12: an operator-attention swap re-announces itself this often.
 const OPERATOR_ATTENTION_REALERT_S = 3600;
 // N-3: room for the continuing-spend fee when a sell-noid take is checked against the vault's remaining budget.
 const DEFAULT_VAULT_FEE_ALLOWANCE_MICRO = 50_000n;
+// H2: EVM gas-reserve defaults, 3x worst-case replacement ceiling (matching _maybeBumpReveal), and L2 2x L1-data fee buffer.
+const DEFAULT_ETH_MIN_GAS_RESERVE_WEI = 5_000_000_000_000_000n; // 0.005 ETH default base gas headroom
+const ALICE_GAS_RESERVE_FLOOR_WEI = 2_000_000_000_000_000n; // 0.002 ETH floor for mainnet/L2 claim-gas reserve
+const DEFAULT_GAS_RESERVE_CEILING_FACTOR = 3;
+const L2_L1_DATA_FEE_BASE_WEI = 250_000_000_000_000n; // 0.00025 ETH conservative L2 L1-data fee ceiling
+const L2_L1_DATA_FEE_BUFFER_WEI = L2_L1_DATA_FEE_BASE_WEI * 2n; // 0.0005 ETH (2x conservative L1-data ceiling)
+// M3: post-funding NOID phases proving 18-block finality (or later) on chain.
+// Deliberately excludes "funded" (0/1-conf unfinalized AlicePhase before 18-block finality).
+const POST_FUND_NOID_PHASES = Object.freeze(
+  new Set([
+    "funding_final",
+    "lock_seen",
+    "lock_final",
+    "reveal_submitted",
+    "revealed",
+    "done",
+    "lost",
+    "refund_submitted",
+    "refund_included",
+    "refunded",
+    "settled",
+    "alice_funded",
+    "bob_locked",
+    "alice_claimed",
+  ]),
+);
+// H2: post-lock Bob phases proving counter-chain lock is confirmed on chain (clears mempool funding_pending_reconciliation).
+const POST_LOCK_BOB_PHASES = Object.freeze(
+  new Set([
+    "locked",
+    "lock_seen",
+    "lock_final",
+    "eth_locked",
+    "counter_locked",
+    "secret_seen",
+    "claim_submitted",
+    "claim_included",
+    "claimed",
+    "done",
+    "settled",
+    "refund_submitted",
+    "refund_mined",
+    "refunded",
+    "bob_locked",
+    "alice_claimed",
+  ]),
+);
+// M6: safety timeout for draining in-flight giftwraps/swaps/vault operations during stop().
+const DEFAULT_STOP_DRAIN_TIMEOUT_MS = 5_000;
 const REQUIRED_LIVE_ADAPTERS = Object.freeze([
   "walletSetup",
   "signMessage",
   "checkBobReady",
+  "checkAliceGas",
   "prepareAlice",
   "joinBob",
   "tickSwap",
@@ -123,11 +225,20 @@ const ALLOWED_CHILD_ENV_KEYS = Object.freeze([
 const POSITIVE_INT_RE = /^[1-9][0-9]{0,38}$/;
 const NONNEG_INT_RE = /^(?:0|[1-9][0-9]{0,38})$/;
 const BUNDLE_DIGEST_RE = /bundle digest:\s*([0-9a-f]{64})/i;
+const HEX64_RE = /^[0-9a-f]{64}$/i;
 const HEX64_OPT0X_RE = /^(?:0x)?([0-9a-f]{64})$/i;
 const HEX64_0X_RE = /^0x[0-9a-f]{64}$/i;
 const HEX40_0X_RE = /^0x[0-9a-f]{40}$/i;
 const SENT_TX_RE = /^sent:\s*(0x[0-9a-f]{64})\b/im;
 const URL_REDACT_RE = /\b(https?|wss?):\/\/[^\s'"<>)}\]]+/gi;
+const PATH_SEG_SRC =
+  "(?:Application Support|No1d Swap|Program Files \\(x86\\)|Program Files|[^\\s'\"`,;()<>\\\\/]+)";
+const PATH_REDACT_RE = new RegExp(
+  `(?:(?<![A-Za-z0-9._-])\\/(?:Users|home|var|tmp|opt|etc|private|Volumes|Library|Applications|root|srv|mnt|media|run|usr|bin|sbin)(?:\\/${PATH_SEG_SRC})+\\/?|[A-Za-z]:(?:[\\\\/]${PATH_SEG_SRC})+[\\\\/]?|\\\\\\\\[^\\s'"\`,;()<>\\\\/]+(?:\\\\${PATH_SEG_SRC})+\\\\?)`,
+  "g",
+);
+const PERMANENT_FUNDING_REFUSAL_RE =
+  /does not match vault cold recovery_key|does not match vault params\.spending_key|vault\b.*\bis already closed|is in (?:cold )?recovery phase|has already reached recover_at|vault restricts payouts to fixed recipient|refusing (?:late|expired) htlc funding|refusing to fund expired htlc|does not match alice bundle amount/i;
 const APPROVAL_V1_FIRST_LINE = "noid-swap lock approval v1";
 const APPROVAL_V2_FIRST_LINE = "noid-swap lock approval v2";
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -195,6 +306,69 @@ function mapTerminalPhase(phase) {
   return null;
 }
 
+function isNoidObsClean(obs) {
+  if (obs == null) return true;
+  if (!isPlainObject(obs)) return false;
+  if (obs.instance != null) return false;
+  if (Array.isArray(obs.instances) && obs.instances.length > 0) return false;
+  if (typeof obs.instance_count === "number" && obs.instance_count > 0) return false;
+  if (Array.isArray(obs.pending_calls) && obs.pending_calls.length > 0) return false;
+  if (obs.confirmed_tx != null) return false;
+  if (obs.tracked_tx_pending != null) return false;
+  if (obs.funding_pending === true) return false;
+  if (obs.second != null && !isNoidObsClean(obs.second)) return false;
+  return true;
+}
+
+function isEthObsClean(obs) {
+  if (obs == null) return true;
+  if (!isPlainObject(obs)) return false;
+  if (obs.lock != null) return false;
+  if (Array.isArray(obs.locks) && obs.locks.length > 0) return false;
+  if (typeof obs.lock_count === "number" && obs.lock_count > 0) return false;
+  if (obs.claimed != null || obs.refunded != null) return false;
+  if (obs.second != null && !isEthObsClean(obs.second)) return false;
+  return true;
+}
+
+/**
+ * Strictly fail-closed check for an unstarted swap whose tick decided `action: "abort"`
+ * while `phase_after` remained non-terminal (e.g. `"created"` after the funding window closed).
+ * Returns true ONLY when live, not in funding backoff, not observe-only, no held intent exists,
+ * local executor state shows zero funding/lock attempts, and all on-chain observations are clean.
+ */
+function isProvablyUnstartedAbort(swap, tickRes, opts = {}) {
+  // 1. Live mode and not in read-only funding backoff.
+  if (opts.live !== true || opts.inFundingBackoff === true) return false;
+  // 2. Non-observe-only tick object.
+  if (!isPlainObject(tickRes) || tickRes.observe_only === true) return false;
+  // 3. Engine explicitly decided `abort`.
+  if (normalizeActionName(tickRes.action) !== "abort") return false;
+  // 4. Held intent check: no held/pending intent on disk.
+  if (tickRes.intent != null && !(isPlainObject(tickRes.intent) && tickRes.intent.status === "none")) return false;
+  if (tickRes.pending_intent != null) return false;
+  // 5. Local executor state check: no recorded/in-flight funding or counter-lock.
+  if (
+    !isPlainObject(swap) ||
+    swap.funded_txid ||
+    swap.funding_intent_recorded ||
+    swap.funding_attempt_kind ||
+    swap.funding_pending_reconciliation ||
+    swap.counter_lock_recorded ||
+    swap.counter_lock_txid ||
+    (opts.inFlightFunding && typeof opts.inFlightFunding.has === "function" && opts.inFlightFunding.has(swap.swap_id))
+  ) {
+    return false;
+  }
+  // 6. On-chain read check: no NOID, ETH, SOL, or BTC lock/tx observed.
+  if (!isNoidObsClean(tickRes.noid)) return false;
+  if (!isEthObsClean(tickRes.eth)) return false;
+  if (tickRes.sol != null && !(isPlainObject(tickRes.sol) && tickRes.sol.lock == null)) return false;
+  if (tickRes.btc != null && !(isPlainObject(tickRes.btc) && tickRes.btc.htlc == null && tickRes.btc.lock == null)) return false;
+  if (tickRes.observed_funding_txid != null || tickRes.observed_noid_final === true) return false;
+  return true;
+}
+
 function parseBundleObject(bundleText) {
   if (typeof bundleText !== "string" || bundleText.length < 2) return null;
   const parsed = HV2.strictParseJson(bundleText, HV2.MAX_BUNDLE_CHARS);
@@ -239,6 +413,29 @@ function normalizeDigestHex64(val) {
 function redactUrls(text) {
   if (typeof text !== "string" || text.length === 0) return "";
   return text.replace(URL_REDACT_RE, "$1://<redacted>");
+}
+
+function redactPaths(text) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  return text.replace(PATH_REDACT_RE, "<path>");
+}
+
+/**
+ * Reads the vault's cold recovery key from an on-disk `mm-vault.json` (when present; returns null if absent so unit tests
+ * with mocked vault adapters without an on-disk file continue unaffected). Uses no-follow bounded read.
+ */
+function readVaultRecoveryKeyIfPresent(vaultPath) {
+  if (typeof vaultPath !== "string" || !vaultPath.trim() || !fs.existsSync(vaultPath)) return null;
+  try {
+    const raw = readBoundedNoFollow(vaultPath, 512 * 1024);
+    const doc = JSON.parse(raw);
+    const p = doc && isPlainObject(doc.params) ? doc.params : null;
+    const recoveryKey = p && typeof p.recovery_key_hex === "string" && p.recovery_key_hex.trim() ? p.recovery_key_hex.trim() : null;
+    const spendingKey = p && typeof p.spending_key_hex === "string" && p.spending_key_hex.trim() ? p.spending_key_hex.trim() : null;
+    return recoveryKey ? { recoveryKey, spendingKey } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -382,7 +579,55 @@ const ETH_TICK_REQUIRED_KEYS = Object.freeze(["action", "intent", "phase_after"]
 // Substrings of an error message that prove the failure was a transient READ problem (node unreachable, timeout,
 // a queued vault lock), never a decision of the engine or of the vault: these never feed the permanent breaker (N-4).
 const TRANSIENT_READ_ERROR_RE =
-  /\b(transport|timed out|timeout|connection (?:closed|reset|refused)|econn[a-z]*|etimedout|ehostunreach|enetunreach|eai_again|socket hang up|is in use by another swap-cli command|cannot resolve|failed to connect|temporarily unavailable|http 5\d\d|http 429|tip skew too large|is not synced)\b/i;
+  /\b(transport|timed out|timeout|connection (?:closed|reset|refused)|econn[a-z]*|etimedout|ehostunreach|enetunreach|eai_again|socket hang up|is in use by another swap-cli command|cannot resolve|failed to connect|temporarily unavailable|http 5\d\d|http 429|tip skew too large|is not synced|trails (?:the )?(?:wall )?clock|node lags|stale \w+ finalized block timestamp)\b/i;
+
+/** Producer halt reasons that must stay a halt (a person clears them): the kill switch. Everything else the producer reports is a wait. */
+// A producer halt that names one of these is a safety event, never a pause that heals itself: a node or contract that lied once must not be
+// trusted again because its next answer looks fine. Kill switch, contract code hash / bytecode (I11), T21, wrong chain (testnet, isolated
+// mining, ABI), checkpoint, vault successor, corrupt or tampered records, broken invariants. Node lag, a stale price, a short read stay waits.
+const STICKY_PRODUCER_REASON_RE = /kill[ _-]?switch|code[ _-]?hash|bytecode|\bt21\b|wrong[ _-]?chain|testnet=true|isolated[ _-]?mining|abi version mismatch|checkpoint|successor|corrupt|tamper|invariant/i;
+function producerReasonsSticky(reasons) {
+  return Array.isArray(reasons) && reasons.some((r) => typeof r === "string" && STICKY_PRODUCER_REASON_RE.test(r));
+}
+
+/** F5: "evm" when a lag message is about an Ethereum-type node, else "noid". */
+function lagKindOf(text) {
+  return EVM_LAG_RE.test(String(text || "")) ? "evm" : "noid";
+}
+
+/**
+ * F5: what an EVM tick read of the Ethereum-type node(s) says about their head: `{ lag: reason | null }`, or null when the tick carries no
+ * observation to judge (then it neither starts nor ends a lag). Judged on every tick, whatever the phase: swap-cli only checks the head time
+ * where it is about to act (lock, reveal, Bob's watch), so a phase that does not check it would otherwise look like a clean read.
+ */
+function evmHeadLagOf(tickRes, swap) {
+  if (!swap || !isEvmChain(swap.chain)) return null;
+  if (swap.network === "rehearsal") return { lag: null }; // a local automine chain makes no blocks while idle (engine.rs: not under rehearsal)
+  const now = tickRes && tickRes.now;
+  const eth = tickRes && tickRes.eth;
+  if (!Number.isSafeInteger(now) || !isPlainObject(eth)) return null;
+  const nodes = [["first Ethereum node", eth]];
+  if (isPlainObject(eth.second)) nodes.push(["second Ethereum node", eth.second]);
+  for (const [label, o] of nodes) {
+    const ts = o.latest_timestamp;
+    if (!Number.isSafeInteger(ts) || ts <= 0) return { lag: `${label}: no head block time reported` };
+    const lag = now - ts;
+    if (lag > MAX_EVM_HEAD_LAG_S) return { lag: `${label}: eth latest block time trails the clock by ${lag} s (limit ${MAX_EVM_HEAD_LAG_S} s): the node lags (F5)` };
+  }
+  return { lag: null };
+}
+
+/** F5: the lag a tick's `wait` names ("... trails the clock ...: the node lags (F5)"), else null. */
+function tickLagReason(tickRes) {
+  const action = tickRes && tickRes.action;
+  const reason = isPlainObject(action) && typeof action.reason === "string" ? action.reason : "";
+  return reason && NODE_LAG_RE.test(reason) ? reason : null;
+}
+
+function isNodeLagError(err) {
+  if (!err || err instanceof ExecutorStateError) return false;
+  return NODE_LAG_RE.test(String(err.message || err));
+}
 
 function isTransientReadError(err) {
   if (!err) return false;
@@ -420,17 +665,19 @@ function execFileRaw(
         const sentMatch = SENT_TX_RE.exec(errStr);
         const sentTxHash = sentMatch ? sentMatch[1].toLowerCase() : null;
         if (err) {
-          const rawReason = errStr.trim()
-            ? errStr
-            : err.killed
-              ? `subprocess timed out after ${timeoutMs}ms`
-              : err.message || "subprocess failed";
-          const safeMsg = redactUrls(rawReason).slice(0, 400);
+          const timedOut = Boolean(err.killed || err.code === "ETIMEDOUT");
+          const detail = errStr.trim() ? errStr.trim() : err.message || "subprocess failed";
+          const rawReason = timedOut
+            ? errStr.trim()
+              ? `subprocess timed out after ${timeoutMs}ms: ${detail}`
+              : `subprocess timed out after ${timeoutMs}ms`
+            : detail;
+          const safeMsg = redactPaths(redactUrls(rawReason)).slice(0, 400);
           const wrapped = new Error(`${path.basename(bin)} failed: ${safeMsg}`);
           wrapped.code = err.code;
           wrapped.exitCode = typeof err.code === "number" ? err.code : 1;
           wrapped.stdout = outStr;
-          wrapped.stderr = redactUrls(errStr);
+          wrapped.stderr = redactPaths(redactUrls(errStr));
           wrapped.json = parsedJson;
           wrapped.sentTxHash = sentTxHash;
           return reject(wrapped);
@@ -595,22 +842,36 @@ function requireNonEmptyStr(val, name) {
   return val.trim();
 }
 
-function ethProfileForNetwork(network) {
-  if (network === "mainnet") return "production";
-  if (network === "sepolia") return "sepolia";
-  return "rehearsal";
+// [E3] The reservation outcome of a terminal phase: NOID that came back (refunded / recovered) frees the rolling outflow; settled counts.
+function reservationOutcome(terminalPhase) {
+  if (terminalPhase === "settled") return "settled";
+  if (terminalPhase === "aborted") return "aborted";
+  return "refunded";
+}
+
+// [E2 / I1] swap-cli's MakerChain name of an allowlisted (chain, network); throws UNKNOWN_MARKET otherwise.
+function makerChainName(chain, network) {
+  marketSpec(chain, network);
+  return chain === "sol" && network === "localnet" ? "sol-rehearsal" : `${chain}-${network}`;
+}
+
+// [E2 / I1] Exhaustive: an unknown chain or network throws (UNKNOWN_MARKET); nothing ever falls back to the rehearsal profile or chain id
+// 31337, and an L2 swap is never given Ethereum's profile or chain id.
+function evmMarketSpec(chain, network) {
+  if (!isEvmChain(chain)) throw new ExecutorStateError("UNKNOWN_MARKET", `not an EVM maker chain: ${JSON.stringify(String(chain)).slice(0, 40)}`);
+  return marketSpec(chain, network);
+}
+
+function ethProfileFor(chain, network) {
+  return evmMarketSpec(chain, network).profile;
 }
 
 function solProfileForNetwork(network) {
-  if (network === "mainnet") return "sol-mainnet";
-  if (network === "devnet") return "sol-devnet";
-  return "sol-rehearsal";
+  return marketSpec("sol", network).profile;
 }
 
-function ethChainIdForNetwork(network) {
-  if (network === "mainnet") return 1;
-  if (network === "sepolia") return 11155111;
-  return 31337;
+function ethChainIdFor(chain, network) {
+  return evmMarketSpec(chain, network).chainId;
 }
 
 function resolveAdapterTimeouts(opts = {}) {
@@ -665,6 +926,102 @@ function swapFileHasEmbeddedNoidWallet(swapFilePath) {
   }
 }
 
+const GWEI_UNITS = 1_000_000_000n;
+
+function parseGweiToWei(val) {
+  if (val === undefined || val === null) return null;
+  const text = String(val).trim();
+  const m = /^(\d{1,9})(?:\.(\d{1,9}))?$/.exec(text);
+  if (!m) return null;
+  return BigInt(m[1]) * GWEI_UNITS + BigInt((m[2] || "").padEnd(9, "0"));
+}
+
+function isL2EvmChain(chain) {
+  return chain === "base" || chain === "arbitrum";
+}
+
+function l2L1DataFeeBufferWei(chain) {
+  return isL2EvmChain(chain) ? L2_L1_DATA_FEE_BUFFER_WEI : 0n;
+}
+
+function parseOptionalNonNegBigInt(val) {
+  if (val === undefined || val === null || val === "") return 0n;
+  if (typeof val === "bigint") return val >= 0n ? val : 0n;
+  const s = String(val).trim();
+  return NONNEG_INT_RE.test(s) ? BigInt(s) : 0n;
+}
+
+/**
+ * H2: Compute worst-case per-swap EVM gas reserve (wei), scaled by `feeCeilingFactor` (default 3x to match
+ * `_maybeBumpReveal` replacement ceiling) plus the 2x padded L2 L1-data fee buffer on Base/Arbitrum.
+ */
+function computeEvmGasReserveWei({
+  chain,
+  asset = "",
+  ethMaxFeeGwei = null,
+  explicitMinGasReserveWei = null,
+  defaultMinGasReserveWei = DEFAULT_ETH_MIN_GAS_RESERVE_WEI,
+  feeCeilingFactor = DEFAULT_GAS_RESERVE_CEILING_FACTOR,
+} = {}) {
+  if (!isEvmChain(chain)) return 0n;
+  const factor = BigInt(
+    Number.isSafeInteger(feeCeilingFactor) && feeCeilingFactor >= 1
+      ? feeCeilingFactor
+      : DEFAULT_GAS_RESERVE_CEILING_FACTOR,
+  );
+  const l1DataBuf = l2L1DataFeeBufferWei(chain);
+  let computedTotal;
+  if (ethMaxFeeGwei !== null && ethMaxFeeGwei !== undefined && String(ethMaxFeeGwei).trim() !== "") {
+    const upperAsset = String(asset || "").toUpperCase();
+    const isErc20 = upperAsset === "USDT" || upperAsset === "USDC";
+    const isArbitrum = chain === "arbitrum";
+    const gasLimit = isErc20
+      ? isArbitrum
+        ? 3_750_000n
+        : 2_050_000n
+      : isArbitrum
+        ? 2_650_000n
+        : 1_000_000n;
+    const maxFeeWei = parseGweiToWei(ethMaxFeeGwei);
+    if (maxFeeWei === null || maxFeeWei <= 0n) {
+      throw new ExecutorStateError("INVALID_CONFIG", "ethMaxFeeGwei must be a positive decimal gwei string");
+    }
+    const computed = maxFeeWei * gasLimit * factor;
+    const base = computed < ALICE_GAS_RESERVE_FLOOR_WEI ? ALICE_GAS_RESERVE_FLOOR_WEI : computed;
+    computedTotal = base + l1DataBuf;
+  } else {
+    computedTotal = BigInt(defaultMinGasReserveWei) * factor + l1DataBuf;
+  }
+  if (explicitMinGasReserveWei !== null && explicitMinGasReserveWei !== undefined) {
+    const explicitTotal = BigInt(explicitMinGasReserveWei) + l1DataBuf;
+    return explicitTotal > computedTotal ? explicitTotal : computedTotal;
+  }
+  return computedTotal;
+}
+
+function escalateGweiWei(val, steps, ceilingFactor = DEFAULT_GAS_RESERVE_CEILING_FACTOR) {
+  const base = parseGweiToWei(val);
+  if (base === null) return null;
+  if (!steps || steps < 1) return base;
+  const factor =
+    Number.isSafeInteger(ceilingFactor) && ceilingFactor >= 1
+      ? ceilingFactor
+      : DEFAULT_GAS_RESERVE_CEILING_FACTOR;
+  let scaled = (base * 5n ** BigInt(steps)) / 4n ** BigInt(steps);
+  const ceiling = base * BigInt(factor);
+  if (scaled > ceiling) scaled = ceiling;
+  return scaled;
+}
+
+function escalateGwei(val, steps, ceilingFactor = DEFAULT_GAS_RESERVE_CEILING_FACTOR) {
+  if (!steps || steps < 1) return String(val);
+  const scaled = escalateGweiWei(val, steps, ceilingFactor);
+  if (scaled === null) return String(val); // not a plain decimal: pass it through untouched (live.js validates it)
+  const whole = scaled / GWEI_UNITS;
+  const frac = (scaled % GWEI_UNITS).toString().padStart(9, "0").replace(/0+$/, "");
+  return frac.length > 0 ? `${whole}.${frac}` : String(whole);
+}
+
 /**
  * Default subprocess adapters wrapping `swap-cli`, `eth/scripts/live.js`, and `sol/scripts/live.js`.
  * Uses `execFile` with explicit argv arrays (zero shell interpolation), minimal allowlisted child
@@ -673,15 +1030,35 @@ function swapFileHasEmbeddedNoidWallet(swapFilePath) {
  */
 function createCliAdapters(opts = {}) {
   const liveDefault = opts.live === true;
-  const swapCliBin = opts.swapCliBin || "swap-cli";
-  const nodeBin = opts.nodeBin || process.execPath;
-  const ethLiveScript = opts.ethLiveScript || path.resolve(__dirname, "../../../eth/scripts/live.js");
-  const solLiveScript = opts.solLiveScript || path.resolve(__dirname, "../../../sol/scripts/live.js");
+  // [E6] The packaged program's tools (desktop/lib/program.js `tools`): resources/bin/swap-cli and the app's own executable running
+  // eth/sol live.js with ELECTRON_RUN_AS_NODE=1. Explicit swapCliBin / nodeBin / *LiveScript options still win (tests, headless Linux).
+  const tools = isPlainObject(opts.tools) ? opts.tools : null;
+  const toolPath = (k, i) => (tools && Array.isArray(tools[k]) && typeof tools[k][i] === "string" && tools[k][i] ? tools[k][i] : null);
+  const swapCliBin = opts.swapCliBin || toolPath("swapCli", 0) || "swap-cli";
+  const nodeBin = opts.nodeBin || toolPath("liveJs", 0) || process.execPath;
+  const ethLiveScript = opts.ethLiveScript || toolPath("liveJs", 1) || path.resolve(__dirname, "../../../eth/scripts/live.js");
+  const solLiveScript = opts.solLiveScript || toolPath("solLiveJs", 1) || path.resolve(__dirname, "../../../sol/scripts/live.js");
+  // live.js runs under the app's own executable when it is Electron: it needs ELECTRON_RUN_AS_NODE=1 (and swap-cli never gets it).
+  const nodeEnv =
+    (tools && isPlainObject(tools.liveJsEnv) && tools.liveJsEnv.ELECTRON_RUN_AS_NODE === "1") || opts.electronRunAsNode === true || Boolean(process.versions && process.versions.electron)
+      ? Object.freeze({ ELECTRON_RUN_AS_NODE: "1" })
+      : null;
+  // [E7] The in-app maker never writes the hot wallet key to disk: ethKeyStdin() returns a fresh Buffer "0x" + 64 hex, piped to
+  // live.js --key-stdin (with a claim's secret as the second line) and zero-filled once written. ethKeyFile stays for the headless maker.
+  const ethKeyStdin = typeof opts.ethKeyStdin === "function" ? opts.ethKeyStdin : null;
+  // [E7] passphraseStdin() returns a fresh Buffer holding the swap-cli / mm-vault passphrase (no newline); it is piped on stdin
+  // (--passphrase-stdin) and zero-filled once written, and never set in a child's environment.
+  const passphraseStdin = typeof opts.passphraseStdin === "function" ? opts.passphraseStdin : null;
+  // [E3] The Rust reservation ledger and the maker config `swap-cli maker reserve` checks against (in-app: <data>/maker/state/).
+  const reservationLedger = typeof opts.reservationLedger === "string" && opts.reservationLedger ? opts.reservationLedger : null;
+  const makerConfigPath = typeof opts.makerConfigPath === "string" && opts.makerConfigPath ? opts.makerConfigPath : null;
   const noidRpc = opts.noidRpc || null;
   const noidRpc2 = opts.noidRpc2 || null;
   const noidFixture = opts.noidFixture || null;
   const noidFixture2 = opts.noidFixture2 || null;
-  const submitRpcs = Array.isArray(opts.submitRpcs) ? opts.submitRpcs.filter((u) => typeof u === "string" && u.trim()) : [];
+  const submitRpcs = Array.isArray(opts.submitRpcs)
+    ? opts.submitRpcs.map((u) => (typeof u === "string" ? u.trim() : "")).filter(Boolean)
+    : [];
   const ethRpc = opts.ethRpc || null;
   const ethRpc2 = opts.ethRpc2 || null;
   const ethFixture = opts.ethFixture || null;
@@ -715,16 +1092,17 @@ function createCliAdapters(opts = {}) {
   const solKeyFile = opts.solKeyFile || null;
   const ethMaxFeeGwei = opts.ethMaxFeeGwei !== undefined && opts.ethMaxFeeGwei !== null ? String(opts.ethMaxFeeGwei) : null;
   const ethGasPriceGwei = opts.ethGasPriceGwei !== undefined && opts.ethGasPriceGwei !== null ? String(opts.ethGasPriceGwei) : null;
+  const ethBaseFeeCapGwei = ethMaxFeeGwei || ethGasPriceGwei || null;
   const ethPriorityFeeGwei =
     opts.ethPriorityFeeGwei !== undefined && opts.ethPriorityFeeGwei !== null ? String(opts.ethPriorityFeeGwei) : null;
   const ethSweepToDefault = opts.ethSweepTo || null;
   // `live.js claim --margin-s`: its default (M_A = 1800 s, the production profile) is stricter than the rehearsal profile's
   // 300 s, so a local rehearsal chain (short timelocks) needs the profile's own margin passed explicitly.
   const ethMarginS = Number.isSafeInteger(opts.ethMarginS) && opts.ethMarginS >= 1 && opts.ethMarginS <= 86_400 ? String(opts.ethMarginS) : null;
-  const ethMinGasReserveWei =
-    opts.ethMinGasReserveWei !== undefined && opts.ethMinGasReserveWei !== null
-      ? parsePositiveBigInt(opts.ethMinGasReserveWei, "ethMinGasReserveWei")
-      : 5_000_000_000_000_000n; // 0.005 ETH minimum gas headroom for pre-accept check
+  const hasExplicitEthMinGasReserve = opts.ethMinGasReserveWei !== undefined && opts.ethMinGasReserveWei !== null;
+  const ethMinGasReserveWei = hasExplicitEthMinGasReserve
+    ? parsePositiveBigInt(opts.ethMinGasReserveWei, "ethMinGasReserveWei")
+    : DEFAULT_ETH_MIN_GAS_RESERVE_WEI; // 0.005 ETH base gas headroom for pre-accept check
   const addressesCfg = isPlainObject(opts.addresses) ? opts.addresses : {};
   const timeouts = resolveAdapterTimeouts(opts);
   // N-4: the vault lock wait must outlast one whole proof (`timeouts.prove`), plus a margin, capped at the CLI maximum (1800 s).
@@ -738,13 +1116,50 @@ function createCliAdapters(opts = {}) {
         throw new ExecutorStateError("INVALID_ARGV", "subprocess argv must contain only non-null strings");
       }
     }
-    const mergedEnv =
-      extraEnv || envOverride ? { ...(extraEnv || {}), ...(envOverride || {}) } : undefined;
-    return execFn(bin, args, { env: mergedEnv, timeoutMs, stdinData });
+    const runEnv = bin === nodeBin && nodeEnv ? { ...(envOverride || {}), ...nodeEnv } : envOverride;
+    const mergedEnv = extraEnv || runEnv ? { ...(extraEnv || {}), ...(runEnv || {}) } : undefined;
+    const pi = args.indexOf(PASS_STDIN_TOKEN);
+    if (pi >= 0) {
+      if (!passphraseStdin || args[pi - 1] !== "--passphrase-env" || args.indexOf(PASS_STDIN_TOKEN, pi + 1) >= 0 || args.includes(KEY_STDIN_TOKEN) || (stdinData !== undefined && stdinData !== null)) {
+        throw new ExecutorStateError("INVALID_ARGV", "the passphrase can only be piped alone on stdin");
+      }
+      const pass = passphraseStdin();
+      if (!Buffer.isBuffer(pass) || pass.length < 12 || pass.length > 4096 || pass.includes(0x0a) || pass.includes(0x0d)) {
+        if (Buffer.isBuffer(pass)) pass.fill(0);
+        throw new ExecutorStateError("INVALID_PASSPHRASE", "the passphrase must be 12 to 4096 bytes on one line");
+      }
+      const piped = Buffer.concat([pass, Buffer.from("\n")]);
+      pass.fill(0);
+      const argv = [...args.slice(0, pi - 1), "--passphrase-stdin", ...args.slice(pi + 1)];
+      return Promise.resolve()
+        .then(() => execFn(bin, argv, { env: mergedEnv, timeoutMs, stdinData: piped }))
+        .finally(() => piped.fill(0));
+    }
+    const ki = args.indexOf(KEY_STDIN_TOKEN);
+    if (ki < 0) return execFn(bin, args, { env: mergedEnv, timeoutMs, stdinData });
+    // [E7] --key-file <token> -> --key-stdin, the key as stdin's first line (a claim's secret, if any, as the second).
+    if (!ethKeyStdin || bin !== nodeBin || args[ki - 1] !== "--key-file" || args.indexOf(KEY_STDIN_TOKEN, ki + 1) >= 0) {
+      throw new ExecutorStateError("INVALID_ARGV", "the hot wallet key can only be piped to live.js once");
+    }
+    const key = ethKeyStdin();
+    if (!Buffer.isBuffer(key) || key.length !== 66 || key[0] !== 0x30 || key[1] !== 0x78) {
+      if (Buffer.isBuffer(key)) key.fill(0);
+      throw new ExecutorStateError("INVALID_KEY", "the hot wallet key is not 0x and 64 hex characters");
+    }
+    const rest = stdinData === undefined || stdinData === null ? null : Buffer.isBuffer(stdinData) ? stdinData : Buffer.from(String(stdinData), "utf8");
+    const piped = Buffer.concat(rest ? [key, Buffer.from("\n"), rest] : [key, Buffer.from("\n")]);
+    key.fill(0);
+    const argv = [...args.slice(0, ki - 1), "--key-stdin", ...args.slice(ki + 1)];
+    return Promise.resolve()
+      .then(() => execFn(bin, argv, { env: mergedEnv, timeoutMs, stdinData: piped }))
+      .finally(() => piped.fill(0));
   };
+  const ethKeyRef = () => (ethKeyStdin ? KEY_STDIN_TOKEN : requireNonEmptyStr(ethKeyFile, "ethKeyFile"));
 
   // Pass ONLY the configured swap-cli passphrase env var, and ONLY to swap-cli commands that need it.
+  const passArg = () => (passphraseStdin ? PASS_STDIN_TOKEN : passphraseEnvName);
   const passphraseEnv = () => {
+    if (passphraseStdin) return undefined; // [E7] piped instead, never in the environment
     const val =
       (extraEnv && typeof extraEnv[passphraseEnvName] === "string" ? extraEnv[passphraseEnvName] : undefined) ??
       (typeof process.env[passphraseEnvName] === "string" ? process.env[passphraseEnvName] : undefined);
@@ -789,32 +1204,22 @@ function createCliAdapters(opts = {}) {
 
   // N-2: a `claim --replace` re-sends with at least +12.5 % but never above the cap the command line gives, so a STATIC cap makes
   // the second bump underpriced. Each bump therefore raises the configured fee flags by 25 % per step (integer math), up to a ceiling.
-  const ethFeeCeilingFactor = Number.isSafeInteger(opts.ethFeeCeilingFactor) && opts.ethFeeCeilingFactor >= 1 ? opts.ethFeeCeilingFactor : 8;
-  const GWEI_UNITS = 1_000_000_000n;
-  const escalateGwei = (val, steps) => {
-    if (!steps || steps < 1) return String(val);
-    const text = String(val);
-    const m = /^(\d{1,9})(?:\.(\d{1,9}))?$/.exec(text);
-    if (!m) return text; // not a plain decimal: pass it through untouched (live.js validates it)
-    const base = BigInt(m[1]) * GWEI_UNITS + BigInt((m[2] || "").padEnd(9, "0"));
-    let scaled = (base * 5n ** BigInt(steps)) / 4n ** BigInt(steps);
-    const ceiling = base * BigInt(ethFeeCeilingFactor);
-    if (scaled > ceiling) scaled = ceiling;
-    const whole = scaled / GWEI_UNITS;
-    const frac = (scaled % GWEI_UNITS).toString().padStart(9, "0").replace(/0+$/, "");
-    return frac.length > 0 ? `${whole}.${frac}` : String(whole);
-  };
+  const hasExplicitEthFeeCeilingFactor = Number.isSafeInteger(opts.ethFeeCeilingFactor) && opts.ethFeeCeilingFactor >= 1;
+  const ethFeeCeilingFactor = hasExplicitEthFeeCeilingFactor
+    ? opts.ethFeeCeilingFactor
+    : DEFAULT_GAS_RESERVE_CEILING_FACTOR;
+  const gasReserveCeilingFactor = ethFeeCeilingFactor;
 
   const appendEthFeeFlags = (args, network, { includePriority = true, escalation = 0 } = {}) => {
     if (network === "mainnet") {
-      args.push("--mainnet", "--max-fee-gwei", escalateGwei(requireNonEmptyStr(ethMaxFeeGwei, "ethMaxFeeGwei"), escalation));
+      args.push("--mainnet", "--max-fee-gwei", escalateGwei(requireNonEmptyStr(ethMaxFeeGwei, "ethMaxFeeGwei"), escalation, ethFeeCeilingFactor));
     } else if (ethMaxFeeGwei) {
-      args.push("--max-fee-gwei", escalateGwei(ethMaxFeeGwei, escalation));
+      args.push("--max-fee-gwei", escalateGwei(ethMaxFeeGwei, escalation, ethFeeCeilingFactor));
     } else if (ethGasPriceGwei) {
-      args.push("--gas-price-gwei", escalateGwei(ethGasPriceGwei, escalation));
+      args.push("--gas-price-gwei", escalateGwei(ethGasPriceGwei, escalation, ethFeeCeilingFactor));
     }
     if (includePriority && ethPriorityFeeGwei && (ethMaxFeeGwei || ethGasPriceGwei)) {
-      args.push("--priority-fee-gwei", escalateGwei(ethPriorityFeeGwei, escalation));
+      args.push("--priority-fee-gwei", escalateGwei(ethPriorityFeeGwei, escalation, ethFeeCeilingFactor));
     }
   };
 
@@ -872,9 +1277,19 @@ function createCliAdapters(opts = {}) {
   const adapters = {
     // N-7: the executor treats a fund-htlc answer without a `submit.verdict` as "not sent" only for the real CLI adapters.
     realCli: true,
-    // Fail-closed chain execution scope for real CLI adapters: only Ethereum (`eth`) has complete,
-    // chaos-tested CLI execution adapters (`sol` and `btc` are refused before quote publication or take acceptance).
-    supportedChains: Object.freeze(["eth"]),
+    // Exposed so MakerExecutor can detect when reveal fee escalation hits the configured ceiling before live.js refuses.
+    ethFeeConfig: Object.freeze({
+      baseCapGwei: ethMaxFeeGwei || ethGasPriceGwei || null,
+      ceilingFactor: ethFeeCeilingFactor,
+    }),
+    // Exposed for H2 consistent worst-case per-swap EVM gas-reserve accounting.
+    ethGasReserveConfig: Object.freeze({
+      gasReserveCeilingFactor,
+      ethMinGasReserveWei: hasExplicitEthMinGasReserve ? ethMinGasReserveWei.toString() : null,
+    }),
+    // Fail-closed chain execution scope for real CLI adapters: the EVM chains (Ethereum, Base, Arbitrum: one live.js path, each on its own
+    // profile and chain id) have complete CLI execution adapters (`sol` and `btc` are refused before quote publication or take acceptance).
+    supportedChains: Object.freeze(["eth", "base", "arbitrum"]),
 
     async mmVaultSync({ vaultPath = vaultPathDefault, dryRun } = {}) {
       const vp = requireNonEmptyStr(vaultPath, "vaultPath");
@@ -916,7 +1331,13 @@ function createCliAdapters(opts = {}) {
         args.push("--submit-rpc", u);
         urls.push(u);
       }
-      args.push("--passphrase-env", passphraseEnvName);
+      // [E3] The reservation re-check inside mm-vault fund-htlc (mandatory there in remote Parano1d mode).
+      if (!retryPending && reservationLedger) {
+        const sid = requireNonEmptyStr(swap && swap.swap_id, "swap.swap_id");
+        const amt = requireNonEmptyStr(swap && swap.fill_noid_micro, "swap.fill_noid_micro");
+        args.push("--reservation-ledger", reservationLedger, "--reservation", sid, "--amount-micronoid", amt);
+      }
+      args.push("--passphrase-env", passArg());
       if (!isLive) args.push("--dry-run");
       // N-3: a refusal that happened BEFORE anything was persisted comes back as exit 0 + `status: "refused_before_persist"`.
       args.push("--json-refusals", "--lock-timeout-secs", String(vaultLockTimeoutSecs));
@@ -927,6 +1348,72 @@ function createCliAdapters(opts = {}) {
         timeoutMs: timeouts.prove,
       });
       return requireJsonObject(res, "mm-vault fund-htlc", FUND_HTLC_REQUIRED_KEYS);
+    },
+
+    /**
+     * [E3] `swap-cli maker reserve`: takes the reservation for a new maker swap before it is accepted. The NOID addresses go along so Rust
+     * decides remote mode itself. Refusal throws (the take is declined).
+     */
+    async reserveSwap({ swap, gasWei = null } = {}) {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      const cfg = requireNonEmptyStr(makerConfigPath, "makerConfigPath");
+      const chainId = makerChainName(swap && swap.chain, swap && swap.network);
+      const args = [
+        "maker", "reserve", "--config", cfg, "--ledger", lp,
+        "--id", requireNonEmptyStr(swap.swap_id, "swap.swap_id"),
+        "--side", requireNonEmptyStr(swap.side, "swap.side"),
+        "--chain", chainId,
+        "--asset", String(requireNonEmptyStr(swap.asset, "swap.asset")).toLowerCase(),
+        "--noid-micro", requireNonEmptyStr(swap.fill_noid_micro, "swap.fill_noid_micro"),
+        "--quote-units", requireNonEmptyStr(swap.locked_quote_units, "swap.locked_quote_units"),
+      ];
+      if (gasWei !== null && gasWei !== undefined) args.push("--gas-wei", String(gasWei));
+      if (noidRpc) args.push("--noid-rpc", requireNonEmptyStr(noidRpc, "noidRpc"));
+      if (noidRpc2) args.push("--noid-rpc-2", requireNonEmptyStr(noidRpc2, "noidRpc2"));
+      const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker reserve", ["ok", "ledger"]);
+    },
+
+    /** [E3] `swap-cli maker release`: closes a swap's reservation (settled / refunded / aborted) with the gas it spent. */
+    async releaseSwap({ swap, outcome, gasWeiSpent = null } = {}) {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      if (!["settled", "refunded", "aborted"].includes(outcome)) throw new ExecutorStateError("INVALID_ARGS", "release outcome invalid");
+      const args = ["maker", "release", "--ledger", lp, "--id", requireNonEmptyStr(swap && swap.swap_id, "swap.swap_id"), "--outcome", outcome];
+      if (gasWeiSpent !== null && gasWeiSpent !== undefined) args.push("--gas-wei-spent", String(gasWeiSpent));
+      const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker release", ["ok", "ledger"]);
+    },
+
+    /** [E3] `swap-cli maker ledger`: the reservations and aggregate exposure ({ reservations: [] } before the first reserve). */
+    async ledgerStatus() {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      try {
+        const res = await invoke(swapCliBin, ["maker", "ledger", "--ledger", lp], { timeoutMs: timeouts.read });
+        return requireJsonObject(res, "maker ledger", ["ok", "ledger", "reservations"]);
+      } catch (e) {
+        if (e && /no ledger file yet/.test(String(e.message))) return { ok: true, ledger: null, reservations: [] };
+        throw e;
+      }
+    },
+
+    /** [E3] `swap-cli maker ledger --check`: the re-check right before the counter-lock. Throws when refused. */
+    async ledgerCheck({ swap, quoteUnits = null } = {}) {
+      const lp = requireNonEmptyStr(reservationLedger, "reservationLedger");
+      const args = ["maker", "ledger", "--ledger", lp, "--check", requireNonEmptyStr(swap && swap.swap_id, "swap.swap_id")];
+      if (quoteUnits !== null && quoteUnits !== undefined) args.push("--quote-units", String(quoteUnits));
+      if (noidRpc) args.push("--noid-rpc", requireNonEmptyStr(noidRpc, "noidRpc"));
+      if (noidRpc2) args.push("--noid-rpc-2", requireNonEmptyStr(noidRpc2, "noidRpc2"));
+      const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker ledger", ["ok", "ledger"]);
+    },
+
+    /** v0.8.0 P1 deadline slack: may a take on this market be accepted now? `swap-cli maker take-check` at the Parano1d tip (the
+     * height the swap would be created at). Answers `{ ok: true, window }` or `{ ok: false, code, reason }`. */
+    async takeSlackCheck({ swap } = {}) {
+      const chain = makerChainName(requireNonEmptyStr(swap && swap.chain, "swap.chain"), requireNonEmptyStr(swap && swap.network, "swap.network"));
+      const tip = await adapters.readTip();
+      const res = await invoke(swapCliBin, ["maker", "take-check", "--chain", chain, "--noid-tip", String(tip)], { timeoutMs: timeouts.read });
+      return requireJsonObject(res, "maker take-check", ["ok"]);
     },
 
     async readTip() {
@@ -970,8 +1457,8 @@ function createCliAdapters(opts = {}) {
         null;
 
       let counterAddr = null;
-      if (chain === "eth") {
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+      if (isEvmChain(chain)) {
+        const kf = ethKeyRef();
         const args = [ethLiveScript, "address", "--key-file", kf];
         if (expectedCounter) args.push("--expect", expectedCounter);
         const res = await invoke(nodeBin, args, { timeoutMs: timeouts.read });
@@ -1015,8 +1502,8 @@ function createCliAdapters(opts = {}) {
       const chain = actionArgs.chain || swap.chain;
       const text = requireNonEmptyStr(actionArgs.text, "signMessage.text");
 
-      if (chain === "eth") {
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+      if (isEvmChain(chain)) {
+        const kf = ethKeyRef();
         const messageHex = "0x" + Buffer.from(text, "utf8").toString("hex");
         const res = await invoke(
           nodeBin,
@@ -1048,12 +1535,15 @@ function createCliAdapters(opts = {}) {
 
     async checkBobReady(swap = {}) {
       const chain = swap.chain;
-      if (chain === "eth") {
+      if (isEvmChain(chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
 
-        // Post-joinBob: use `eth/scripts/live.js reserve --role bob --swap FILE` (handles exit code 3).
+        // Post-joinBob: use `eth/scripts/live.js reserve --role bob --swap FILE` (handles exit code 3),
+        // AND subtract committed quote units and committed EVM gas of OTHER open swaps (H2).
         if (swap.swap_file_ready && typeof swap.swap_file === "string" && swap.swap_file.length > 0) {
+          const committedEthWei = parseOptionalNonNegBigInt(swap.committedEthWei);
+          const committedQuoteUnits = parseOptionalNonNegBigInt(swap.committedQuoteUnits);
+          const kf = ethKeyRef();
           const args = [ethLiveScript, "reserve", "--role", "bob", "--swap", swap.swap_file, "--key-file", kf];
           appendEthFeeFlags(args, swap.network, { includePriority: false });
           let json;
@@ -1067,15 +1557,72 @@ function createCliAdapters(opts = {}) {
               throw err;
             }
           }
-          const covered = json.covered === true;
-          return { depositCovered: covered, approvalInForce: covered, details: json };
+          let covered = json.covered === true;
+          if (covered && (committedEthWei > 0n || committedQuoteUnits > 0n)) {
+            const isErc20 =
+              swap.asset === "USDT" ||
+              swap.asset === "USDC" ||
+              Boolean(json.token) ||
+              json.tokenRequired !== undefined;
+            if (
+              json.balanceWei !== undefined &&
+              NONNEG_INT_RE.test(String(json.balanceWei)) &&
+              json.requiredWei !== undefined &&
+              NONNEG_INT_RE.test(String(json.requiredWei))
+            ) {
+              const ethBal = BigInt(String(json.balanceWei));
+              const reqEth = BigInt(String(json.requiredWei));
+              if (isErc20) {
+                const availEth = ethBal > committedEthWei ? ethBal - committedEthWei : 0n;
+                if (availEth < reqEth) covered = false;
+                if (
+                  covered &&
+                  json.tokenBalance !== undefined &&
+                  NONNEG_INT_RE.test(String(json.tokenBalance)) &&
+                  json.tokenRequired !== undefined &&
+                  NONNEG_INT_RE.test(String(json.tokenRequired))
+                ) {
+                  const tokBal = BigInt(String(json.tokenBalance));
+                  const reqTok = BigInt(String(json.tokenRequired));
+                  const availTok = tokBal > committedQuoteUnits ? tokBal - committedQuoteUnits : 0n;
+                  if (availTok < reqTok) covered = false;
+                }
+              } else {
+                const totalCommittedEth = committedEthWei + committedQuoteUnits;
+                const availEth = ethBal > totalCommittedEth ? ethBal - totalCommittedEth : 0n;
+                if (availEth < reqEth) covered = false;
+              }
+            }
+          }
+          return {
+            depositCovered: covered,
+            approvalInForce: covered,
+            committedEthWei: committedEthWei.toString(),
+            committedQuoteUnits: committedQuoteUnits.toString(),
+            details: json,
+          };
         }
 
-        // Pre-accept hot-balance gate: verify ETH (+ ERC-20 token) balance covers locked_quote_units.
+        // Pre-accept hot-balance gate: verify ETH (+ ERC-20 token) balance covers locked_quote_units
+        // AFTER subtracting committed quote units and committed worst-case EVM gas of open swaps (H2).
         const orderSnap = swap.order_snapshot || {};
         const addr = requireNonEmptyStr(swap.maker_quote_addr || orderSnap.maker_quote_addr, "maker_quote_addr");
         const requiredQuote = parsePositiveBigInt(String(swap.locked_quote_units), "locked_quote_units");
         const isErc20 = swap.asset === "USDT" || swap.asset === "USDC";
+        const committedEthWei = parseOptionalNonNegBigInt(swap.committedEthWei);
+        const committedQuoteUnits = parseOptionalNonNegBigInt(swap.committedQuoteUnits);
+        const feeFactor =
+          Number.isSafeInteger(swap.feeCeilingFactor) && swap.feeCeilingFactor >= 1
+            ? swap.feeCeilingFactor
+            : gasReserveCeilingFactor;
+        const gasReserveWei = computeEvmGasReserveWei({
+          chain,
+          asset: swap.asset || orderSnap.asset || "",
+          ethMaxFeeGwei: ethBaseFeeCapGwei,
+          explicitMinGasReserveWei: hasExplicitEthMinGasReserve ? ethMinGasReserveWei : null,
+          defaultMinGasReserveWei: DEFAULT_ETH_MIN_GAS_RESERVE_WEI,
+          feeCeilingFactor: feeFactor,
+        });
         const args = [ethLiveScript, "balance", "--address", addr];
         if (isErc20) {
           const spec = ob.resolveOrderSpec(swap.chain, swap.network, swap.asset, opts.pinnedPrograms ? { pinnedPrograms: opts.pinnedPrograms } : {});
@@ -1086,13 +1633,27 @@ function createCliAdapters(opts = {}) {
         const json = requireJsonObject(res, "eth live.js balance");
         const ethBal = BigInt(requireNonEmptyStr(String(json.balanceWei), "balanceWei"));
         let covered;
+        let tokBal = null;
         if (isErc20) {
-          const tokBal = BigInt(requireNonEmptyStr(String(json.tokenBalance), "tokenBalance"));
-          covered = tokBal >= requiredQuote && ethBal >= ethMinGasReserveWei;
+          tokBal = BigInt(requireNonEmptyStr(String(json.tokenBalance), "tokenBalance"));
+          const availableTok = tokBal > committedQuoteUnits ? tokBal - committedQuoteUnits : 0n;
+          const availableEth = ethBal > committedEthWei ? ethBal - committedEthWei : 0n;
+          covered = availableTok >= requiredQuote && availableEth >= gasReserveWei;
         } else {
-          covered = ethBal >= requiredQuote + ethMinGasReserveWei;
+          const totalCommittedEth = committedEthWei + committedQuoteUnits;
+          const availableEth = ethBal > totalCommittedEth ? ethBal - totalCommittedEth : 0n;
+          covered = availableEth >= requiredQuote + gasReserveWei;
         }
-        return { depositCovered: covered, approvalInForce: covered, details: json };
+        return {
+          depositCovered: covered,
+          approvalInForce: covered,
+          balanceWei: ethBal.toString(),
+          ...(tokBal !== null ? { tokenBalance: tokBal.toString() } : {}),
+          committedEthWei: committedEthWei.toString(),
+          committedQuoteUnits: committedQuoteUnits.toString(),
+          requiredGasWei: gasReserveWei.toString(),
+          details: json,
+        };
       }
 
       if (chain === "sol") {
@@ -1104,16 +1665,65 @@ function createCliAdapters(opts = {}) {
         const res = await invoke(nodeBin, args, { timeoutMs: timeouts.read });
         const json = requireJsonObject(res, "sol live.js balance");
         const requiredQuote = parsePositiveBigInt(String(swap.locked_quote_units), "locked_quote_units");
+        const committedQuoteUnits = parseOptionalNonNegBigInt(swap.committedQuoteUnits);
         const balRaw =
           swap.asset && swap.asset !== "SOL"
             ? json.tokenBalance ?? json.ataBalance ?? json.balanceUnits
             : json.lamports ?? json.balanceLamports;
         const bal = balRaw !== undefined && balRaw !== null ? BigInt(String(balRaw)) : 0n;
-        const covered = bal >= requiredQuote;
-        return { depositCovered: covered, approvalInForce: covered, details: json };
+        const availableBal = bal > committedQuoteUnits ? bal - committedQuoteUnits : 0n;
+        const covered = availableBal >= requiredQuote;
+        return {
+          depositCovered: covered,
+          approvalInForce: covered,
+          committedQuoteUnits: committedQuoteUnits.toString(),
+          details: json,
+        };
       }
 
       throw new ExecutorStateError("UNSUPPORTED_CHAIN", `checkBobReady CLI adapter does not support chain "${chain}"`);
+    },
+
+    async checkAliceGas(swap = {}) {
+      const chain = swap && swap.chain;
+      if (!isEvmChain(chain)) {
+        return { covered: true };
+      }
+      const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
+      const orderSnap = isPlainObject(swap.order_snapshot) ? swap.order_snapshot : {};
+      const addr = requireNonEmptyStr(swap.maker_quote_addr || orderSnap.maker_quote_addr, "maker_quote_addr");
+      const res = await invoke(nodeBin, [ethLiveScript, "balance", "--address", addr], {
+        envOverride: { ETH_RPC_URL: eRpc },
+        timeoutMs: timeouts.read,
+      });
+      const json = requireJsonObject(res, "eth live.js balance");
+      const rawBal = json.balanceWei !== undefined && json.balanceWei !== null ? String(json.balanceWei) : "";
+      if (!NONNEG_INT_RE.test(rawBal)) {
+        throw new Error("eth live.js balance returned an invalid balanceWei");
+      }
+      const ethBal = BigInt(rawBal);
+      const committedEthWei = parseOptionalNonNegBigInt(swap.committedEthWei);
+      const feeFactor =
+        Number.isSafeInteger(swap.feeCeilingFactor) && swap.feeCeilingFactor >= 1
+          ? swap.feeCeilingFactor
+          : gasReserveCeilingFactor;
+      const requiredWei = computeEvmGasReserveWei({
+        chain,
+        asset: swap.asset || orderSnap.asset || "",
+        ethMaxFeeGwei: ethBaseFeeCapGwei,
+        explicitMinGasReserveWei: hasExplicitEthMinGasReserve ? ethMinGasReserveWei : null,
+        defaultMinGasReserveWei: DEFAULT_ETH_MIN_GAS_RESERVE_WEI,
+        feeCeilingFactor: feeFactor,
+      });
+      const availableEthWei = ethBal > committedEthWei ? ethBal - committedEthWei : 0n;
+      return {
+        covered: availableEthWei >= requiredWei,
+        balanceWei: ethBal.toString(),
+        committedWei: committedEthWei.toString(),
+        availableWei: availableEthWei.toString(),
+        requiredWei: requiredWei.toString(),
+        details: json,
+      };
     },
 
     async prepareAlice(actionArgs, swap) {
@@ -1130,6 +1740,14 @@ function createCliAdapters(opts = {}) {
         (actionArgs && actionArgs.alice_noid) || orderSnap.maker_noid || opts.aliceNoid,
         "aliceNoid",
       );
+      const vaultForAlice = (swap && swap.vault_path) || vaultPathDefault;
+      const vk = readVaultRecoveryKeyIfPresent(vaultForAlice);
+      if (vk && aliceNoid !== vk.recoveryKey) {
+        throw new ExecutorStateError(
+          "VAULT_RECOVERY_MISMATCH",
+          `aliceNoid (${aliceNoid}) does not match vault cold recovery_key (${vk.recoveryKey})`,
+        );
+      }
       const bobNoid = requireNonEmptyStr(actionArgs && actionArgs.bob_noid, "bob_noid");
       const bobCounter = requireNonEmptyStr(actionArgs && actionArgs.bob_counter_addr, "bob_counter_addr");
       const amountMicro = requireNonEmptyStr(String(actionArgs.fill_noid_micro), "fill_noid_micro");
@@ -1183,7 +1801,7 @@ function createCliAdapters(opts = {}) {
           "--h-create",
           String(hCreateVal),
           "--passphrase-env",
-          passphraseEnvName,
+          passArg(),
         ];
         const res = await invoke(swapCliBin, args, { envOverride: passphraseEnv(), timeoutMs: timeouts.prove });
         const json = requireJsonObject(res, "sol new-alice");
@@ -1206,7 +1824,7 @@ function createCliAdapters(opts = {}) {
         };
       }
 
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const isErc20 = swap.asset === "USDT" || swap.asset === "USDC";
         const ethContract = requireNonEmptyStr(
           isErc20 ? spec.netSpec.pinnedErc20Contract : spec.netSpec.pinnedContract,
@@ -1216,8 +1834,8 @@ function createCliAdapters(opts = {}) {
           (actionArgs && actionArgs.alice_counter_addr) || orderSnap.maker_quote_addr || opts.ethAliceReceiver,
           "ethReceiver",
         );
-        const chainId = String(ethChainIdForNetwork(swap.network));
-        const profile = ethProfileForNetwork(swap.network);
+        const chainId = String(ethChainIdFor(swap.chain, swap.network));
+        const profile = ethProfileFor(swap.chain, swap.network);
         const args = [
           "new-alice",
           "--out",
@@ -1243,9 +1861,9 @@ function createCliAdapters(opts = {}) {
           "--profile",
           profile,
           "--contract-version",
-          String(spec.netSpec.defaultContractVersion),
+          String(swapContractVersion(swap, spec.netSpec)),
           "--passphrase-env",
-          passphraseEnvName,
+          passArg(),
         ];
         if (isErc20) {
           args.push(
@@ -1327,7 +1945,7 @@ function createCliAdapters(opts = {}) {
           "--bob-sender",
           bobSender,
           "--passphrase-env",
-          passphraseEnvName,
+          passArg(),
         ];
         const res = await invoke(swapCliBin, args, { envOverride: passphraseEnv(), timeoutMs: timeouts.prove });
         const json = requireJsonObject(res, "sol new-bob");
@@ -1336,7 +1954,7 @@ function createCliAdapters(opts = {}) {
         return { exit_code: 0, digest, swap_file: outSwap };
       }
 
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const isErc20 = swap.asset === "USDT" || swap.asset === "USDC";
         const ethContract = requireNonEmptyStr(
           isErc20 ? spec.netSpec.pinnedErc20Contract : spec.netSpec.pinnedContract,
@@ -1353,15 +1971,15 @@ function createCliAdapters(opts = {}) {
           "--amount",
           amountMicro,
           "--eth-chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
           "--eth-contract",
           ethContract,
           "--eth-sender",
           bobSender,
           "--profile",
-          ethProfileForNetwork(swap.network),
+          ethProfileFor(swap.chain, swap.network),
           "--contract-version",
-          String(spec.netSpec.defaultContractVersion),
+          String(swapContractVersion(swap, spec.netSpec)),
         ];
         if (isErc20) {
           args.push(
@@ -1427,7 +2045,7 @@ function createCliAdapters(opts = {}) {
         }
         appendTransportFlags(args, urls);
         if (isLive) args.push("--write");
-      } else if (swap.chain === "eth") {
+      } else if (isEvmChain(swap.chain)) {
         // Positional FILE (never `--swap`) for `swap-cli tick`.
         const flagsBuilt = buildEthObserveFlags(swap, nowArg, callOpts);
         args = ["tick", swapFile, ...flagsBuilt.args];
@@ -1438,7 +2056,7 @@ function createCliAdapters(opts = {}) {
       }
 
       const res = await invoke(swapCliBin, args, { timeoutMs: timeouts.read });
-      const json = requireJsonObject(res, "tickSwap", swap.chain === "eth" ? ETH_TICK_REQUIRED_KEYS : TICK_REQUIRED_KEYS);
+      const json = requireJsonObject(res, "tickSwap", isEvmChain(swap.chain) ? ETH_TICK_REQUIRED_KEYS : TICK_REQUIRED_KEYS);
       const out = { ...json };
       const normalizedPhase = out.phase ?? out.phase_after ?? out.next_phase ?? null;
       if (normalizedPhase !== null) out.phase = normalizedPhase;
@@ -1452,8 +2070,8 @@ function createCliAdapters(opts = {}) {
      */
     async cancelIntent(swap, nowArg, { walletChecked = false } = {}) {
       const swapFile = requireNonEmptyStr(swap && swap.swap_file, "swap_file");
-      if (!swap || swap.chain !== "eth") {
-        return { cancelled: false, refused: true, message: "intent --cancel is wired for chain eth only" };
+      if (!swap || !isEvmChain(swap.chain)) {
+        return { cancelled: false, refused: true, message: "intent --cancel is wired for the EVM chains only" };
       }
       const built = buildEthObserveFlags(swap, nowArg, { revealTx: null });
       const args = ["intent", swapFile, "--cancel", ...built.args];
@@ -1466,7 +2084,7 @@ function createCliAdapters(opts = {}) {
         const json = isPlainObject(res.json) ? res.json : {};
         return { cancelled: json.cancelled !== undefined && json.cancelled !== null && json.cancelled !== false, refused: false, json };
       } catch (err) {
-        return { cancelled: false, refused: true, message: redactUrls(err && err.message ? err.message : "intent --cancel failed").slice(0, 300) };
+        return { cancelled: false, refused: true, message: redactPaths(redactUrls(err && err.message ? err.message : "intent --cancel failed")).slice(0, 300) };
       }
     },
 
@@ -1491,7 +2109,7 @@ function createCliAdapters(opts = {}) {
      */
     async ethSignerPending() {
       const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-      const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+      const kf = ethKeyRef();
       const addrRes = await invoke(nodeBin, [ethLiveScript, "address", "--key-file", kf], { timeoutMs: timeouts.read });
       const addr = requireNonEmptyStr(requireJsonObject(addrRes, "eth live.js address", ["address"]).address, "eth address");
       const res = await invoke(nodeBin, [ethLiveScript, "balance", "--address", addr], {
@@ -1503,7 +2121,7 @@ function createCliAdapters(opts = {}) {
     },
 
     async prepareLockApproval(swap, tickRes = {}, nowArg) {
-      if (!swap || swap.chain !== "eth") return null;
+      if (!swap || !isEvmChain(swap.chain)) return null;
       // Preserve explicit pre-computed approvals (e.g. unit tests) when all three fields are valid.
       if (
         tickRes &&
@@ -1564,9 +2182,9 @@ function createCliAdapters(opts = {}) {
         const res = await invoke(nodeBin, args, { timeoutMs: timeouts.broadcast });
         return requireJsonObject(res, "sol live.js lock");
       }
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const approval =
           tickRes &&
           tickRes.approved_intent !== undefined &&
@@ -1594,7 +2212,7 @@ function createCliAdapters(opts = {}) {
           "--key-file",
           kf,
           "--chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
           "--approved-intent",
           approval.approved_intent,
           "--approved-terms",
@@ -1628,7 +2246,7 @@ function createCliAdapters(opts = {}) {
         // Pipe swap secret via stdin (NEVER argv, NEVER temp file); zero buffer in finally.
         const secRes = await invoke(
           swapCliBin,
-          ["sol", "secret", "--swap", swapFile, "--passphrase-env", passphraseEnvName],
+          ["sol", "secret", "--swap", swapFile, "--passphrase-env", passArg()],
           { envOverride: passphraseEnv(), timeoutMs: timeouts.read },
         );
         const secretBuf = Buffer.from(secRes.stdout.trim() + "\n", "utf8");
@@ -1647,9 +2265,9 @@ function createCliAdapters(opts = {}) {
         }
       }
 
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const args = [
           ethLiveScript,
           "claim",
@@ -1658,7 +2276,7 @@ function createCliAdapters(opts = {}) {
           "--key-file",
           kf,
           "--chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
         ];
         appendEthFeeFlags(args, swap.network, {
           includePriority: true,
@@ -1683,7 +2301,7 @@ function createCliAdapters(opts = {}) {
         // Extract secret via `swap-cli secret` and pipe via stdin (`--secret-stdin`), NEVER on argv!
         const secRes = await invoke(
           swapCliBin,
-          ["secret", swapFile, "--passphrase-env", passphraseEnvName],
+          ["secret", swapFile, "--passphrase-env", passArg()],
           { envOverride: passphraseEnv(), timeoutMs: timeouts.read },
         );
         const secLine = (secRes.stdout || "").trim();
@@ -1757,7 +2375,7 @@ function createCliAdapters(opts = {}) {
           args.push("--submit-rpc", u);
           urls.push(u);
         }
-        args.push("--passphrase-env", passphraseEnvName);
+        args.push("--passphrase-env", passArg());
         appendTransportFlags(args, urls);
         const res = await invoke(swapCliBin, args, {
           envOverride: passphraseEnv(),
@@ -1765,7 +2383,7 @@ function createCliAdapters(opts = {}) {
         });
         return requireJsonObject(res, "sol claim");
       }
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const args = ["claim", swapFile];
         if (noidFixture) {
           args.push("--noid-fixture", requireNonEmptyStr(noidFixture, "noidFixture"));
@@ -1840,7 +2458,7 @@ function createCliAdapters(opts = {}) {
           args.push("--submit-rpc", u);
           urls.push(u);
         }
-        args.push("--passphrase-env", passphraseEnvName);
+        args.push("--passphrase-env", passArg());
         appendTransportFlags(args, urls);
         const res = await invoke(swapCliBin, args, {
           envOverride: passphraseEnv(),
@@ -1869,7 +2487,7 @@ function createCliAdapters(opts = {}) {
         args.push("--submit-rpc", u);
         urls.push(u);
       }
-      args.push("--passphrase-env", passphraseEnvName);
+      args.push("--passphrase-env", passArg());
       appendTransportFlags(args, urls);
       const res = await invoke(swapCliBin, args, {
         envOverride: passphraseEnv(),
@@ -1890,9 +2508,9 @@ function createCliAdapters(opts = {}) {
         const res = await invoke(nodeBin, args, { timeoutMs: timeouts.broadcast });
         return requireJsonObject(res, "sol live.js refund");
       }
-      if (swap.chain === "eth") {
+      if (isEvmChain(swap.chain)) {
         const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-        const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+        const kf = ethKeyRef();
         const args = [
           ethLiveScript,
           "refund",
@@ -1901,7 +2519,7 @@ function createCliAdapters(opts = {}) {
           "--key-file",
           kf,
           "--chain-id",
-          String(ethChainIdForNetwork(swap.network)),
+          String(ethChainIdFor(swap.chain, swap.network)),
         ];
         appendEthFeeFlags(args, swap.network, { includePriority: true });
         if (!liveDefault) args.push("--dry-run");
@@ -1928,11 +2546,11 @@ function createCliAdapters(opts = {}) {
 
     async sweepCounter(swap, { to } = {}) {
       const swapFile = requireNonEmptyStr(swap && swap.swap_file, "swap_file");
-      if (swap.chain !== "eth") {
-        throw new ExecutorStateError("UNSUPPORTED_CHAIN", `sweepCounter CLI adapter only supports chain "eth"`);
+      if (!isEvmChain(swap.chain)) {
+        throw new ExecutorStateError("UNSUPPORTED_CHAIN", `sweepCounter CLI adapter only supports the EVM chains (eth, base, arbitrum)`);
       }
       const eRpc = requireNonEmptyStr(ethRpc, "ethRpc");
-      const kf = requireNonEmptyStr(ethKeyFile, "ethKeyFile");
+      const kf = ethKeyRef();
       const toAddr = requireNonEmptyStr(to || ethSweepToDefault, "ethSweepTo");
       const args = [
         ethLiveScript,
@@ -1944,7 +2562,7 @@ function createCliAdapters(opts = {}) {
         "--key-file",
         kf,
         "--chain-id",
-        String(ethChainIdForNetwork(swap.network)),
+        String(ethChainIdFor(swap.chain, swap.network)),
       ];
       appendEthFeeFlags(args, swap.network, { includePriority: true });
       if (!liveDefault) args.push("--dry-run");
@@ -1973,6 +2591,7 @@ class MakerExecutor extends EventEmitter {
 
     this.live = opts.live === true;
     this.mode = this.live ? "live" : "dry-run";
+    this.waiting = null; // D2: { code, reasons, since } while a transient upstream condition holds offers (not persisted: a restart re-reads)
     this.preset = opts.preset === undefined ? "standard" : opts.preset;
     if (!PRESETS.includes(this.preset)) {
       throw new ExecutorStateError("INVALID_CONFIG", `preset must be one of: ${PRESETS.join(", ")}`);
@@ -1993,8 +2612,18 @@ class MakerExecutor extends EventEmitter {
     this.pinnedPrograms = opts.pinnedPrograms || undefined;
     this.policyOpts = this.pinnedPrograms ? { pinnedPrograms: this.pinnedPrograms } : {};
     this.vaultPath = opts.vaultPath || null;
+    // [E3 / I2, I3, I9] Remote Parano1d mode (the host decides it from the node addresses with isRemoteNoidUrl, as swap-cli does):
+    // sell-noid only, one swap at a time, and every new swap holds a Rust reservation (swap-cli maker reserve) before it is accepted.
+    this.remoteNoid = opts.remoteNoid === true;
+    this.requireReservation = opts.requireReservation === true || this.remoteNoid;
+    // [T_slack] every take is judged by `swap-cli maker take-check` first (the in-app maker sets it; a failed check declines as closed)
+    this.requireTakeSlack = opts.requireTakeSlack === true;
+    // [P1 I6/I7/I10] Reasons new work is paused (power, lock screen, unsafeForNewSwaps, "Pause new offers"): while any is set no quote is
+    // published (open ones are withdrawn) and every new take is declined as "closed". Active swaps, refunds and recoveries never stop.
+    this._newWorkBlocks = new Set();
     const posIntOpt = (v, dflt, min, max) => (Number.isSafeInteger(v) && v >= min && v <= max ? v : dflt);
     this.vaultIdleSyncIntervalS = posIntOpt(opts.vaultIdleSyncIntervalS, DEFAULT_VAULT_IDLE_SYNC_INTERVAL_S, 0, 86_400);
+    this.nodeLagHaltS = posIntOpt(opts.nodeLagHaltS, DEFAULT_NODE_LAG_HALT_S, 60, 86_400);
     this.intentRedispatchGraceS = posIntOpt(opts.intentRedispatchGraceS, DEFAULT_INTENT_REDISPATCH_GRACE_S, 0, 86_400);
     this.intentRedispatchMax = posIntOpt(opts.intentRedispatchMax, DEFAULT_INTENT_REDISPATCH_MAX, 1, 100);
     this.revealBumpAfterS = posIntOpt(opts.revealBumpAfterS, DEFAULT_REVEAL_BUMP_AFTER_S, 0, 86_400);
@@ -2030,12 +2659,18 @@ class MakerExecutor extends EventEmitter {
       throw new ExecutorStateError("INVALID_CONFIG", "minWrapPowBits must be an integer in 0..40");
     }
     this.wrapBackdateS = opts.wrapBackdateS === undefined ? giftwrap.TWO_DAYS : opts.wrapBackdateS;
-    this.acceptValidS = opts.acceptValidS === undefined ? HV2.DEFAULT_ACCEPT_VALID_S : opts.acceptValidS;
+    // undefined: each order's network decides (HV2.acceptValidSForOrder: 600 s on Ethereum mainnet, 540 s on Sepolia)
+    this.acceptValidS = opts.acceptValidS === undefined ? undefined : opts.acceptValidS;
     this.hcLeadMax = opts.hcLeadMax === undefined ? 50 : opts.hcLeadMax;
     this.maxInFlightWraps =
       Number.isSafeInteger(opts.maxInFlightWraps) && opts.maxInFlightWraps >= 1 && opts.maxInFlightWraps <= 256
         ? opts.maxInFlightWraps
         : DEFAULT_MAX_IN_FLIGHT_WRAPS;
+    this.maxWrapsPerMinute =
+      Number.isSafeInteger(opts.maxWrapsPerMinute) && opts.maxWrapsPerMinute >= 1 && opts.maxWrapsPerMinute <= 6000
+        ? opts.maxWrapsPerMinute
+        : DEFAULT_MAX_WRAPS_PER_MINUTE;
+    this._wrapWindow = { start: 0, count: 0 };
     this.maxDeclinesPerMinute =
       Number.isSafeInteger(opts.maxDeclinesPerMinute) && opts.maxDeclinesPerMinute >= 1 && opts.maxDeclinesPerMinute <= 1000
         ? opts.maxDeclinesPerMinute
@@ -2096,6 +2731,7 @@ class MakerExecutor extends EventEmitter {
     if (!Number.isSafeInteger(this.maxConcurrentSwaps) || this.maxConcurrentSwaps < 1 || this.maxConcurrentSwaps > 64) {
       throw new ExecutorStateError("INVALID_CONFIG", "maxConcurrentSwaps must be an integer in 1..64");
     }
+    if (this.remoteNoid) this.maxConcurrentSwaps = 1;
 
     this.maxOpenQuotes =
       lim.maxOpenQuotes === undefined ? ob.DEFAULT_MAX_OPEN_PER_PUBKEY : lim.maxOpenQuotes;
@@ -2137,10 +2773,43 @@ class MakerExecutor extends EventEmitter {
     this.addresses = isPlainObject(opts.addresses) ? { ...opts.addresses } : {};
     this.relay = opts.relay || null;
     this.adapters = opts.adapters || {};
+    const adapterFeeCfg = isPlainObject(this.adapters && this.adapters.ethFeeConfig) ? this.adapters.ethFeeConfig : {};
+    const adapterGasCfg = isPlainObject(this.adapters && this.adapters.ethGasReserveConfig) ? this.adapters.ethGasReserveConfig : {};
+    this.ethBaseFeeCapGwei =
+      opts.ethMaxFeeGwei !== undefined && opts.ethMaxFeeGwei !== null
+        ? String(opts.ethMaxFeeGwei)
+        : opts.ethGasPriceGwei !== undefined && opts.ethGasPriceGwei !== null
+          ? String(opts.ethGasPriceGwei)
+          : typeof adapterFeeCfg.baseCapGwei === "string"
+            ? adapterFeeCfg.baseCapGwei
+            : null;
+    this.ethFeeCeilingFactor =
+      Number.isSafeInteger(opts.ethFeeCeilingFactor) && opts.ethFeeCeilingFactor >= 1
+        ? opts.ethFeeCeilingFactor
+        : Number.isSafeInteger(adapterFeeCfg.ceilingFactor) && adapterFeeCfg.ceilingFactor >= 1
+          ? adapterFeeCfg.ceilingFactor
+          : DEFAULT_GAS_RESERVE_CEILING_FACTOR;
+    // H2: Worst-case replacement fee factor used for EVM gas-reserve budgeting (aligned with ethFeeCeilingFactor; default 3x).
+    this.ethGasReserveCeilingFactor =
+      Number.isSafeInteger(opts.ethFeeCeilingFactor) && opts.ethFeeCeilingFactor >= 1
+        ? opts.ethFeeCeilingFactor
+        : Number.isSafeInteger(adapterGasCfg.gasReserveCeilingFactor) && adapterGasCfg.gasReserveCeilingFactor >= 1
+          ? adapterGasCfg.gasReserveCeilingFactor
+          : this.ethFeeCeilingFactor;
+    this.ethExplicitMinGasReserveWei =
+      opts.ethMinGasReserveWei !== undefined && opts.ethMinGasReserveWei !== null
+        ? parsePositiveBigInt(opts.ethMinGasReserveWei, "ethMinGasReserveWei")
+        : typeof adapterGasCfg.ethMinGasReserveWei === "string" && POSITIVE_INT_RE.test(adapterGasCfg.ethMinGasReserveWei)
+          ? BigInt(adapterGasCfg.ethMinGasReserveWei)
+          : null;
+    this._stopDrainTimeoutMs =
+      Number.isSafeInteger(opts.stopDrainTimeoutMs) && opts.stopDrainTimeoutMs >= 10 && opts.stopDrainTimeoutMs <= 60_000
+        ? opts.stopDrainTimeoutMs
+        : DEFAULT_STOP_DRAIN_TIMEOUT_MS;
     this.supportedChains = Array.isArray(this.adapters && this.adapters.supportedChains)
       ? new Set(this.adapters.supportedChains)
       : this.adapters && this.adapters.realCli === true
-        ? new Set(["eth"])
+        ? new Set(["eth", "base", "arbitrum"])
         : null;
     this.ethVerify = typeof opts.ethVerify === "function" ? opts.ethVerify : null;
 
@@ -2159,6 +2828,11 @@ class MakerExecutor extends EventEmitter {
     this._declinesByQuote = new Map();
     this._recentDeclineTimes = [];
     this._inFlightWraps = 0;
+    this._inFlightWrapPromises = new Set();
+    this._pendingReleases = new Set();
+    this._wrapDropsInWindow = false;
+    this._wrapResubTimer = null;
+    this._stopping = false;
     this.lastQuoteGeneratedAt = null;
     this._lastVaultStatus = null;
     this._wrapSub = null;
@@ -2178,6 +2852,13 @@ class MakerExecutor extends EventEmitter {
     // N-4: transient read problems (node unreachable, queued vault lock) are tracked here, never in the permanent breaker.
     this.degraded = null;
     this._transientReadErrors = 0;
+    // F5: key -> { since, reason } while a node lags (not persisted: a restart starts the 30 minutes again). Keys: "engine:noid" (the
+    // engine's Parano1d reads: the vault sync, fund-htlc, a tick), "engine:evm:<chain>" (a swap's Ethereum, Base or Arbitrum node),
+    // "producer:noid" and "producer:evm" (the price engine paused itself on that node).
+    this._nodeLags = new Map();
+    // F5: during one settlement cycle, the lag keys seen and the keys read cleanly; a key is cleared at the end of the cycle only if it was
+    // read cleanly and not seen lagging in that same cycle (so the order of reads within a cycle never restarts a clock).
+    this._lagCycle = null;
 
     // Serialized ETH nonce queue (prevents concurrent nonce collisions from a shared hot wallet).
     this._ethTxTail = Promise.resolve();
@@ -2229,12 +2910,57 @@ class MakerExecutor extends EventEmitter {
   }
 
   /** N-4: note a transient read failure; never touches `consecutiveSettlementErrors`. */
-  _noteDegraded(subsystem, err, now) {
+  _noteDegraded(subsystem, err, now, chain = null) {
     this._transientReadErrors += 1;
-    const reason = ob.sanitizeDisplayText(redactUrls(err && err.message ? err.message : String(err)), 200);
+    const reason = ob.sanitizeDisplayText(redactPaths(redactUrls(err && err.message ? err.message : String(err))), 200);
     const first = this.degraded === null;
     this.degraded = { subsystem, since: first ? now : this.degraded.since, last_at: now, reason, count: this._transientReadErrors };
     if (first) this.emit("degraded", { subsystem, reason });
+    if (isNodeLagError(err)) this._noteNodeLag(this._engineLagKey(reason, chain), reason, now);
+  }
+
+  /** F5: the engine's lag key for a message: "engine:noid", or "engine:evm:<chain>" (the swap's chain; Ethereum when unknown). */
+  _engineLagKey(text, chain) {
+    if (lagKindOf(text) === "noid") return "engine:noid";
+    return `engine:evm:${isEvmChain(chain) ? chain : "eth"}`;
+  }
+
+  /** F5: a node lags (see NODE_LAG_RE). The first sighting per key starts the clock; later ones keep it. */
+  _noteNodeLag(key, reason, now) {
+    const prev = this._nodeLags.get(key);
+    this._nodeLags.set(key, { since: prev ? prev.since : now, reason: String(reason || "").slice(0, 200) });
+    if (this._lagCycle) this._lagCycle.noted.add(key);
+  }
+
+  /** F5: a fresh block was seen on the node behind `key` (a clean sync, a clean tick, a healthy producer snapshot): its lag is over. */
+  _clearNodeLag(key) {
+    if (this._nodeLags.delete(key) && this._nodeLags.size === 0) this.emit("node-lag-cleared", {});
+  }
+
+  /** F5: a clean read of the node behind `key`. Inside a settlement cycle it clears at the cycle's end, unless the cycle saw it lag. */
+  _cleanNodeRead(key) {
+    if (this._lagCycle) this._lagCycle.clean.add(key);
+    else this._clearNodeLag(key);
+  }
+
+  /** F5: the oldest lag still going on, else null: `{ since, reason, kind: "noid" | "evm", chain }` (chain: "eth", "base", "arbitrum" or null). */
+  nodeLag() {
+    let out = null;
+    for (const [key, v] of this._nodeLags) {
+      if (out && v.since >= out.since) continue;
+      const parts = key.split(":");
+      out = { since: v.since, reason: v.reason, kind: parts[1] === "evm" ? "evm" : "noid", chain: parts[1] === "evm" && parts[2] ? parts[2] : null };
+    }
+    return out;
+  }
+
+  /** F5: a lag that has lasted `nodeLagHaltS` without a break is no longer a gap between blocks: stop, and let the person look. */
+  async _haltOnPersistentLagUnlocked(ts) {
+    const lag = this.nodeLag();
+    if (!lag || this.state.halted === true || ts - lag.since < this.nodeLagHaltS) return false;
+    this._nodeLags.clear();
+    await this._haltUnlocked("NODE_LAG_PERSISTENT", ts, [lag.reason]);
+    return true;
   }
 
   _clearDegraded(subsystem) {
@@ -2258,7 +2984,9 @@ class MakerExecutor extends EventEmitter {
         phase: s.phase,
         chain: s.chain,
         parked: s.operator_attention_parked === true,
-        reason: s.operator_attention_reason || null,
+        reason: s.operator_attention_reason
+          ? ob.sanitizeDisplayText(redactPaths(redactUrls(String(s.operator_attention_reason))), 380)
+          : null,
         since: s.operator_attention_at || null,
       }));
   }
@@ -2271,15 +2999,28 @@ class MakerExecutor extends EventEmitter {
     const wasFlagged = swap.needs_operator_attention === true;
     swap.needs_operator_attention = true;
     if (park) swap.operator_attention_parked = true;
-    swap.operator_attention_reason = ob.sanitizeDisplayText(`${code}: ${message}`, 380);
+    // M8: Scrub URLs and filesystem paths before storing in state or emitting to IPC/UI.
+    const scrubbedMsg = redactPaths(redactUrls(String(message || "")));
+    swap.operator_attention_reason = ob.sanitizeDisplayText(`${code}: ${scrubbedMsg}`, 380);
     if (!wasFlagged) swap.operator_attention_at = now;
     const last = Number.isSafeInteger(swap.operator_attention_alerted_at) ? swap.operator_attention_alerted_at : null;
     if (last === null || now - last >= OPERATOR_ATTENTION_REALERT_S) {
       swap.operator_attention_alerted_at = now;
-      const alert = { code, swap_id: swap.swap_id, chain: swap.chain, phase: swap.phase, message: swap.operator_attention_reason };
+      const alert = {
+        code,
+        swap_id: swap.swap_id,
+        chain: swap.chain,
+        phase: swap.phase,
+        reason: swap.operator_attention_reason,
+        message: swap.operator_attention_reason,
+      };
       this.emit("alert", alert);
       // Loud by construction: also an `error` event when anybody listens, so a headless daemon prints it on stderr.
-      if (this.listenerCount("error") > 0) this.emit("error", new Error(`ALERT ${code} swap ${swap.swap_id.slice(0, 12)}: ${message}`));
+      if (this.listenerCount("error") > 0) {
+        const err = new Error(`ALERT ${code} swap ${swap.swap_id.slice(0, 12)}: ${scrubbedMsg}`);
+        err.code = code;
+        this.emit("error", err);
+      }
     }
     swap.updated_at = now;
     this._persistState(now);
@@ -2290,15 +3031,21 @@ class MakerExecutor extends EventEmitter {
     const last = Number.isSafeInteger(swap.operator_attention_alerted_at) ? swap.operator_attention_alerted_at : 0;
     if (now - last < OPERATOR_ATTENTION_REALERT_S) return;
     swap.operator_attention_alerted_at = now;
+    const reason = swap.operator_attention_reason
+      ? ob.sanitizeDisplayText(redactPaths(redactUrls(String(swap.operator_attention_reason))), 380)
+      : "needs an operator";
     this.emit("alert", {
       code: "ATTENTION_REMINDER",
       swap_id: swap.swap_id,
       chain: swap.chain,
       phase: swap.phase,
-      message: swap.operator_attention_reason || "needs an operator",
+      reason,
+      message: reason,
     });
     if (this.listenerCount("error") > 0) {
-      this.emit("error", new Error(`ALERT swap ${swap.swap_id.slice(0, 12)} still needs an operator: ${swap.operator_attention_reason || ""}`));
+      const err = new Error(`ALERT swap ${swap.swap_id.slice(0, 12)} still needs an operator: ${reason}`);
+      err.code = "ATTENTION_REMINDER";
+      this.emit("error", err);
     }
     this._persistState(now);
   }
@@ -2415,7 +3162,7 @@ class MakerExecutor extends EventEmitter {
       makerNoid: orderObj.maker_noid,
       makerCounterAddr: orderObj.maker_quote_addr,
       // When ethVerify is null/undefined, handover-v2 uses its built-in canonical defaultEthVerify.
-      ethVerify: orderObj.chain === "eth" && this.ethVerify ? this.ethVerify : undefined,
+      ethVerify: isEvmChain(orderObj.chain) && this.ethVerify ? this.ethVerify : undefined,
       allowProduction: this.allowProduction,
       pinnedPrograms: this.pinnedPrograms,
       hcLeadMax: isAlice ? undefined : this.hcLeadMax,
@@ -2446,6 +3193,16 @@ class MakerExecutor extends EventEmitter {
           "MISSING_ADAPTER",
           `live mode requires adapters: ${missing.join(", ")}`,
         );
+      }
+      if (this.vaultPath && this.preset === "miner-auto-sell") {
+        const vk = readVaultRecoveryKeyIfPresent(this.vaultPath);
+        const makerNoid = (this.addresses && (this.addresses.makerNoid || this.addresses.noid)) || null;
+        if (vk && makerNoid && makerNoid !== vk.recoveryKey) {
+          throw new ExecutorStateError(
+            "VAULT_RECOVERY_MISMATCH",
+            `makerNoid (${makerNoid}) does not match vault cold recovery_key (${vk.recoveryKey})`,
+          );
+        }
       }
     }
 
@@ -2492,16 +3249,30 @@ class MakerExecutor extends EventEmitter {
       // [C-5] In live mode with a vault configured, sync mm-vault on startup. N-4: a failure here must NOT abort restart
       // recovery (an unreachable node would otherwise keep the daemon from ever resuming its in-flight swaps): the
       // executor starts DEGRADED (no new funding until a sync succeeds) and the first tick retries the sync.
+      let startupSyncRes = null;
       if (this.live && this.vaultPath && typeof this.adapters.mmVaultSync === "function") {
         try {
-          this._lastVaultStatus = await this._vaultCall("mmVaultSync", { vaultPath: this.vaultPath });
+          startupSyncRes = await this._vaultCall("mmVaultSync", { vaultPath: this.vaultPath });
+          this._lastVaultStatus = startupSyncRes;
           this._lastVaultSyncAt = ts;
         } catch (e) {
           this._lastVaultStatus = null;
           this._lastVaultSyncAt = null;
           this._noteDegraded("vault_sync_startup", e, ts);
           if (this.listenerCount("error") > 0) {
-            this.emit("error", new Error(`startup mm-vault sync failed; starting degraded: ${redactUrls(e && e.message ? e.message : "sync failed")}`));
+            this.emit("error", new Error(`startup mm-vault sync failed; starting degraded: ${redactPaths(redactUrls(e && e.message ? e.message : "sync failed"))}`));
+          }
+        }
+      }
+
+      // [E3] Release reservations whose swaps finished while the executor was down (a failed release is retried at the next start;
+      // until then the ledger counts the swap, which only ever errs on the safe side).
+      if (this.requireReservation) {
+        try {
+          await this.reconcileReservations();
+        } catch (e) {
+          if (this.listenerCount("error") > 0) {
+            this.emit("error", new Error(`reservation reconcile failed: ${redactPaths(redactUrls(e && e.message ? e.message : "failed"))}`));
           }
         }
       }
@@ -2529,20 +3300,39 @@ class MakerExecutor extends EventEmitter {
       }
 
       this.recoveryPending = this.hasActivePreRestartSwaps();
+      this._stopping = false;
+      this._wrapDropsInWindow = false;
       this.started = true;
+      if (startupSyncRes) {
+        this._reconcileExpiredFundingFromSync(this.vaultPath, startupSyncRes, ts);
+        this._reconcileConfirmedFundingFromSync(this.vaultPath, startupSyncRes, ts);
+      }
       this._persistState(ts);
 
       // Subscribe to incoming NIP-59 giftwraps when live and relay pool supports subscribe().
       if (this.live && this.relay && typeof this.relay.subscribe === "function" && this.makerPub) {
-        const since = Math.max(0, ts - giftwrap.TWO_DAYS - 3600);
-        this._wrapSub = this.relay.subscribe([{ kinds: [note.KINDS.WRAP], "#p": [this.makerPub], since }]);
+        this._subscribeWraps(ts);
         if (typeof this.relay.on === "function") {
           this._relayEventHandler = (ev) => {
+            if (this._stopping || !this.started) return;
             if (!ev || ev.kind !== note.KINDS.WRAP) return;
-            // [H-4] Bounded in-flight wrap concurrency cap prevents event-burst starvation.
-            if (this._inFlightWraps >= this.maxInFlightWraps) return;
+            const nowTs = this.now();
+            // [H-4 / P1-5 / M4] Bounded in-flight wrap cap and per-minute wrap budget:
+            // dropped wraps are forgotten from relay dedup and re-fetched via sub cycle once the window/in-flight clears.
+            const overInFlight = this._inFlightWraps >= this.maxInFlightWraps;
+            const overBudget = overInFlight ? false : !this._takeWrapBudget(nowTs);
+            if (overInFlight || overBudget) {
+              if (this.relay && typeof this.relay.forget === "function" && typeof ev.id === "string") {
+                this.relay.forget(ev.id);
+              }
+              this._wrapDropsInWindow = true;
+              this._scheduleWrapResub(nowTs);
+              return;
+            }
             this._inFlightWraps += 1;
-            this.handleGiftwrap(ev, this.now())
+            let p;
+            p = Promise.resolve()
+              .then(() => this.handleGiftwrap(ev, nowTs))
               .catch((err) => {
                 // [C-1] NEVER count untrusted-input / validation errors from giftwraps toward
                 // consecutiveSettlementErrors (prevents remote 3-take halt DoS).
@@ -2550,7 +3340,12 @@ class MakerExecutor extends EventEmitter {
               })
               .finally(() => {
                 this._inFlightWraps = Math.max(0, this._inFlightWraps - 1);
+                this._inFlightWrapPromises.delete(p);
+                if (this._wrapDropsInWindow && !this._stopping) {
+                  this._cycleWrapSubIfDropped(this.now());
+                }
               });
+            this._inFlightWrapPromises.add(p);
           };
           this.relay.on("event", this._relayEventHandler);
         }
@@ -2567,6 +3362,138 @@ class MakerExecutor extends EventEmitter {
     }
   }
 
+  _subscribeWraps(ts) {
+    if (!this.live || !this.relay || typeof this.relay.subscribe !== "function" || !this.makerPub) return null;
+    if (this._stopping) return null;
+    const since = Math.max(0, ts - giftwrap.TWO_DAYS - 3600);
+    this._wrapSub = this.relay.subscribe([{ kinds: [note.KINDS.WRAP], "#p": [this.makerPub], since }]);
+    return this._wrapSub;
+  }
+
+  _clearWrapResubTimer() {
+    if (this._wrapResubTimer) {
+      clearTimeout(this._wrapResubTimer);
+      this._wrapResubTimer = null;
+    }
+  }
+
+  _scheduleWrapResub(nowTs) {
+    if (this._wrapResubTimer || this._stopping) return;
+    const w = this._wrapWindow;
+    const elapsedS = Number.isSafeInteger(nowTs) && Number.isSafeInteger(w.start) ? Math.max(0, nowTs - w.start) : 0;
+    const delayMs = Math.max(1000, (60 - Math.min(59, elapsedS)) * 1000);
+    this._wrapResubTimer = setTimeout(() => {
+      this._wrapResubTimer = null;
+      this._cycleWrapSubIfDropped(this.now());
+    }, delayMs);
+    if (this._wrapResubTimer && typeof this._wrapResubTimer.unref === "function") {
+      this._wrapResubTimer.unref();
+    }
+  }
+
+  /** M4: mirror TakerV2Manager P2-5 — cycle `_wrapSub` once drops happened and window/concurrency have cleared. */
+  _cycleWrapSubIfDropped(ts) {
+    if (!this._wrapDropsInWindow || this._stopping || !this.started || !this.live) return false;
+    if (this._inFlightWraps >= this.maxInFlightWraps) return false;
+    const w = this._wrapWindow;
+    const windowReset = !Number.isSafeInteger(ts) || ts - w.start >= 60 || ts < w.start;
+    if (!windowReset && w.count >= this.maxWrapsPerMinute) return false;
+    if (!this.relay || typeof this.relay.subscribe !== "function" || !this.makerPub) return false;
+    this._wrapDropsInWindow = false;
+    this._clearWrapResubTimer();
+    if (this._wrapSub && typeof this._wrapSub.close === "function") {
+      try {
+        this._wrapSub.close();
+      } catch {
+        /* ignore */
+      }
+      this._wrapSub = null;
+    }
+    this._subscribeWraps(ts);
+    return true;
+  }
+
+  /** M6: drain all in-flight giftwraps, pending releases, per-swap queues, vault calls, and cycle locks with a bounded safety timeout. */
+  async _drainInFlightOnStop() {
+    const deadline = Date.now() + this._stopDrainTimeoutMs;
+    const isSettledNow = async (p) => {
+      if (!p) return true;
+      let done = false;
+      await Promise.race([
+        p.then(
+          () => {
+            done = true;
+          },
+          () => {
+            done = true;
+          },
+        ),
+        Promise.resolve(),
+      ]);
+      return done;
+    };
+    for (let round = 0; round < 4; round++) {
+      const cycleTail = this._cycleTail;
+      const pending = [
+        ...this._inFlightWrapPromises,
+        ...this._pendingReleases,
+        ...this._swapTails.values(),
+        this._vaultTail,
+        cycleTail,
+      ].filter(Boolean);
+      if (pending.length === 0) return { timedOut: false, cycleTimedOut: false };
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        const cycleDone = await isSettledNow(cycleTail);
+        return { timedOut: true, cycleTimedOut: !cycleDone };
+      }
+      let allDone = false;
+      let cycleDone = !cycleTail;
+      if (cycleTail) {
+        cycleTail.then(
+          () => {
+            cycleDone = true;
+          },
+          () => {
+            cycleDone = true;
+          },
+        );
+      }
+      let timer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(pending).then(() => {
+            allDone = true;
+          }),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, remainingMs);
+            if (timer && typeof timer.unref === "function") timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!allDone) {
+        return { timedOut: true, cycleTimedOut: !cycleDone };
+      }
+      if (
+        this._inFlightWrapPromises.size === 0 &&
+        this._pendingReleases.size === 0 &&
+        this._swapTails.size === 0 &&
+        this._cycleTail === cycleTail
+      ) {
+        return { timedOut: false, cycleTimedOut: false };
+      }
+    }
+    const finalCycleDone = await isSettledNow(this._cycleTail);
+    const stillPending =
+      this._inFlightWrapPromises.size > 0 ||
+      this._pendingReleases.size > 0 ||
+      this._swapTails.size > 0 ||
+      !finalCycleDone;
+    return { timedOut: stillPending, cycleTimedOut: !finalCycleDone };
+  }
+
   async stop({ withdrawQuotes = false, at } = {}) {
     if (!this.started) {
       if (this._secretBuf) {
@@ -2576,29 +3503,55 @@ class MakerExecutor extends EventEmitter {
       return;
     }
     const ts = this.now(at);
+    // [M6] Stop accepting new wraps, close subscription, detach relay handler, and clear timers BEFORE draining.
+    this._stopping = true;
+    this._clearWrapResubTimer();
+    if (this._wrapSub && typeof this._wrapSub.close === "function") {
+      try {
+        this._wrapSub.close();
+      } catch {
+        /* ignore */
+      }
+      this._wrapSub = null;
+    }
+    if (this._relayEventHandler && this.relay && typeof this.relay.off === "function") {
+      try {
+        this.relay.off("event", this._relayEventHandler);
+      } catch {
+        /* ignore */
+      }
+      this._relayEventHandler = null;
+    }
     try {
+      const drain = await this._drainInFlightOnStop();
       if (withdrawQuotes && this.live) {
-        await this.withdrawAllQuotes(ts, "shutdown");
+        // [M6] Bound shutdown quote withdrawal so a wedged _cycleTail or hanging relay never deadlocks stop() before finally zeroes _secretBuf / releases _lock.
+        const withdrawTimeoutMs = Math.min(this._stopDrainTimeoutMs, 3_000);
+        let withdrawTimer = null;
+        try {
+          const withdrawWork = drain.cycleTimedOut
+            ? this._secretBuf
+              ? this._withdrawAllQuotesUnlocked(ts, "shutdown")
+              : Promise.resolve([])
+            : this.withdrawAllQuotes(ts, "shutdown");
+          withdrawWork.catch(() => {});
+          await Promise.race([
+            withdrawWork,
+            new Promise((resolve) => {
+              withdrawTimer = setTimeout(resolve, withdrawTimeoutMs);
+              if (withdrawTimer && typeof withdrawTimer.unref === "function") withdrawTimer.unref();
+            }),
+          ]);
+        } finally {
+          if (withdrawTimer) clearTimeout(withdrawTimer);
+        }
       } else if (this.state && this.live) {
         this._persistState(ts);
       }
+      if (!drain.timedOut) {
+        await this._drainInFlightOnStop();
+      }
     } finally {
-      if (this._wrapSub && typeof this._wrapSub.close === "function") {
-        try {
-          this._wrapSub.close();
-        } catch {
-          /* ignore */
-        }
-        this._wrapSub = null;
-      }
-      if (this._relayEventHandler && this.relay && typeof this.relay.off === "function") {
-        try {
-          this.relay.off("event", this._relayEventHandler);
-        } catch {
-          /* ignore */
-        }
-        this._relayEventHandler = null;
-      }
       if (this._secretBuf) {
         this._secretBuf.fill(0);
         this._secretBuf = null;
@@ -2608,6 +3561,7 @@ class MakerExecutor extends EventEmitter {
         this._lock = null;
       }
       this.started = false;
+      this._stopping = false;
     }
   }
 
@@ -2622,7 +3576,9 @@ class MakerExecutor extends EventEmitter {
       preset: this.preset,
       makerPub: this.makerPub,
       halted: this.state ? this.state.halted : false,
-      haltReasons: this.state ? [...this.state.haltReasons] : [],
+      haltReasons: this.state
+        ? this.state.haltReasons.map((r) => ob.sanitizeDisplayText(redactPaths(redactUrls(String(r))), 200))
+        : [],
       recoveryPending: this.recoveryPending,
       activeSwaps: this.activeSwapCount(),
       openQuotes,
@@ -2902,6 +3858,7 @@ class MakerExecutor extends EventEmitter {
       if (kind === "lock_counter") swap.counter_lock_recorded = true;
       swap.hashlock = normHashlock;
       swap.funding_refusal_count = 0;
+      swap.funding_last_refusal = null;
       swap.funding_retry_after = null;
       swap.funding_attempt_kind = null;
       swap.funding_attempt_at = null;
@@ -2983,6 +3940,227 @@ class MakerExecutor extends EventEmitter {
     this._persistState(ts);
   }
 
+  /**
+   * Safely release a swap's funding tombstones ONLY when `mm-vault sync` explicitly confirms
+   * `cleared_pending_kind === "fund_htlc"` and `cleared_pending_txid` matching the swap's exact
+   * `funded_txid` — either on the immediate `reconciled_action === "cleared_expired_pending_tx"`
+   * sync OR on a subsequent restart-durable idle sync (`busy_pending_tx === false`) surfacing
+   * the persisted `last_cleared_pending_txid` (written by Rust strictly after 18-block dual-node
+   * expiry finality AND dual-node verification that the original vault UTXO is still unspent).
+   */
+  _reconcileExpiredFundingFromSync(vaultPath, syncRes, now) {
+    if (
+      this.live !== true ||
+      !this.state ||
+      !isPlainObject(this.state.activeSwaps) ||
+      !isPlainObject(syncRes) ||
+      syncRes.ok === false ||
+      syncRes.cleared_pending_kind !== "fund_htlc" ||
+      typeof syncRes.cleared_pending_txid !== "string" ||
+      !HEX64_RE.test(syncRes.cleared_pending_txid)
+    ) {
+      return [];
+    }
+    const isFreshClear = syncRes.reconciled_action === "cleared_expired_pending_tx";
+    const isPersistedIdleClear =
+      syncRes.busy_pending_tx === false &&
+      (syncRes.reconciled_action === undefined ||
+        syncRes.reconciled_action === null ||
+        syncRes.reconciled_action === "synced_live_balance");
+    if (!isFreshClear && !isPersistedIdleClear) {
+      return [];
+    }
+    const targetVault = vaultPath || this.vaultPath || null;
+    if (!targetVault) return [];
+    const clearedTxid = syncRes.cleared_pending_txid.toLowerCase();
+    const ts = this.now(now);
+    const released = [];
+
+    for (const swapId of Object.keys(this.state.activeSwaps).sort()) {
+      const swap = this.state.activeSwaps[swapId];
+      if (!swap || swap.terminal_phase !== null) continue;
+      if (swap.role !== "alice" || swap.side !== "sell-noid") continue;
+      if (swap.phase !== "created") continue;
+      if (swap.counter_lock_recorded || swap.funding_quarantined || this._inFlightFunding.has(swap.swap_id)) continue;
+      if (typeof swap.funded_txid !== "string" || !HEX64_RE.test(swap.funded_txid)) continue;
+      if (swap.funded_txid.toLowerCase() !== clearedTxid) continue;
+      const swapVault = swap.vault_path || this.vaultPath || null;
+      if (swapVault !== targetVault) continue;
+
+      // Fail-closed double-fund invariant: if a fundedSwapIds tombstone exists, its recorded txid MUST match clearedTxid.
+      const hasSwapTomb = Object.prototype.hasOwnProperty.call(this.state.fundedSwapIds, swap.swap_id);
+      const swapTomb = hasSwapTomb ? this.state.fundedSwapIds[swap.swap_id] : null;
+      if (
+        hasSwapTomb &&
+        (!swapTomb || typeof swapTomb.txid !== "string" || swapTomb.txid.toLowerCase() !== clearedTxid)
+      ) {
+        continue;
+      }
+
+      const prevRetries = Number.isSafeInteger(swap.funding_expired_retries) ? swap.funding_expired_retries : 0;
+      if (prevRetries >= MAX_EXPIRED_FUNDING_RETRIES) {
+        this._flagOperatorAttention(
+          swap,
+          "FUNDING_EXPIRED",
+          `funding tx ${clearedTxid.slice(0, 16)} expired on chain after ${prevRetries} retries; inspect the vault and swap`,
+          ts,
+        );
+        continue;
+      }
+
+      let normHashlock = null;
+      const rawHl = swap.hashlock || (swapTomb && swapTomb.hashlock) || null;
+      if (rawHl) {
+        try {
+          normHashlock = normalizeHashlock(rawHl);
+        } catch {
+          normHashlock = null;
+        }
+      }
+
+      if (hasSwapTomb && swapTomb && typeof swapTomb.txid === "string" && swapTomb.txid.toLowerCase() === clearedTxid) {
+        delete this.state.fundedSwapIds[swap.swap_id];
+      }
+      if (normHashlock && Object.prototype.hasOwnProperty.call(this.state.fundedHashlocks, normHashlock)) {
+        const hlTomb = this.state.fundedHashlocks[normHashlock];
+        if (
+          hlTomb &&
+          hlTomb.swap_id === swap.swap_id &&
+          typeof hlTomb.txid === "string" &&
+          hlTomb.txid.toLowerCase() === clearedTxid
+        ) {
+          delete this.state.fundedHashlocks[normHashlock];
+        }
+      }
+      // outflowLedger.entries tracks one entry per swap_id (no txid column); remove only this proven-expired swap's entry
+      // so the retry's rolling-cap check does not double-count the same swap.
+      if (this.state.outflowLedger && Array.isArray(this.state.outflowLedger.entries)) {
+        this.state.outflowLedger.entries = this.state.outflowLedger.entries.filter((e) => e.swap_id !== swap.swap_id);
+      }
+
+      swap.funded_txid = null;
+      swap.funding_intent_recorded = false;
+      swap.funding_attempt_kind = null;
+      swap.funding_attempt_at = null;
+      swap.funding_pending_reconciliation = false;
+      swap.funding_refusal_count = 0;
+      swap.funding_retry_after = null;
+      swap.held_intent_last_attempt_at = null;
+      swap.funding_expired_retries = prevRetries + 1;
+      swap.funding_last_expired_txid = clearedTxid;
+      swap.updated_at = ts;
+
+      this._persistState(ts);
+      this.emit("funding-expired-retry", {
+        swap_id: swap.swap_id,
+        expired_txid: clearedTxid,
+        retries: swap.funding_expired_retries,
+      });
+      released.push(swap.swap_id);
+    }
+    return released;
+  }
+
+  /**
+   * M3: Reconcile confirmed NOID funding when `mm-vault sync` reports `confirmed_fund_htlc`
+   * (e.g. after a crash or `maybe_sent` + 18-block finality cleared `pending_tx` before `retryPending` ran).
+   */
+  _reconcileConfirmedFundingFromSync(vaultPath, syncRes, now) {
+    if (
+      this.live !== true ||
+      !this.state ||
+      !isPlainObject(this.state.activeSwaps) ||
+      !isPlainObject(syncRes) ||
+      syncRes.ok === false
+    ) {
+      return [];
+    }
+    const confirmedObj = isPlainObject(syncRes.confirmed_fund_htlc) ? syncRes.confirmed_fund_htlc : null;
+    const confirmedStr =
+      typeof syncRes.confirmed_fund_htlc === "string" && syncRes.confirmed_fund_htlc.trim().length > 0
+        ? syncRes.confirmed_fund_htlc.trim()
+        : null;
+    const isConfirmed =
+      syncRes.reconciled_action === "confirmed_fund_htlc" || Boolean(confirmedObj) || Boolean(confirmedStr);
+    if (!isConfirmed) return [];
+
+    const targetVault = vaultPath || this.vaultPath || null;
+    if (!targetVault) return [];
+
+    const rawTxid =
+      (typeof syncRes.confirmed_txid === "string" && syncRes.confirmed_txid.trim()) ||
+      confirmedStr ||
+      (confirmedObj && (confirmedObj.txid || confirmedObj.tx_id || confirmedObj.funding_txid)) ||
+      syncRes.confirmed_pending_txid ||
+      syncRes.txid ||
+      null;
+    const txid = typeof rawTxid === "string" && rawTxid.trim().length > 0 ? rawTxid.trim() : "confirmed-via-chain";
+
+    const payoutRecipient =
+      (typeof syncRes.confirmed_payout_recipient === "string" && syncRes.confirmed_payout_recipient.trim()) ||
+      (confirmedObj && typeof confirmedObj.payout_recipient === "string" && confirmedObj.payout_recipient.trim()) ||
+      (typeof syncRes.payout_recipient === "string" && syncRes.payout_recipient.trim()) ||
+      null;
+    const rawPayoutMicro =
+      syncRes.confirmed_payout_micronoid ??
+      (confirmedObj && confirmedObj.payout_micronoid !== undefined ? confirmedObj.payout_micronoid : undefined) ??
+      syncRes.payout_micronoid ??
+      null;
+    let payoutMicro = null;
+    if (rawPayoutMicro !== null && rawPayoutMicro !== undefined && NONNEG_INT_RE.test(String(rawPayoutMicro))) {
+      payoutMicro = BigInt(String(rawPayoutMicro));
+    }
+
+    const candidates = [];
+    for (const swapId of Object.keys(this.state.activeSwaps).sort()) {
+      const swap = this.state.activeSwaps[swapId];
+      if (!swap || swap.terminal_phase !== null) continue;
+      if (swap.role !== "alice" || swap.side !== "sell-noid") continue;
+      if (swap.funded_txid || swap.funding_quarantined || this._inFlightFunding.has(swap.swap_id)) continue;
+      if (
+        swap.funding_attempt_kind !== "fund_htlc" &&
+        swap.funding_pending_reconciliation !== true &&
+        swap.funding_intent_recorded !== true
+      ) {
+        continue;
+      }
+      const swapVault = swap.vault_path || this.vaultPath || null;
+      if (swapVault !== targetVault) continue;
+      if (payoutRecipient && swap.contract_root !== payoutRecipient) continue;
+      if (payoutMicro !== null) {
+        try {
+          if (BigInt(swap.fill_noid_micro) !== payoutMicro) continue;
+        } catch {
+          continue;
+        }
+      }
+      candidates.push(swap);
+    }
+
+    // Fail-closed: a single vault confirmed_fund_htlc event corresponds to exactly one pending_tx on this shard.
+    if (candidates.length !== 1) return [];
+
+    const ts = this.now(now);
+    const reconciled = [];
+    for (const swap of candidates) {
+      const hv = this._handovers.get(swap.swap_id) || null;
+      const hashlock = this._resolveSwapHashlock(swap, hv, null);
+      if (!hashlock) continue;
+      this._commitFunding(swap.swap_id, hashlock, "fund_htlc", ts, { txid });
+      this._recordFundingTxid(swap.swap_id, hashlock, "fund_htlc", txid, ts);
+      swap.funding_attempt_kind = null;
+      swap.funding_attempt_at = null;
+      swap.funding_intent_recorded = true;
+      swap.funding_pending_reconciliation = false;
+      swap.updated_at = ts;
+      this._markNothingFundedFalse(swap.swap_id, ts);
+      this._persistState(ts);
+      this.emit("funding-reconciled", { swap_id: swap.swap_id, txid, source: "vault_sync" });
+      reconciled.push(swap.swap_id);
+    }
+    return reconciled;
+  }
+
   // ------------------------------------------------------------------ Halt & Withdraw All
 
   async _recordErrorAndCheckBreaker(subsystem, reason, now) {
@@ -3009,7 +4187,7 @@ class MakerExecutor extends EventEmitter {
     this.state.halted = true;
     const all = [reason, ...(Array.isArray(extraReasons) ? extraReasons : [])]
       .filter((r) => typeof r === "string" && r.length > 0)
-      .map((r) => ob.sanitizeDisplayText(redactUrls(r), 200));
+      .map((r) => ob.sanitizeDisplayText(redactPaths(redactUrls(r)), 200));
     for (const r of all) {
       if (!this.state.haltReasons.includes(r)) {
         if (this.state.haltReasons.length >= MAX_HALT_REASONS) this.state.haltReasons.shift();
@@ -3035,6 +4213,47 @@ class MakerExecutor extends EventEmitter {
     return { halted: true, haltReasons: [...this.state.haltReasons], withdrawn };
   }
 
+  /**
+   * D2 (Sepolia soak): a transient upstream condition (the producer paused itself, its snapshot grew stale) withdraws every open quote
+   * like a halt but is NOT sticky: `this.waiting` says why, and the next healthy snapshot resumes offering with no click. Every poll while
+   * waiting retries the withdrawals until the relays accept them. Safety events (crossed quotes, simulated quotes, kill switch,
+   * settlement breakers) still halt.
+   */
+  async _waitResultUnlocked(code, ts, reasons, text) {
+    // L4: While halted, never downgrade to waiting=true with halted=false.
+    if (this.state.halted === true) {
+      const withdrawn = await this._withdrawAllQuotesUnlocked(ts, "executor_halted");
+      return {
+        ok: false,
+        code: "EXECUTOR_HALTED",
+        reason: "MakerExecutor is halted.",
+        halted: true,
+        withdrawn,
+        published: [],
+      };
+    }
+    const list = [...(Array.isArray(reasons) ? reasons : [])]
+      .filter((r) => typeof r === "string" && r.length > 0)
+      .slice(0, MAX_HALT_REASONS)
+      .map((r) => ob.sanitizeDisplayText(redactPaths(redactUrls(r)), 200));
+    // F5: the producer paused itself on a lagging node: the same clock as the engine's own lag
+    if (code === "PRODUCER_PAUSED") {
+      const lags = list.filter((r) => NODE_LAG_RE.test(r));
+      const lag = lags[0];
+      for (const kind of ["noid", "evm"]) {
+        const r = lags.find((x) => lagKindOf(x) === kind);
+        if (r) this._noteNodeLag(`producer:${kind}`, r, ts);
+        else this._clearNodeLag(`producer:${kind}`);
+      }
+      if (await this._haltOnPersistentLagUnlocked(ts)) return { ok: false, code: "NODE_LAG_PERSISTENT", reason: lag, halted: true, published: [] };
+    }
+    const since = this.waiting && this.waiting.code === code ? this.waiting.since : ts;
+    this.waiting = { code, reasons: list, since };
+    const withdrawn = await this._withdrawAllQuotesUnlocked(ts, "waiting");
+    this.emit("waiting", { code, reasons: list, since, withdrawn });
+    return { ok: false, code, reason: text, waiting: true, halted: false, withdrawn, published: [] };
+  }
+
   async halt(reason, at, extraReasons = []) {
     this._ensureStarted();
     const ts = this.now(at);
@@ -3050,6 +4269,7 @@ class MakerExecutor extends EventEmitter {
       this._logDryRun("would_withdraw", { quote_id: quoteId, order_d: entry.d, reason });
       return { quote_id: quoteId, order_d: entry.d, dryRun: true };
     }
+    if (!this._secretBuf) return null;
 
     this._inFlightWithdrawals.add(quoteId);
     try {
@@ -3133,7 +4353,7 @@ class MakerExecutor extends EventEmitter {
         } catch (e) {
           // Per-quote catch ensures one failed withdrawal never blocks withdrawing remaining quotes;
           // status remains non-closed so the next cycle retries withdrawal.
-          this.emit("withdraw-error", { quote_id: quoteId, reason: e ? e.message : "withdraw failed" });
+          this.emit("withdraw-error", { quote_id: quoteId, reason: redactPaths(redactUrls(e ? e.message : "withdraw failed")) });
         }
       }
     }
@@ -3154,7 +4374,9 @@ class MakerExecutor extends EventEmitter {
       this.addresses.quoteAddresses && this.addresses.quoteAddresses[`${q.chain}:${q.network}`];
     const byChain =
       this.addresses.quoteAddresses && this.addresses.quoteAddresses[q.chain];
-    const makerQuoteAddr = byChainNet || byChain || this.addresses[`${q.chain}Address`] || null;
+    // the maker's Ethereum key is one address on every EVM chain: a Base or Arbitrum quote is paid to it unless an address is set for that chain
+    const evmAddr = isEvmChain(q.chain) ? this.addresses.ethAddress || (this.addresses.quoteAddresses && this.addresses.quoteAddresses.eth) || null : null;
+    const makerQuoteAddr = byChainNet || byChain || this.addresses[`${q.chain}Address`] || evmAddr || null;
     const btcPubkey = q.btc_pubkey || this.addresses.btcPubkey || null;
     const btcAddress = q.btc_address || this.addresses.btcAddress || null;
     return { makerNoid, makerQuoteAddr, btcPubkey, btcAddress };
@@ -3175,6 +4397,7 @@ class MakerExecutor extends EventEmitter {
   }
 
   async _pollQuotesUnlocked(ts) {
+    this._cycleWrapSubIfDropped(ts);
     let readRes;
     try {
       if (this.readQuotesFn) {
@@ -3183,20 +4406,46 @@ class MakerExecutor extends EventEmitter {
       } else if (this.quotesFile) {
         readRes = obView.parseMakerQuotesFile(this.quotesFile, this.policyOpts);
       } else {
-        return { ok: false, code: "NO_QUOTES_SOURCE", reason: "No quotesFile or readQuotes source configured." };
+        return {
+          ok: false,
+          code: "NO_QUOTES_SOURCE",
+          reason: "No quotesFile or readQuotes source configured.",
+          ...(this.state.halted === true ? { halted: true } : {}),
+        };
       }
     } catch (e) {
       await this._recordErrorAndCheckBreaker("quotes", e ? e.message : "quote read failed", ts);
-      return { ok: false, code: "READ_ERROR", reason: e ? e.message : "quote read failed" };
+      return {
+        ok: false,
+        code: "READ_ERROR",
+        reason: e ? e.message : "quote read failed",
+        ...(this.state.halted === true ? { halted: true } : {}),
+      };
     }
 
     if (!readRes || !readRes.ok) {
       const reason = readRes ? readRes.reason : "failed to parse maker quotes";
       await this._recordErrorAndCheckBreaker("quotes", reason, ts);
-      return { ok: false, code: readRes ? readRes.code : "INVALID_QUOTES", reason };
+      return {
+        ok: false,
+        code: readRes ? readRes.code : "INVALID_QUOTES",
+        reason,
+        ...(this.state.halted === true ? { halted: true } : {}),
+      };
     }
 
     const doc = readRes.data;
+
+    // A producer that halted writes NO quotes and is labelled dry-run/simulated (swap-cli: `live_authorized` excludes a halted tick). That is
+    // the producer's own halt, with its own reasons, not simulated quotes: report it as SNAPSHOT_HALTED with those reasons (Sepolia soak:
+    // "Halted: SIMULATED_QUOTES_IN_LIVE" hid why). A snapshot that carries quotes while simulated still halts as SIMULATED_QUOTES_IN_LIVE.
+    if (this.live && doc.halted === true && Array.isArray(doc.quotes) && doc.quotes.length === 0) {
+      if (!producerReasonsSticky(doc.halt_reasons)) {
+        return this._waitResultUnlocked("PRODUCER_PAUSED", ts, doc.halt_reasons, "The quote producer paused itself; open quotes were withdrawn and offering resumes once it is healthy.");
+      }
+      const haltRes = await this._haltUnlocked("SNAPSHOT_HALTED", ts, doc.halt_reasons);
+      return { ok: false, code: "SNAPSHOT_HALTED", reason: "Upstream maker snapshot reported halted=true.", halted: true, withdrawn: haltRes.withdrawn, published: [] };
+    }
 
     // Live mode unconditionally halts & withdraws ALL open quotes on simulated / dry-run snapshots!
     if (this.live && (doc.simulated === true || doc.mode !== "live") && !this.allowSimulatedQuotesInLive) {
@@ -3212,6 +4461,11 @@ class MakerExecutor extends EventEmitter {
     }
 
     // Stale price feed or future skew -> immediate halt + withdraw ALL published quotes!
+    // A snapshot that only grew old means the producer stopped or is restarting: wait (offers withdrawn) for a fresh one (soak decision D2).
+    // A snapshot from the future is a clock problem: that still halts.
+    if (this.live && ts - doc.generated_at > this.maxQuoteAgeS && doc.generated_at <= ts + QUOTE_FUTURE_SKEW_S) {
+      return this._waitResultUnlocked("SNAPSHOT_STALE", ts, [`the newest quote snapshot is ${ts - doc.generated_at} s old`], "The quote snapshot is stale; open quotes were withdrawn and offering resumes once a fresh one arrives.");
+    }
     if (ts - doc.generated_at > this.maxQuoteAgeS || doc.generated_at > ts + QUOTE_FUTURE_SKEW_S) {
       const haltRes = await this._haltUnlocked("STALE_PRICE_FEED", ts);
       return {
@@ -3227,7 +4481,10 @@ class MakerExecutor extends EventEmitter {
     // [M-2] Track latest verified snapshot timestamp for stale-price sniping protection on takes.
     this.lastQuoteGeneratedAt = doc.generated_at;
 
-    // Upstream maker snapshot halted -> immediate halt + withdraw ALL published quotes!
+    // Upstream maker snapshot halted: its own transient pause waits (D2); a kill switch or a halt carrying quotes stays a halt.
+    if (this.live && doc.halted === true && (!Array.isArray(doc.quotes) || doc.quotes.length === 0) && !producerReasonsSticky(doc.halt_reasons)) {
+      return this._waitResultUnlocked("PRODUCER_PAUSED", ts, doc.halt_reasons, "The quote producer paused itself; open quotes were withdrawn and offering resumes once it is healthy.");
+    }
     if (doc.halted === true) {
       const haltRes = await this._haltUnlocked("SNAPSHOT_HALTED", ts, doc.halt_reasons);
       return {
@@ -3277,6 +4534,25 @@ class MakerExecutor extends EventEmitter {
       }
     }
 
+    // F5: the producer's snapshot is healthy, but the engine's own last read found a lagging node: no new offers until a fresh block
+    // lands (a clean sync on a later tick clears it); past NODE_LAG_HALT_S without a break, stop.
+    this._clearNodeLag("producer:noid");
+    this._clearNodeLag("producer:evm");
+    if (await this._haltOnPersistentLagUnlocked(ts)) {
+      return { ok: false, code: "NODE_LAG_PERSISTENT", reason: "A node has lagged for too long.", halted: true, withdrawn: [], published: [] };
+    }
+    const lag = this.state.halted === true ? null : this.nodeLag();
+    if (lag) {
+      return this._waitResultUnlocked("NODE_LAG", ts, [lag.reason], "A node's newest block is too old; offers resume once a fresh block lands.");
+    }
+
+    // A healthy snapshot ends a wait: offering resumes on this very poll.
+    if (this.waiting) {
+      const was = this.waiting;
+      this.waiting = null;
+      this.emit("resumed", { code: was.code, since: was.since, at: ts });
+    }
+
     // While halted, retry withdrawing any un-closed quotes until all relays accept closure.
     if (this.state.halted === true) {
       const withdrawn = await this._withdrawAllQuotesUnlocked(ts, "executor_halted");
@@ -3291,16 +4567,72 @@ class MakerExecutor extends EventEmitter {
     }
 
     const withdrawn = [];
-    // Process explicit withdrawals from snapshot.
+    const slotKeyOf = (q) =>
+      `${q.side}:${q.chain}:${q.network}:${String(q.asset || "").toUpperCase()}:${Number.isSafeInteger(q.tier_index) ? q.tier_index : 0}`;
+    const snapshotIds = new Set(doc.quotes.map((q) => q.quote_id));
+    const canReuseSlots =
+      this._newWorkBlocks.size === 0 &&
+      !this._relayProblem() &&
+      !this.recoveryPending &&
+      this.activeSwapCount() < this.maxConcurrentSwaps;
+    const incomingBySlot = new Map();
+    if (canReuseSlots) {
+      for (const q of doc.quotes) {
+        if (this.preset === "miner-auto-sell" && q.side !== "sell-noid") continue;
+        if (this.remoteNoid && q.side !== "sell-noid") continue;
+        if (this.supportedChains && !this.supportedChains.has(q.chain)) continue;
+        const sk = slotKeyOf(q);
+        if (!incomingBySlot.has(sk)) incomingBySlot.set(sk, q.quote_id);
+      }
+    }
+    // Reuse the NIP-33 addressable `d` of an open quote when a newer quote_id replaces the same
+    // (side, chain, network, asset, tier_index) slot, instead of publishing a closed tombstone and
+    // minting a new `d` every 30 s (which otherwise exhausts takers' per-pubkey slot caps).
+    const slotDonors = new Map();
+    const donorQids = new Set();
+    if (canReuseSlots && incomingBySlot.size > 0) {
+      for (const qid of Object.keys(this.state.quoteMap).sort()) {
+        if (snapshotIds.has(qid)) continue;
+        const entry = this.state.quoteMap[qid];
+        if (!entry || entry.status !== "open") continue;
+        if (this.preset === "miner-auto-sell" && entry.side !== "sell-noid") continue;
+        if (this.supportedChains && !this.supportedChains.has(entry.chain)) continue;
+        const sk = slotKeyOf(entry);
+        const nextQid = incomingBySlot.get(sk);
+        if (nextQid && nextQid !== qid && !slotDonors.has(sk)) {
+          slotDonors.set(sk, { qid, entry });
+          donorQids.add(qid);
+        }
+      }
+    }
+
+    // Process explicit withdrawals from snapshot (skipping open donors being replaced in-place on the same `d`).
     for (const qid of doc.withdraw_quote_ids) {
+      if (donorQids.has(qid)) continue;
       if (this.state.quoteMap[qid] && this.state.quoteMap[qid].status !== "closed") {
         try {
           const w = await this._withdrawQuote(qid, ts, "withdrawn");
           if (w) withdrawn.push(w);
         } catch (e) {
-          this.emit("withdraw-error", { quote_id: qid, reason: e ? e.message : "withdraw failed" });
+          this.emit("withdraw-error", {
+            quote_id: qid,
+            reason: redactPaths(redactUrls(e && e.message ? String(e.message) : "withdraw failed")),
+          });
         }
       }
+    }
+
+    // [P1] New work paused (power, lock screen, unsafeForNewSwaps, "Pause new offers"): withdraw every open quote, publish none.
+    if (this._newWorkBlocks.size > 0) {
+      const w = await this._withdrawAllQuotesUnlocked(ts, "paused");
+      return { ok: true, paused: [...this._newWorkBlocks].sort(), skippedPublish: "paused", published: [], withdrawn: [...withdrawn, ...w] };
+    }
+
+    // [P1-5] Relays: live quoting needs at least two configured, and publishes nothing while none is reachable (a quote nobody can
+    // take is not offered; the quotes already out expire on their own).
+    const relayProblem = this._relayProblem();
+    if (relayProblem) {
+      return { ok: true, skippedPublish: relayProblem, published: [], withdrawn };
     }
 
     // Active-swap-first recovery: withdraw any stale pre-crash open quotes and never publish new ones.
@@ -3312,7 +4644,10 @@ class MakerExecutor extends EventEmitter {
             const w = await this._withdrawQuote(qid, ts, "recovery_pending");
             if (w) withdrawn.push(w);
           } catch (e) {
-            this.emit("withdraw-error", { quote_id: qid, reason: e ? e.message : "withdraw failed" });
+            this.emit("withdraw-error", {
+              quote_id: qid,
+              reason: redactPaths(redactUrls(e && e.message ? String(e.message) : "withdraw failed")),
+            });
           }
         }
       }
@@ -3325,9 +4660,10 @@ class MakerExecutor extends EventEmitter {
       };
     }
 
-    // Withdraw any open quote absent from the snapshot, expired, or disallowed by preset.
-    const snapshotIds = new Set(doc.quotes.map((q) => q.quote_id));
+    // Withdraw any open quote absent from the snapshot (unless donating its `d` to an incoming replacement),
+    // expired, or disallowed by preset.
     for (const qid of Object.keys(this.state.quoteMap).sort()) {
+      if (donorQids.has(qid)) continue;
       const entry = this.state.quoteMap[qid];
       if (entry.status !== "open") continue;
       const presetBlocked = this.preset === "miner-auto-sell" && entry.side !== "sell-noid";
@@ -3341,7 +4677,10 @@ class MakerExecutor extends EventEmitter {
           );
           if (w) withdrawn.push(w);
         } catch (e) {
-          this.emit("withdraw-error", { quote_id: qid, reason: e ? e.message : "withdraw failed" });
+          this.emit("withdraw-error", {
+            quote_id: qid,
+            reason: redactPaths(redactUrls(e && e.message ? String(e.message) : "withdraw failed")),
+          });
         }
       }
     }
@@ -3355,6 +4694,16 @@ class MakerExecutor extends EventEmitter {
     for (const q of doc.quotes) {
       if (this.preset === "miner-auto-sell" && q.side !== "sell-noid") {
         skipped.push({ quote_id: q.quote_id, reason: "preset_miner_auto_sell" });
+        continue;
+      }
+      if (this.remoteNoid && q.side !== "sell-noid") {
+        skipped.push({ quote_id: q.quote_id, reason: "REMOTE_SELL_NOID_ONLY" });
+        continue;
+      }
+
+      // [E2 / I1] Exhaustive market allowlist: an unknown chain, network or asset is never published (and never mapped to a default).
+      if (marketProblem(q.chain, q.network, q.asset)) {
+        skipped.push({ quote_id: q.quote_id, reason: "UNKNOWN_MARKET" });
         continue;
       }
 
@@ -3429,7 +4778,34 @@ class MakerExecutor extends EventEmitter {
         continue;
       }
 
-      if (!existing || existing.status !== "open") {
+      const sk = slotKeyOf(q);
+      const donor = !existing ? slotDonors.get(sk) || null : null;
+      const reuseSource = existing && existing.status === "open" ? existing : donor ? donor.entry : null;
+      const reusingOpenD = Boolean(reuseSource);
+
+      // Calm price window for takers: when an open offer on this slot still has >= 120 s of TTL left
+      // and the new quote has the same NOID size and moved < 10 bps (0.10%), keep the published offer
+      // steady so takers aren't bumped by 1-unit ticks every 30 s while reviewing the offer.
+      if (
+        donor &&
+        donor.entry.side === q.side &&
+        donor.entry.chain === q.chain &&
+        donor.entry.network === q.network &&
+        donor.entry.asset === q.asset &&
+        donor.entry.noid_micro === q.noid_micro &&
+        donor.entry.expires_at - ts >= 120
+      ) {
+        const oldUnits = BigInt(donor.entry.quote_units);
+        const newUnits = BigInt(q.quote_units);
+        const diffUnits = newUnits >= oldUnits ? newUnits - oldUnits : oldUnits - newUnits;
+        if (oldUnits > 0n && diffUnits * 10_000n < oldUnits * 10n) {
+          donor.entry.snapshot_generated_at = doc.generated_at;
+          slotDonors.delete(sk);
+          continue;
+        }
+      }
+
+      if (!reusingOpenD) {
         if (atSwapCapacity) {
           skipped.push({ quote_id: q.quote_id, reason: "max_concurrent_swaps" });
           continue;
@@ -3446,16 +4822,16 @@ class MakerExecutor extends EventEmitter {
         continue;
       }
 
-      const reusingOpenD = Boolean(existing && existing.status === "open");
-      const d = reusingOpenD ? existing.d : ob.newOrderId();
-      const createdAt = existing ? Math.max(ts, (existing.last_created_at || existing.created_at) + 1) : ts;
+      const d = reusingOpenD ? reuseSource.d : ob.newOrderId();
+      const prevTimeSource = reuseSource || existing;
+      const createdAt = prevTimeSource ? Math.max(ts, (prevTimeSource.last_created_at || prevTimeSource.created_at) + 1) : ts;
       const expiresAt = Math.min(q.expires_at, createdAt + ob.MAX_EXPIRY_S);
       if (expiresAt <= createdAt) {
         skipped.push({ quote_id: q.quote_id, reason: "expired" });
         continue;
       }
 
-      const contractVersion = gate.netSpec.defaultContractVersion;
+      const contractVersion = engineContractVersion(gate.netSpec);
 
       if (!this.live) {
         this._logDryRun("would_publish", {
@@ -3469,6 +4845,10 @@ class MakerExecutor extends EventEmitter {
           quote_units: q.quote_units,
           expires_at: expiresAt,
         });
+        if (donor) {
+          slotDonors.delete(sk);
+          delete this.state.quoteMap[donor.qid];
+        }
         published.push({ quote_id: q.quote_id, order_d: d, dryRun: true });
         if (!reusingOpenD) currentOpenCount += 1;
         continue;
@@ -3507,8 +4887,13 @@ class MakerExecutor extends EventEmitter {
 
         // Only inherit prior event_ids when updating the same open `d` (never across minted new `d`).
         const prevIds =
-          reusingOpenD && existing.d === d && Array.isArray(existing.event_ids) ? existing.event_ids : [];
+          reusingOpenD && reuseSource.d === d && Array.isArray(reuseSource.event_ids) ? reuseSource.event_ids : [];
         const nextIds = [...prevIds.filter((id) => id !== ev.id), ev.id].slice(-MAX_QUOTE_EVENT_IDS);
+
+        if (donor) {
+          slotDonors.delete(sk);
+          delete this.state.quoteMap[donor.qid];
+        }
 
         this.state.quoteMap[q.quote_id] = {
           d,
@@ -3523,9 +4908,10 @@ class MakerExecutor extends EventEmitter {
           maker_quote_addr: makerQuoteAddr,
           ...(q.chain === "btc" && btcPubkey ? { btc_pubkey: btcPubkey } : {}),
           ...(q.chain === "btc" && btcAddress ? { btc_address: btcAddress } : {}),
+          ...(isEvmChain(q.chain) && typeof q.gas_reserved_wei === "string" ? { gas_reserved_wei: q.gas_reserved_wei } : {}),
           tier_index: q.tier_index,
           expires_at: expiresAt,
-          created_at: reusingOpenD ? existing.created_at : createdAt,
+          created_at: reusingOpenD ? reuseSource.created_at : createdAt,
           last_created_at: createdAt,
           event_ids: nextIds,
           status: "open",
@@ -3540,6 +4926,21 @@ class MakerExecutor extends EventEmitter {
           return { ok: false, code: "CONSECUTIVE_ERRORS", halted: true, published, withdrawn };
         }
         skipped.push({ quote_id: q.quote_id, reason: e ? e.message : "publish_error" });
+      }
+    }
+
+    // Withdraw any unconsumed donors whose incoming replacement quote was skipped or failed to publish.
+    for (const { qid } of slotDonors.values()) {
+      const entry = this.state.quoteMap[qid];
+      if (!entry || entry.status !== "open") continue;
+      try {
+        const w = await this._withdrawQuote(qid, ts, "superseded");
+        if (w) withdrawn.push(w);
+      } catch (e) {
+        this.emit("withdraw-error", {
+          quote_id: qid,
+          reason: redactPaths(redactUrls(e && e.message ? String(e.message) : "withdraw failed")),
+        });
       }
     }
 
@@ -3568,6 +4969,9 @@ class MakerExecutor extends EventEmitter {
         this._logDryRun("would_send_handover", { to: msg.to, type: msg.type, seq: msg.seq });
         sent.push({ to: msg.to, type: msg.type, seq: msg.seq, dryRun: true });
         continue;
+      }
+      if (!this._secretBuf) {
+        throw new ExecutorStateError("NO_SECRET", "no Nostr secret configured to wrap handover message");
       }
       const { wrap } = HV2.wrapMessageV2(msg.content, this._secretBuf, msg.to, {
         now,
@@ -3636,7 +5040,82 @@ class MakerExecutor extends EventEmitter {
     return true;
   }
 
+  /** H2: Worst-case EVM gas reserve (wei) for one swap, taking max(recorded quote reserve, computed scaled reserve + L2 L1-data buffer). */
+  _evmSwapWorstCaseGasWei(sw) {
+    if (!sw || !isEvmChain(sw.chain)) return 0n;
+    const computed = computeEvmGasReserveWei({
+      chain: sw.chain,
+      asset: sw.asset || (sw.order_snapshot && sw.order_snapshot.asset) || "",
+      ethMaxFeeGwei: this.ethBaseFeeCapGwei,
+      explicitMinGasReserveWei: this.ethExplicitMinGasReserveWei,
+      feeCeilingFactor: this.ethGasReserveCeilingFactor,
+    });
+    let recorded = 0n;
+    const qEntry = sw.quote_id && this.state && this.state.quoteMap ? this.state.quoteMap[sw.quote_id] : null;
+    const rawGas =
+      typeof sw.gas_reserved_wei === "string"
+        ? sw.gas_reserved_wei
+        : qEntry && typeof qEntry.gas_reserved_wei === "string"
+          ? qEntry.gas_reserved_wei
+          : null;
+    if (rawGas && NONNEG_INT_RE.test(rawGas)) {
+      recorded = BigInt(rawGas);
+    }
+    return recorded > computed ? recorded : computed;
+  }
+
+  /** H2: Total worst-case EVM gas (wei) already committed to all open unsettled EVM swaps on `chain`. */
+  _committedEvmGasWei(chain, { excludeSwapId = null } = {}) {
+    if (!this.state || !isPlainObject(this.state.activeSwaps) || !isEvmChain(chain)) return 0n;
+    let total = 0n;
+    for (const sw of Object.values(this.state.activeSwaps)) {
+      if (!sw || sw.terminal_phase !== null || sw.chain !== chain) continue;
+      if (excludeSwapId && sw.swap_id === excludeSwapId) continue;
+      total += this._evmSwapWorstCaseGasWei(sw);
+    }
+    return total;
+  }
+
+  /** H2: Total quote units committed to open pre-counter-locked (or mempool-unconfirmed) `buy-noid` swaps on `(chain, asset)`. */
+  _committedBuyQuoteUnits(chain, asset, { excludeSwapId = null } = {}) {
+    if (!this.state || !isPlainObject(this.state.activeSwaps)) return 0n;
+    let total = 0n;
+    for (const sw of Object.values(this.state.activeSwaps)) {
+      if (!sw || (excludeSwapId && sw.swap_id === excludeSwapId)) continue;
+      const pendingLockInMempool =
+        sw.funding_pending_reconciliation === true ||
+        Boolean(sw.counter_lock_sent_txid) ||
+        sw.counter_lock_maybe_sent === true;
+      if (
+        sw.terminal_phase === null &&
+        sw.side === "buy-noid" &&
+        sw.chain === chain &&
+        sw.asset === asset &&
+        (!sw.counter_lock_recorded || pendingLockInMempool) &&
+        typeof sw.locked_quote_units === "string" &&
+        NONNEG_INT_RE.test(sw.locked_quote_units)
+      ) {
+        total += BigInt(sw.locked_quote_units);
+      }
+    }
+    return total;
+  }
+
   async handleGiftwrap(wrapEvent, at) {
+    if (this._stopping) {
+      return { ok: false, code: "STOPPING", reason: "MakerExecutor is stopping" };
+    }
+    this._ensureStarted();
+    const p = this._handleGiftwrapImpl(wrapEvent, at);
+    this._inFlightWrapPromises.add(p);
+    try {
+      return await p;
+    } finally {
+      this._inFlightWrapPromises.delete(p);
+    }
+  }
+
+  async _handleGiftwrapImpl(wrapEvent, at) {
     this._ensureStarted();
     const ts = this.now(at);
 
@@ -3781,6 +5260,12 @@ class MakerExecutor extends EventEmitter {
       if (this.preset === "miner-auto-sell" && (entry.side !== "sell-noid" || tb.side !== "sell-noid")) {
         return { kind: "decline", reason: "closed", quoteId };
       }
+      if (this.remoteNoid && (entry.side !== "sell-noid" || tb.side !== "sell-noid")) {
+        return { kind: "decline", reason: "closed", quoteId };
+      }
+      if (this._newWorkBlocks.size > 0) {
+        return { kind: "decline", reason: "closed", quoteId };
+      }
 
       const orderObj = {
         d: entry.d,
@@ -3874,8 +5359,11 @@ class MakerExecutor extends EventEmitter {
         return { kind: "dry-run-accept", swapId: msg.swap };
       }
 
-      // [H-10] Verify hot balance via checkBobReady BEFORE accepting a live buy-noid take!
+      // [H-10 / H2] Verify hot balance via checkBobReady BEFORE accepting a live buy-noid take,
+      // subtracting committed quote units of open pre-counter-locked buy-noid swaps and committed worst-case EVM gas.
       if (entry.side === "buy-noid" && typeof this.adapters.checkBobReady === "function") {
+        const committedEthWei = isEvmChain(entry.chain) ? this._committedEvmGasWei(entry.chain) : 0n;
+        const committedQuoteUnits = this._committedBuyQuoteUnits(entry.chain, entry.asset);
         let ready;
         try {
           ready = await this.adapters.checkBobReady({
@@ -3887,6 +5375,9 @@ class MakerExecutor extends EventEmitter {
             maker_quote_addr: entry.maker_quote_addr,
             fill_noid_micro: pf.fillNoidMicro.toString(),
             locked_quote_units: pf.quoteUnits.toString(),
+            committedEthWei: committedEthWei.toString(),
+            committedQuoteUnits: committedQuoteUnits.toString(),
+            feeCeilingFactor: this.ethGasReserveCeilingFactor,
             order_snapshot: orderObj,
             swap_file_ready: false,
             preAccept: true,
@@ -3896,6 +5387,33 @@ class MakerExecutor extends EventEmitter {
         }
         if (!ready || ready.depositCovered === false) {
           return { kind: "decline", reason: "busy", quoteId };
+        }
+        // Backward-compatible enforcement when a mock/custom checkBobReady returns raw balances without subtracting committed amounts.
+        if (
+          (committedEthWei > 0n || committedQuoteUnits > 0n) &&
+          ready.committedEthWei === undefined &&
+          ready.committedQuoteUnits === undefined
+        ) {
+          const rawBal = ready.balanceWei ?? (ready.details && ready.details.balanceWei);
+          const rawTok = ready.tokenBalance ?? (ready.details && ready.details.tokenBalance);
+          const isErc20 = entry.asset === "USDT" || entry.asset === "USDC";
+          if (isEvmChain(entry.chain) && rawBal !== undefined && NONNEG_INT_RE.test(String(rawBal))) {
+            const ethBal = BigInt(String(rawBal));
+            const reqGas =
+              ready.requiredGasWei !== undefined && NONNEG_INT_RE.test(String(ready.requiredGasWei))
+                ? BigInt(String(ready.requiredGasWei))
+                : this._evmSwapWorstCaseGasWei(entry);
+            if (isErc20) {
+              if (ethBal < committedEthWei + reqGas) {
+                return { kind: "decline", reason: "busy", quoteId };
+              }
+              if (rawTok !== undefined && NONNEG_INT_RE.test(String(rawTok)) && BigInt(String(rawTok)) < committedQuoteUnits + pf.quoteUnits) {
+                return { kind: "decline", reason: "busy", quoteId };
+              }
+            } else if (ethBal < committedEthWei + committedQuoteUnits + pf.quoteUnits + reqGas) {
+              return { kind: "decline", reason: "busy", quoteId };
+            }
+          }
         }
       }
 
@@ -3908,10 +5426,79 @@ class MakerExecutor extends EventEmitter {
         }
       }
 
+      // Pre-accept ETH claim-gas reserve check for live EVM sell-noid takes (H2):
+      // decline BEFORE locking NOID if ethHotWallet lacks worst-case claim gas after subtracting open EVM swaps' committed gas.
+      if (entry.side === "sell-noid" && isEvmChain(entry.chain) && typeof this.adapters.checkAliceGas === "function") {
+        const committedEthWei = this._committedEvmGasWei(entry.chain);
+        let gasRes = null;
+        let gasErr = null;
+        try {
+          gasRes = await this.adapters.checkAliceGas({
+            swap_id: msg.swap,
+            side: entry.side,
+            chain: entry.chain,
+            network: entry.network,
+            asset: entry.asset,
+            maker_quote_addr: entry.maker_quote_addr,
+            committedEthWei: committedEthWei.toString(),
+            feeCeilingFactor: this.ethGasReserveCeilingFactor,
+            order_snapshot: orderObj,
+          });
+        } catch (e) {
+          gasErr = e;
+        }
+        let covered = Boolean(!gasErr && gasRes && gasRes.covered === true);
+        let effBalanceWei = gasRes && NONNEG_INT_RE.test(String(gasRes.balanceWei ?? "")) ? BigInt(String(gasRes.balanceWei)) : null;
+        let effRequiredWei = gasRes && NONNEG_INT_RE.test(String(gasRes.requiredWei ?? "")) ? BigInt(String(gasRes.requiredWei)) : null;
+        let effAvailableWei = gasRes && NONNEG_INT_RE.test(String(gasRes.availableWei ?? "")) ? BigInt(String(gasRes.availableWei)) : null;
+        // Backward-compatible enforcement when a mock/custom checkAliceGas returns balanceWei without subtracting committedEthWei.
+        if (
+          covered &&
+          committedEthWei > 0n &&
+          gasRes &&
+          gasRes.availableWei === undefined &&
+          gasRes.committedWei === undefined &&
+          effBalanceWei !== null
+        ) {
+          const reqWei = effRequiredWei !== null ? effRequiredWei : this._evmSwapWorstCaseGasWei(entry);
+          effRequiredWei = reqWei;
+          effAvailableWei = effBalanceWei > committedEthWei ? effBalanceWei - committedEthWei : 0n;
+          if (effAvailableWei < reqWei) {
+            covered = false;
+          }
+        }
+        if (!covered) {
+          const requiredTotalWei = effRequiredWei !== null ? (committedEthWei + effRequiredWei).toString() : null;
+          const detail = gasErr
+            ? redactPaths(redactUrls(gasErr && gasErr.message ? String(gasErr.message) : "balance check failed")).slice(0, 200)
+            : committedEthWei > 0n && effBalanceWei !== null && effRequiredWei !== null
+              ? `available ${(effAvailableWei !== null ? effAvailableWei : effBalanceWei > committedEthWei ? effBalanceWei - committedEthWei : 0n).toString()} wei (balance ${effBalanceWei.toString()} - committed ${committedEthWei.toString()}) < required ${effRequiredWei.toString()} wei`
+              : effBalanceWei !== null && effRequiredWei !== null
+                ? `balance ${effBalanceWei.toString()} wei < required ${effRequiredWei.toString()} wei`
+                : "insufficient ETH claim-gas reserve";
+          const alertMessage = `declining sell-noid take: insufficient ETH claim-gas reserve (${detail})`;
+          this.emit("alert", {
+            code: "INSUFFICIENT_CLAIM_GAS",
+            swap_id: msg.swap,
+            chain: entry.chain,
+            reason: detail,
+            message: alertMessage,
+            ...(requiredTotalWei !== null ? { requiredTotalWei } : {}),
+          });
+          if (this.listenerCount("error") > 0) {
+            const errObj = new Error(alertMessage);
+            errObj.code = "INSUFFICIENT_CLAIM_GAS";
+            if (requiredTotalWei !== null) errObj.requiredTotalWei = requiredTotalWei;
+            this.emit("error", errObj);
+          }
+          return { kind: "decline", reason: "busy", quoteId };
+        }
+      }
+
       // [N-10] Pin the Ethereum log-scan start for THIS swap now (live tip minus a safe lookback), so `eth_getLogs`
       // never grows from genesis. A failed read leaves it unset (the configured default, if any, applies).
       let ethFromBlock = null;
-      if (entry.chain === "eth" && typeof this.adapters.readEthTip === "function") {
+      if (isEvmChain(entry.chain) && typeof this.adapters.readEthTip === "function") {
         try {
           const ethTip = await this.adapters.readEthTip();
           if (Number.isSafeInteger(ethTip) && ethTip >= 0) {
@@ -3919,7 +5506,7 @@ class MakerExecutor extends EventEmitter {
           }
         } catch (e) {
           if (this.listenerCount("error") > 0) {
-            this.emit("error", new Error(`could not pin eth_from_block for a new swap: ${redactUrls(e && e.message ? e.message : "read failed")}`));
+            this.emit("error", new Error(`could not pin eth_from_block for a new swap: ${redactPaths(redactUrls(e && e.message ? e.message : "read failed"))}`));
           }
         }
       }
@@ -3938,6 +5525,48 @@ class MakerExecutor extends EventEmitter {
           if (parsed.ok) reason = parsed.msg.body.reason;
         }
         return { kind: "hv-decline", out, reason, quoteId };
+      }
+
+      // [T_slack] the swap this take would create must leave the deadline slack (`swap-cli maker take-check` at the Parano1d tip).
+      // A refusal, or a check that cannot be made, declines as closed: never a halt, never a breaker count.
+      if (this.requireTakeSlack) {
+        let slack = null;
+        try {
+          slack =
+            typeof this.adapters.takeSlackCheck === "function"
+              ? await this.adapters.takeSlackCheck({ swap: { chain: entry.chain, network: entry.network } })
+              : null;
+        } catch {
+          slack = null;
+        }
+        if (!slack || slack.ok !== true) {
+          const code = slack && typeof slack.code === "string" && /^[a-z_]{1,40}$/.test(slack.code) ? slack.code : "unchecked";
+          this.emit("take-slack-refused", { swap_id: msg.swap, quote_id: quoteId, code });
+          return { kind: "decline", reason: "closed", quoteId };
+        }
+      }
+
+      // [E3] The Rust reservation ledger has the last word on exposure, concurrency and rolling outflow (and the remote caps).
+      if (this.requireReservation) {
+        if (typeof this.adapters.reserveSwap !== "function") return { kind: "decline", reason: "closed", quoteId };
+        try {
+          await this.adapters.reserveSwap({
+            swap: {
+              swap_id: msg.swap,
+              side: entry.side,
+              chain: entry.chain,
+              network: entry.network,
+              asset: entry.asset,
+              fill_noid_micro: pf.fillNoidMicro.toString(),
+              locked_quote_units: pf.quoteUnits.toString(),
+            },
+            // [P1-5] the gas the quote set aside (Rust gas fee floor) is tracked per swap in the reservation
+            gasWei: typeof entry.gas_reserved_wei === "string" ? entry.gas_reserved_wei : null,
+          });
+        } catch (e) {
+          this.emit("reservation-refused", { swap_id: msg.swap, quote_id: quoteId, reason: redactPaths(redactUrls(e && e.message ? e.message : "refused")).slice(0, 300) });
+          return { kind: "decline", reason: "busy", quoteId };
+        }
       }
 
       // Only remember wrapId and persist state on ACCEPTED takes (zero fsyncSync on declined takes!).
@@ -3983,6 +5612,7 @@ class MakerExecutor extends EventEmitter {
         board_stopped: false,
         board_released: false,
         unstarted_spends_revoked: false,
+        handover_checked: false,
         created_at: ts,
         updated_at: ts,
         pre_restart: false,
@@ -4048,16 +5678,16 @@ class MakerExecutor extends EventEmitter {
     }
     let reserved = 0n;
     for (const sw of Object.values(this.state.activeSwaps)) {
-      if (
-        sw &&
-        sw.terminal_phase === null &&
-        sw.side === "sell-noid" &&
-        sw.vault_path === this.vaultPath &&
-        !sw.funded_txid &&
-        sw.operator_attention_parked !== true
-      ) {
-        reserved += BigInt(sw.fill_noid_micro);
-      }
+      if (!sw || sw.terminal_phase !== null || sw.side !== "sell-noid" || sw.vault_path !== this.vaultPath) continue;
+      if (sw.operator_attention_parked === true) continue;
+      // M3: Never double-subtract a swap whose funding is already confirmed on-chain and deducted from vault budget.
+      const tomb = this.state.fundedSwapIds[sw.swap_id];
+      const alreadyConfirmedFunded =
+        Boolean(sw.funded_txid) ||
+        Boolean(tomb && typeof tomb.txid === "string" && tomb.txid.length > 0) ||
+        (st.busy_pending_tx !== true && typeof sw.phase === "string" && POST_FUND_NOID_PHASES.has(sw.phase.toLowerCase()));
+      if (alreadyConfirmedFunded) continue;
+      reserved += BigInt(sw.fill_noid_micro);
     }
     const need = BigInt(fillMicro) + this.vaultFeeAllowanceMicro;
     if (remaining < reserved + need || balance < reserved + need) {
@@ -4213,7 +5843,9 @@ class MakerExecutor extends EventEmitter {
           const nextOut = hv.fact("tip", tip, now);
           await this.driveHandover(swap, hv, nextOut, now);
         } catch (e) {
-          await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "read_tip failed", now);
+          // a read: a node that is down or lags is a wait (the hand-over asks again), never a settlement fault
+          if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now, swap.chain);
+          else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "read_tip failed", now);
         }
       } else if (action === "join_bob") {
         if (typeof this.adapters.joinBob !== "function") continue;
@@ -4236,20 +5868,75 @@ class MakerExecutor extends EventEmitter {
 
         if (hv.phase === "await_ready" && typeof this.adapters.checkBobReady === "function") {
           try {
-            const ready = await this.adapters.checkBobReady(swap);
-            if (ready && ready.depositCovered) {
+            const committedEthWei = isEvmChain(swap.chain)
+              ? this._committedEvmGasWei(swap.chain, { excludeSwapId: swap.swap_id })
+              : 0n;
+            const committedQuoteUnits = this._committedBuyQuoteUnits(swap.chain, swap.asset, {
+              excludeSwapId: swap.swap_id,
+            });
+            const ready = await this.adapters.checkBobReady({
+              ...swap,
+              committedEthWei: committedEthWei.toString(),
+              committedQuoteUnits: committedQuoteUnits.toString(),
+              feeCeilingFactor: this.ethGasReserveCeilingFactor,
+            });
+            let depositCovered = Boolean(ready && ready.depositCovered);
+            let approvalInForce = Boolean(ready && ready.approvalInForce);
+            // H2: Backward-compatible enforcement when a mock/custom checkBobReady returns raw balances without subtracting committed amounts.
+            if (
+              depositCovered &&
+              (committedEthWei > 0n || committedQuoteUnits > 0n) &&
+              ready.committedEthWei === undefined &&
+              ready.committedQuoteUnits === undefined
+            ) {
+              const rawBal = ready.balanceWei ?? (ready.details && ready.details.balanceWei);
+              const rawReq = ready.requiredWei ?? (ready.details && ready.details.requiredWei);
+              const rawTok = ready.tokenBalance ?? (ready.details && ready.details.tokenBalance);
+              const rawTokReq = ready.tokenRequired ?? (ready.details && ready.details.tokenRequired);
+              const isErc20 = swap.asset === "USDT" || swap.asset === "USDC";
+              if (isEvmChain(swap.chain) && rawBal !== undefined && NONNEG_INT_RE.test(String(rawBal))) {
+                const ethBal = BigInt(String(rawBal));
+                const reqEth =
+                  rawReq !== undefined && NONNEG_INT_RE.test(String(rawReq))
+                    ? BigInt(String(rawReq))
+                    : (isErc20 ? 0n : parseOptionalNonNegBigInt(swap.locked_quote_units)) + this._evmSwapWorstCaseGasWei(swap);
+                if (isErc20) {
+                  if (ethBal < committedEthWei + reqEth) {
+                    depositCovered = false;
+                    approvalInForce = false;
+                  }
+                  const tokReq =
+                    rawTokReq !== undefined && NONNEG_INT_RE.test(String(rawTokReq))
+                      ? BigInt(String(rawTokReq))
+                      : parseOptionalNonNegBigInt(swap.locked_quote_units);
+                  if (rawTok !== undefined && NONNEG_INT_RE.test(String(rawTok)) && BigInt(String(rawTok)) < committedQuoteUnits + tokReq) {
+                    depositCovered = false;
+                    approvalInForce = false;
+                  }
+                } else if (ethBal < committedEthWei + committedQuoteUnits + reqEth) {
+                  depositCovered = false;
+                  approvalInForce = false;
+                }
+              }
+            }
+            if (depositCovered) {
               const o1 = hv.fact("bob_deposit_covered", true, now);
               await this.driveHandover(swap, hv, o1, now);
             }
-            if (ready && ready.approvalInForce) {
+            if (approvalInForce) {
               const o2 = hv.fact("bob_approval_in_force", true, now);
               await this.driveHandover(swap, hv, o2, now);
             }
           } catch (e) {
-            await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "checkBobReady failed", now);
+            if (isTransientReadError(e)) this._noteDegraded("settlement_read", e, now, swap.chain);
+            else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "checkBobReady failed", now);
           }
         }
       } else if (action === "record_handover_check") {
+        if (swap.role === "alice" && swap.handover_checked !== true) {
+          swap.handover_checked = true;
+          this._persistState(now);
+        }
         if (swap.role === "alice" && !swap.funding_quarantined) {
           const hashlock = this._resolveSwapHashlock(swap, hv, null);
           try {
@@ -4258,7 +5945,10 @@ class MakerExecutor extends EventEmitter {
           } catch (e) {
             // Fail closed exactly as before: a refused reservation (DOUBLE_FUND_BLOCKED, MISSING_HASHLOCK, caps) propagates.
             if (e instanceof ExecutorStateError) throw e;
-            await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "fundHtlc failed", now);
+            // F5 / M5: fund-htlc refused/failed on a lagging node or transient RPC/lock read error:
+            // note degraded without feeding the permanent breaker; the settlement tick reconciles/retries.
+            if (isNodeLagError(e) || isTransientReadError(e)) this._noteDegraded("handover_check", e, now, swap.chain);
+            else await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "fundHtlc failed", now);
           }
         }
       } else if (action === "board_stop") {
@@ -4274,6 +5964,7 @@ class MakerExecutor extends EventEmitter {
           !swap.funding_attempt_kind
         ) {
           swap.terminal_phase = "aborted";
+          this._releaseReservationBestEffort(swap, "aborted");
           swap.pre_restart = false;
           swap.handover_snapshot = null;
           swap.order_snapshot = null;
@@ -4328,6 +6019,26 @@ class MakerExecutor extends EventEmitter {
    * `reserveFundingOnce` validated but writes nothing; the tombstones and the outflow cap are burnt only when the vault
    * confirms a persisted `pending_tx` (see `_applyFreshFundHtlcResult`). A clean refusal releases everything and backs off.
    */
+  /**
+   * True while the maker's Alice swap has not had Bob's valid `checked`: its settlement tick and a fresh funding wait. swap-cli's tick
+   * (`--apply`) answers fund_noid, and records that intent, as soon as Alice's swap file exists, i.e. right after the bundle went out;
+   * acting on it would let anyone lock the vault's NOID until the refund height by taking an offer and walking away after the bundle.
+   * The record is `handover_checked` (false from the take, true at record_handover_check), else the hand-over's `checkedReached` (the
+   * live machine, else its persisted snapshot). A swap made by a take whose snapshot is gone stays gated (fail closed); only a record
+   * with neither the flag nor a snapshot (made outside handleGiftwrap: test seeds) is not gated.
+   * v0.8.0 audit P2-3: a swap whose funding already went out or was attempted (an intent recorded, a funding txid, an attempt kind, a
+   * counter lock) is never gated: that is past what the gate guards, and only its tick claims or refunds it. A build from before the gate
+   * (53e4ff9) could fund with no `handover_checked` and a snapshot short of `checked`: gated, it would never be ticked again.
+   */
+  _awaitingHandoverCheck(swap, hv) {
+    if (!swap || swap.role !== "alice" || swap.handover_checked === true) return false;
+    if (swap.funding_intent_recorded || swap.funded_txid || swap.funding_attempt_kind || swap.counter_lock_recorded) return false;
+    const live = hv || this._handovers.get(swap.swap_id) || null;
+    const snap = live ? live.snapshot() : swap.handover_snapshot;
+    if (snap && snap.checkedReached === true) return false;
+    return swap.handover_checked === false || !!snap;
+  }
+
   async _executeFreshFunding(swap, hv, hashlock, now) {
     // Clean-refusal back-off: a funding the vault refused before persisting anything is retried later, not every tick.
     if (Number.isSafeInteger(swap.funding_retry_after) && now < swap.funding_retry_after) {
@@ -4346,6 +6057,8 @@ class MakerExecutor extends EventEmitter {
       if (!adopted.known) return { dispatched: "fund_noid_unreconciled", txid: null };
       this._endFundingAttempt(swap, now); // the vault provably holds nothing of this swap: a fresh attempt is allowed
     }
+    // A fresh funding waits for Bob's signed `checked` (second line behind the tick gate; see _awaitingHandoverCheck).
+    if (this._awaitingHandoverCheck(swap, hv)) return { dispatched: "awaiting_handover_check", txid: null };
     // [C-5] Check mm-vault shard busy_pending_tx BEFORE funding.
     const shardBusy = await this._isVaultShardBusy(swap.vault_path);
     if (shardBusy.busy) {
@@ -4382,6 +6095,7 @@ class MakerExecutor extends EventEmitter {
         throw err;
       }
       const applied = await this._applyFreshFundHtlcResult(swap, hv, hashlock, res, now);
+      this._clearDegraded("handover_check");
       if (applied.status === "refused_before_persist" || applied.status === "not_sent") {
         const refused = this._recordFundingRefusal(swap, applied.reason || applied.status, now);
         return { dispatched: "fund_noid_refused", txid: null, status: applied.status, ...refused };
@@ -4425,21 +6139,26 @@ class MakerExecutor extends EventEmitter {
     return { adopted: false, known: false };
   }
 
-  /** N-3: count a clean pre-persist refusal, back off, and park the swap when the vault keeps refusing it. */
+  /** N-3: count a clean pre-persist refusal, back off, and flag the swap immediately on a deterministic permanent refusal (or once retries exhaust). */
   _recordFundingRefusal(swap, reason, now) {
     const count = (Number.isSafeInteger(swap.funding_refusal_count) ? swap.funding_refusal_count : 0) + 1;
+    const sanitized = ob.sanitizeDisplayText(redactPaths(redactUrls(String(reason || "refused"))), 380);
+    const permanent = PERMANENT_FUNDING_REFUSAL_RE.test(sanitized);
     swap.funding_refusal_count = count;
-    swap.funding_last_refusal = ob.sanitizeDisplayText(redactUrls(String(reason || "refused")), 380);
+    swap.funding_last_refusal = sanitized;
     swap.funding_retry_after = now + this.fundingRefusalRetryBaseS * Math.min(count, 20);
     swap.funding_attempt_kind = null;
     swap.funding_attempt_at = null;
     swap.updated_at = now;
     this._persistState(now);
-    this.emit("funding-refused", { swap_id: swap.swap_id, count, reason: swap.funding_last_refusal });
-    if (count >= this.fundingRefusalMax) {
-      this._flagOperatorAttention(swap, "FUNDING_REFUSED", `the vault refused this funding ${count} times: ${swap.funding_last_refusal}`, now);
+    this.emit("funding-refused", { swap_id: swap.swap_id, count, reason: swap.funding_last_refusal, permanent });
+    if (permanent || count >= this.fundingRefusalMax) {
+      const msg = permanent
+        ? `the vault permanently refused this funding: ${swap.funding_last_refusal}`
+        : `the vault refused this funding ${count} times: ${swap.funding_last_refusal}`;
+      this._flagOperatorAttention(swap, "FUNDING_REFUSED", msg, now);
     }
-    return { refusals: count, retry_after: swap.funding_retry_after };
+    return { refusals: count, retry_after: swap.funding_retry_after, permanent };
   }
 
   /**
@@ -4461,7 +6180,7 @@ class MakerExecutor extends EventEmitter {
       return {
         txid: null,
         status: "refused_before_persist",
-        reason: ob.sanitizeDisplayText(redactUrls(String(fundRes.refused_reason || "refused")), 300),
+        reason: ob.sanitizeDisplayText(redactPaths(redactUrls(String(fundRes.refused_reason || "refused"))), 300),
       };
     }
     // [N-7] A dry run is never a funding, whatever else the object says.
@@ -4563,8 +6282,118 @@ class MakerExecutor extends EventEmitter {
     return { ok: true, txid: attr.txid, status: "submitted" };
   }
 
+  /** [P1-5 / M4] Counts one incoming wrap against the per-minute budget; false when over it. */
+  _takeWrapBudget(ts) {
+    const w = this._wrapWindow;
+    if (!Number.isSafeInteger(ts) || ts - w.start >= 60 || ts < w.start) {
+      w.start = Number.isSafeInteger(ts) ? ts : 0;
+      w.count = 0;
+      if (this._wrapDropsInWindow) {
+        this._cycleWrapSubIfDropped(ts);
+      }
+    }
+    w.count += 1;
+    return w.count <= this.maxWrapsPerMinute;
+  }
+
+  /** [P1-5] Why live quoting cannot publish through the relay pool now, or null. */
+  _relayProblem() {
+    if (!this.live || !this.relay) return null;
+    const configured = this.relay.relays instanceof Map ? this.relay.relays.size : null;
+    if (configured !== null && configured < MIN_LIVE_RELAYS) return "relays_too_few";
+    if (typeof this.relay.openCount === "function" && this.relay.openCount() === 0) return "relays_unreachable";
+    return null;
+  }
+
+  /** [P1] Pause new work for `reason` (idempotent). Open quotes are withdrawn at once; active swaps keep running. */
+  async pauseNewWork(reason, at) {
+    if (typeof reason !== "string" || !/^[a-z0-9_-]{1,40}$/.test(reason)) throw new ExecutorStateError("INVALID_ARGS", "pause reason invalid");
+    const fresh = !this._newWorkBlocks.has(reason);
+    this._newWorkBlocks.add(reason);
+    let withdrawn = [];
+    if (fresh && this.started && this.state) {
+      withdrawn = await this._withCycleLock(() => this._withdrawAllQuotesUnlocked(this.now(at), "paused"));
+    }
+    this.emit("new-work", { paused: true, reasons: [...this._newWorkBlocks].sort() });
+    return { paused: [...this._newWorkBlocks].sort(), withdrawn };
+  }
+
+  /** [P1] Lift one pause reason. Quoting resumes at the next snapshot only when no reason is left. */
+  resumeNewWork(reason) {
+    this._newWorkBlocks.delete(reason);
+    this.emit("new-work", { paused: this._newWorkBlocks.size > 0, reasons: [...this._newWorkBlocks].sort() });
+    return { paused: [...this._newWorkBlocks].sort() };
+  }
+
+  newWorkPausedReasons() {
+    return [...this._newWorkBlocks].sort();
+  }
+
+  /** [E3 / M6] Close a swap's reservation (best effort: _reconcileReservations retries anything left open; tracked for stop() drain). */
+  _releaseReservationBestEffort(swap, terminalPhase) {
+    if (!this.requireReservation || typeof this.adapters.releaseSwap !== "function" || !swap || !swap.swap_id) return;
+    const outcome = reservationOutcome(terminalPhase);
+    const gasWeiSpent = typeof swap.gas_wei_spent === "string" ? swap.gas_wei_spent : null;
+    let p;
+    p = Promise.resolve()
+      .then(() => this.adapters.releaseSwap({ swap, outcome, gasWeiSpent }))
+      .catch((e) =>
+        this.emit("reservation-release-error", {
+          swap_id: swap.swap_id,
+          reason: redactPaths(redactUrls(e && e.message ? e.message : "release failed")).slice(0, 300),
+        }),
+      )
+      .finally(() => {
+        this._pendingReleases.delete(p);
+      });
+    this._pendingReleases.add(p);
+  }
+
+  /**
+   * v0.8.0 P1-5: adds what one of this swap's Ethereum transactions paid for gas (`gasCostWei` in an eth/scripts/live.js result) to
+   * `swap.gas_wei_spent`. A result without a known cost adds nothing.
+   */
+  _addGasSpent(swap, res) {
+    if (!swap || !res || typeof res !== "object") return;
+    const c = res.gasCostWei;
+    if (typeof c !== "string" || !/^(0|[1-9][0-9]{0,38})$/.test(c)) return;
+    const prev = typeof swap.gas_wei_spent === "string" ? BigInt(swap.gas_wei_spent) : 0n;
+    const sum = prev + BigInt(c);
+    if (sum.toString().length <= 39) swap.gas_wei_spent = sum.toString();
+  }
+
+  /**
+   * [E3] Every open reservation whose swap is finished (or no longer known) is released. A swap the state no longer holds is released as
+   * "settled": its NOID still counts as outflow in the rolling window (the conservative choice).
+   */
+  async reconcileReservations() {
+    if (!this.requireReservation || typeof this.adapters.ledgerStatus !== "function" || typeof this.adapters.releaseSwap !== "function") return { released: [] };
+    const st = await this.adapters.ledgerStatus();
+    const released = [];
+    for (const r of Array.isArray(st && st.reservations) ? st.reservations : []) {
+      if (!r || r.status !== "open" || typeof r.id !== "string") continue;
+      const swap = this.state.activeSwaps[r.id];
+      if (swap && swap.terminal_phase === null) continue;
+      const outcome = swap ? reservationOutcome(swap.terminal_phase) : "settled";
+      const gasWeiSpent = swap && typeof swap.gas_wei_spent === "string" ? swap.gas_wei_spent : null;
+      await this.adapters.releaseSwap({ swap: { swap_id: r.id }, outcome, gasWeiSpent });
+      released.push({ id: r.id, outcome });
+    }
+    return { released };
+  }
+
   async _finalizeSwapTerminal(swap, terminalPhase, now) {
     swap.terminal_phase = terminalPhase;
+    // the reservation is released once this swap's own transactions are done (the sweep below included), so the gas it reports is whole;
+    // a throw on the way releases it all the same (and reconcileReservations() releases anything still open at the next start)
+    try {
+      await this._finalizeSwapTerminalSteps(swap, terminalPhase, now);
+    } finally {
+      this._releaseReservationBestEffort(swap, terminalPhase);
+    }
+  }
+
+  async _finalizeSwapTerminalSteps(swap, terminalPhase, now) {
     swap.phase = terminalPhase;
     swap.pre_restart = false;
     swap.funding_pending_reconciliation = false;
@@ -4587,13 +6416,14 @@ class MakerExecutor extends EventEmitter {
     if (
       this.live &&
       this.autoSweepEth &&
-      swap.chain === "eth" &&
+      isEvmChain(swap.chain) &&
       swap.swap_file_ready &&
       !swap.counter_swept &&
       typeof this.adapters.sweepCounter === "function"
     ) {
       try {
         const sweepRes = await this.enqueueEthTx(() => this.adapters.sweepCounter(swap));
+        this._addGasSpent(swap, sweepRes);
         swap.counter_swept = true;
         const sweepTx = sweepRes && (sweepRes.txHash || sweepRes.ethTxHash || sweepRes.tokenTxHash || null);
         if (typeof sweepTx === "string" && sweepTx.length > 0) swap.counter_sweep_txid = sweepTx;
@@ -4735,6 +6565,11 @@ class MakerExecutor extends EventEmitter {
       }
       // N-3: validate only; the tombstone is committed when `live.js lock` reports a transaction hash.
       this._precheckFunding(swap.swap_id, hashlock, "lock_counter", now);
+      // [E3] Re-check the reservation right before the counter-lock (throws -> nothing is sent).
+      if (this.requireReservation) {
+        if (typeof this.adapters.ledgerCheck !== "function") throw new ExecutorStateError("RESERVATION_REFUSED", "no reservation ledger configured");
+        await this.adapters.ledgerCheck({ swap, quoteUnits: swap.locked_quote_units });
+      }
       if (typeof this.adapters.lockCounter === "function") {
         this._markNothingFundedFalse(swap.swap_id, now);
         this._beginFundingAttempt(swap, "lock_counter", now);
@@ -4743,14 +6578,17 @@ class MakerExecutor extends EventEmitter {
           const invokeLock = () => this.adapters.lockCounter(swap, lockTickArg, now);
           let res;
           try {
-            res = swap.chain === "eth" ? await this.enqueueEthTx(invokeLock) : await invokeLock();
+            res = isEvmChain(swap.chain) ? await this.enqueueEthTx(invokeLock) : await invokeLock();
           } catch (err) {
             const sent = err && typeof err.sentTxHash === "string" && HEX64_0X_RE.test(err.sentTxHash) ? err.sentTxHash : null;
             if (sent) {
               // The transaction left the machine: book it (tombstone + hash) even though the receipt wait failed.
+              // H2: mark funding_pending_reconciliation = true so _committedBuyQuoteUnits keeps counting locked_quote_units
+              // until on-chain counter-lock confirmation is observed.
+              swap.funding_pending_reconciliation = true;
               this._commitFunding(swap.swap_id, hashlock, "lock_counter", now, { txid: sent });
               this._recordFundingTxid(swap.swap_id, hashlock, "lock_counter", sent, now);
-            } else if (swap.chain === "eth" && typeof this.adapters.cancelIntent === "function") {
+            } else if (isEvmChain(swap.chain) && typeof this.adapters.cancelIntent === "function") {
               // N-2: no hash, no tombstone: a definite pre-send failure. Drop the intent so the engine can decide again
               // (swap-cli refuses when the chain or a mempool shows the send, or when the intent is too young).
               const c = await this._cancelHeldIntentBestEffort(swap, "lock_eth", now);
@@ -4758,7 +6596,9 @@ class MakerExecutor extends EventEmitter {
             }
             throw err;
           }
+          if (isEvmChain(swap.chain)) this._addGasSpent(swap, res);
           const txid = res && (res.txid || res.txHash || res.signature);
+          swap.funding_pending_reconciliation = false;
           if (txid) {
             this._commitFunding(swap.swap_id, hashlock, "lock_counter", now, { txid });
             this._recordFundingTxid(swap.swap_id, hashlock, "lock_counter", txid, now);
@@ -4780,17 +6620,19 @@ class MakerExecutor extends EventEmitter {
         return { dispatched: "would_reveal_counter" };
       }
       if (typeof this.adapters.revealCounter === "function") {
+        const shouldReplace = Boolean(swap.reveal_tx_hash && !swap.reveal_reverted);
         const revealOpts =
           action === "reveal_eth"
             ? {
                 live: this.live,
-                replace: Boolean(swap.reveal_tx_hash && !swap.reveal_reverted),
-                replaceTx: swap.reveal_tx_hash || null,
+                replace: shouldReplace,
+                replaceTx: shouldReplace ? swap.reveal_tx_hash : null,
               }
             : { live: this.live };
         const invokeRev = () => this.adapters.revealCounter(swap, tickRes, now, revealOpts);
         try {
-          const res = swap.chain === "eth" ? await this.enqueueEthTx(invokeRev) : await invokeRev();
+          const res = isEvmChain(swap.chain) ? await this.enqueueEthTx(invokeRev) : await invokeRev();
+          if (isEvmChain(swap.chain)) this._addGasSpent(swap, res);
           if (res && typeof res === "object") {
             const txHash = res.txHash || res.sentTxHash || null;
             if (typeof txHash === "string" && HEX64_0X_RE.test(txHash)) {
@@ -4799,6 +6641,9 @@ class MakerExecutor extends EventEmitter {
             }
             if (res.reverted === true && res.secretPublic === true) {
               swap.reveal_reverted = true;
+              swap.reveal_reverted_seen = true;
+            } else if (typeof txHash === "string" && HEX64_0X_RE.test(txHash)) {
+              swap.reveal_reverted = false;
             }
             swap.updated_at = now;
             this._persistState(now);
@@ -4861,7 +6706,11 @@ class MakerExecutor extends EventEmitter {
       }
       if (typeof this.adapters.refundCounter === "function") {
         const invokeRef = () => this.adapters.refundCounter(swap, tickRes, now);
-        const res = swap.chain === "eth" ? await this.enqueueEthTx(invokeRef) : await invokeRef();
+        const res = isEvmChain(swap.chain) ? await this.enqueueEthTx(invokeRef) : await invokeRef();
+        if (isEvmChain(swap.chain)) {
+          this._addGasSpent(swap, res);
+          this._persistState(now);
+        }
         return { dispatched: action, res };
       }
       return { dispatched: action };
@@ -4887,11 +6736,131 @@ class MakerExecutor extends EventEmitter {
   _bookResolvedFunding(swap, hv, tickRes, now) {
     if (!this.live) return;
     const blk = tickRes && tickRes.intent;
-    if (!isPlainObject(blk) || blk.status !== "resolved" || !isPlainObject(blk.intent)) return;
-    const kind = blk.intent.action === "fund_noid" ? "fund_htlc" : blk.intent.action === "lock_eth" ? "lock_counter" : null;
+    const intentResolved = isPlainObject(blk) && blk.status === "resolved" && isPlainObject(blk.intent);
+    let kind = null;
+    if (intentResolved) {
+      kind = blk.intent.action === "fund_noid" ? "fund_htlc" : blk.intent.action === "lock_eth" ? "lock_counter" : null;
+    }
+
+    const extractNoidFundingTxid = (tr) => {
+      if (!isPlainObject(tr)) return null;
+      const candidates = [
+        isPlainObject(tr.noid) ? tr.noid.funding_txid : null,
+        isPlainObject(tr.noid) && isPlainObject(tr.noid.confirmed_tx) ? tr.noid.confirmed_tx.txid : null,
+        tr.funding_txid,
+        tr.observed_funding_txid,
+      ];
+      for (const c of candidates) {
+        if (typeof c === "string" && c.trim().length > 0) return c.trim();
+      }
+      return null;
+    };
+
+    const tickNoidTxid = extractNoidFundingTxid(tickRes);
+    const nextPhaseRaw = tickRes && (tickRes.phase ?? tickRes.phase_after ?? tickRes.next_phase);
+    const nextPhase = typeof nextPhaseRaw === "string" ? nextPhaseRaw.trim().toLowerCase() : "";
+
+    // H2: Clear mempool counter-lock reconciliation flag on buy-noid swaps once on-chain counter lock is observed.
+    if (swap.side === "buy-noid" && swap.funding_pending_reconciliation === true) {
+      const counterLockObserved =
+        kind === "lock_counter" ||
+        POST_LOCK_BOB_PHASES.has(nextPhase) ||
+        (isPlainObject(tickRes) &&
+          ((isPlainObject(tickRes.eth) &&
+            (tickRes.eth.lock != null ||
+              (Array.isArray(tickRes.eth.locks) && tickRes.eth.locks.length > 0) ||
+              (typeof tickRes.eth.lock_count === "number" && tickRes.eth.lock_count > 0) ||
+              tickRes.eth.claimed != null ||
+              tickRes.eth.refunded != null)) ||
+            (isPlainObject(tickRes.sol) && tickRes.sol.lock != null)));
+      if (counterLockObserved) {
+        swap.funding_pending_reconciliation = false;
+        swap.updated_at = now;
+        this._persistState(now);
+      }
+    }
+
+    // M3: Only reconcile NOID funding from tickSwap when 18-block finality is proven
+    // (`POST_FUND_NOID_PHASES` i.e. "funding_final" or later, OR `tickRes.noid.instance_final === true`),
+    // NEVER on a 0/1-conf `funded` / `tickRes.noid.instance != null` observation and NEVER while a `fund_noid` intent is still held!
+    const isFundNoidHeld =
+      isPlainObject(blk) &&
+      blk.status === "held" &&
+      isPlainObject(blk.intent) &&
+      blk.intent.action === "fund_noid";
+    const noidFinalProven =
+      isPlainObject(tickRes) &&
+      (POST_FUND_NOID_PHASES.has(nextPhase) ||
+        tickRes.observed_noid_final === true ||
+        tickRes.noid_funded_final === true ||
+        (isPlainObject(tickRes.noid) && tickRes.noid.instance_final === true));
+
+    if (
+      !kind &&
+      !isFundNoidHeld &&
+      swap.side === "sell-noid" &&
+      swap.role === "alice" &&
+      !swap.funded_txid &&
+      noidFinalProven
+    ) {
+      kind = "fund_htlc";
+    }
     if (!kind) return;
+
     const hashlock = this._resolveSwapHashlock(swap, hv, tickRes);
     if (!hashlock) return;
+
+    if (kind === "fund_htlc") {
+      // Prefer a real 64-hex txid from tickRes or existing swap state.
+      const existingHexTxid =
+        typeof swap.funded_txid === "string" && HEX64_RE.test(swap.funded_txid) ? swap.funded_txid : null;
+      const tickHexTxid = tickNoidTxid && HEX64_RE.test(tickNoidTxid) ? tickNoidTxid : null;
+      const resolvedHexTxid = tickHexTxid || existingHexTxid;
+
+      // M3: If intent resolved before 18-block finality (e.g. 0/1-conf "funded"), NEVER burn a synthetic
+      // non-hex "confirmed-via-chain" tombstone or a `txid: null` permanent tombstone (which would trap
+      // _reconcileExpiredFundingFromSync on pre-finality reorg!). Only record a permanent tombstone with a
+      // valid 64-hex txid OR once `noidFinalProven === true`.
+      if (intentResolved && !noidFinalProven) {
+        if (resolvedHexTxid) {
+          this._commitFunding(swap.swap_id, hashlock, "fund_htlc", now, { txid: resolvedHexTxid });
+          this._recordFundingTxid(swap.swap_id, hashlock, "fund_htlc", resolvedHexTxid, now);
+          swap.funding_attempt_kind = null;
+          swap.funding_attempt_at = null;
+          swap.funding_intent_recorded = true;
+          swap.funding_pending_reconciliation = false;
+          swap.updated_at = now;
+          this._markNothingFundedFalse(swap.swap_id, now);
+          this._persistState(now);
+        } else if (this.state.fundedSwapIds[swap.swap_id]) {
+          this._endFundingAttempt(swap, now);
+        } else {
+          swap.funding_intent_recorded = true;
+          swap.funding_pending_reconciliation = true;
+          swap.updated_at = now;
+          this._markNothingFundedFalse(swap.swap_id, now);
+          this._persistState(now);
+        }
+        return;
+      }
+
+      // 18-block finality is proven: prefer real 64-hex txid, falling back to tickNoidTxid or "confirmed-via-chain".
+      const txid = resolvedHexTxid || tickNoidTxid || "confirmed-via-chain";
+      this._commitFunding(swap.swap_id, hashlock, "fund_htlc", now, { txid });
+      this._recordFundingTxid(swap.swap_id, hashlock, "fund_htlc", txid, now);
+      swap.funding_attempt_kind = null;
+      swap.funding_attempt_at = null;
+      swap.funding_intent_recorded = true;
+      swap.funding_pending_reconciliation = false;
+      swap.updated_at = now;
+      this._markNothingFundedFalse(swap.swap_id, now);
+      this._persistState(now);
+      return;
+    }
+
+    if (kind === "lock_counter") {
+      swap.funding_pending_reconciliation = false;
+    }
     if (this.state.fundedSwapIds[swap.swap_id]) {
       this._endFundingAttempt(swap, now);
       return;
@@ -4922,7 +6891,7 @@ class MakerExecutor extends EventEmitter {
       }
       return res || { cancelled: false, refused: true };
     } catch (e) {
-      return { cancelled: false, refused: true, message: redactUrls(e && e.message ? e.message : "cancel failed") };
+      return { cancelled: false, refused: true, message: redactPaths(redactUrls(e && e.message ? e.message : "cancel failed")) };
     }
   }
 
@@ -4977,6 +6946,9 @@ class MakerExecutor extends EventEmitter {
       if (this._inFlightFunding.has(swap.swap_id) || swap.funding_quarantined || typeof this.adapters.fundHtlc !== "function") {
         return { dispatched: null };
       }
+      if (Number.isSafeInteger(swap.funding_retry_after) && now < swap.funding_retry_after) {
+        return { dispatched: "fund_noid_backoff", txid: null };
+      }
       if (!due) return { dispatched: null };
       if (attempts >= this.intentRedispatchMax) return exhausted();
       swap.held_intent_last_attempt_at = now; // rate-limit; adopting/cancelling is not a re-dispatch, so it is not counted
@@ -4999,6 +6971,8 @@ class MakerExecutor extends EventEmitter {
           const st = await this._vaultCall("mmVaultSync", { vaultPath: swap.vault_path });
           this._lastVaultStatus = st;
           this._lastVaultSyncAt = now;
+          this._reconcileExpiredFundingFromSync(swap.vault_path, st, now);
+          this._reconcileConfirmedFundingFromSync(swap.vault_path, st, now);
           idle = isPlainObject(st) && st.ok === true && st.busy_pending_tx === false && st.closed !== true;
         } catch {
           idle = false;
@@ -5006,11 +6980,35 @@ class MakerExecutor extends EventEmitter {
       }
       if (!idle) return { dispatched: "held_fund_vault_not_idle" };
       const c = await this._cancelHeldIntentBestEffort(swap, "fund_noid", now, { walletChecked: true });
-      return { dispatched: c.cancelled ? "held_fund_cancelled" : "held_fund_cancel_refused", reason: c.message || null };
+      if (c.cancelled) return { dispatched: "held_fund_cancelled", reason: null };
+      // If cancel was refused ONLY because `min_cancel_age_s` (600 s on Sepolia/mainnet) has not elapsed yet, yet we have
+      // just proved the vault is live-synced, idle, and has `no_pending_tx`, AND `swap-cli tick`'s fresh decision right now
+      // is still `fund_noid` with no `ALERT:`, re-dispatch `_executeFreshFunding` under the existing held intent instead of
+      // stalling for 10+ minutes past `funding_retry_after` (allowed ONLY after a clean pre-persist refusal or a proven
+      // 18-block-finality expired funding tx — never for an unattributed crash-recovered held intent like W4-4).
+      const notes = Array.isArray(tickRes && tickRes.notes) ? tickRes.notes : [];
+      const freshFund = notes.includes("held: fresh decision was fund_noid");
+      const hasAlert = notes.some((n) => typeof n === "string" && n.startsWith("ALERT:"));
+      const canRetryUnderHeldIntent =
+        (Number.isSafeInteger(swap.funding_refusal_count) && swap.funding_refusal_count > 0) ||
+        (Number.isSafeInteger(swap.funding_expired_retries) && swap.funding_expired_retries > 0);
+      if (
+        !swap.funding_intent_recorded &&
+        !swap.funded_txid &&
+        !swap.funding_quarantined &&
+        !swap.funding_attempt_kind &&
+        canRetryUnderHeldIntent &&
+        freshFund &&
+        !hasAlert &&
+        /younger than \d+ s/i.test(String(c.message || ""))
+      ) {
+        return this._executeFreshFunding(swap, hv, hashlock, now);
+      }
+      return { dispatched: "held_fund_cancel_refused", reason: c.message || null };
     }
 
     if (held.kind === "lock_eth") {
-      if (swap.chain !== "eth") return { dispatched: null };
+      if (!isEvmChain(swap.chain)) return { dispatched: null };
       if (swap.counter_lock_txid) return { dispatched: "held_lock_in_flight" };
       if (this._inFlightFunding.has(swap.swap_id) || swap.funding_quarantined) return { dispatched: null };
       if (!due) return { dispatched: null };
@@ -5025,6 +7023,46 @@ class MakerExecutor extends EventEmitter {
     }
 
     if (held.kind === "reveal_eth") {
+      // Mined & reverted reveal tx: the secret is ALREADY PUBLIC on chain! Do NOT deadlock behind `if (swap.reveal_tx_hash)`:
+      // clear the reverted tx hash and re-dispatch a fresh non-`--replace` claim under a bounded retry cap while inside `late_cutoff`.
+      if (swap.reveal_reverted === true) {
+        swap.reveal_reverted_seen = true;
+        const lateCutoff = Number.isSafeInteger(held.params.late_cutoff) ? held.params.late_cutoff : null;
+        if ((lateCutoff !== null && now >= lateCutoff) || (tickRes && tickRes.reveal_cutoff_passed === true)) {
+          this._flagOperatorAttention(
+            swap,
+            "REVEAL_WINDOW_CLOSED",
+            `reverted reveal ${swap.reveal_tx_hash || "(unknown)"} (secret is ALREADY PUBLIC on chain) is past T_reveal - DE (${lateCutoff ?? "cutoff"}); cannot resend`,
+            now,
+          );
+          return { dispatched: "held_reveal_reverted_window_closed" };
+        }
+        const resends = Number.isSafeInteger(swap.reveal_resend_count) ? swap.reveal_resend_count : 0;
+        if (resends >= MAX_REVEAL_RESEND_RETRIES) {
+          this._flagOperatorAttention(
+            swap,
+            "REVEAL_REVERTED_EXHAUSTED",
+            `reverted reveal ${swap.reveal_tx_hash || "(unknown)"} (secret is ALREADY PUBLIC on chain) exhausted ${resends} fresh resend attempt(s)`,
+            now,
+          );
+          return { dispatched: "held_reveal_reverted_exhausted" };
+        }
+        const prevTx = swap.reveal_tx_hash;
+        swap.reveal_resend_count = resends + 1;
+        swap.reveal_tx_hash = null;
+        swap.reveal_reverted = false;
+        swap.reveal_sent_at = null;
+        swap.reveal_bump_count = 0;
+        swap.updated_at = now;
+        this._persistState(now);
+        this.emit("reveal-reverted-resend", {
+          swap_id: swap.swap_id,
+          previous_tx_hash: prevTx,
+          resends: swap.reveal_resend_count,
+          secret_public: true,
+        });
+        return this._dispatchSettlementAction(swap, synth, now, { redispatch: true });
+      }
       // The reveal is chased by `_maybeBumpReveal`; only a reveal that was NEVER sent is re-dispatched here.
       if (swap.reveal_tx_hash) return { dispatched: "held_reveal_in_flight" };
       if (!due) return { dispatched: null };
@@ -5052,7 +7090,7 @@ class MakerExecutor extends EventEmitter {
    * says. `live.js claim --replace` refuses a transaction that is already mined, which ends the loop on its own.
    */
   async _maybeBumpReveal(swap, tickRes, now) {
-    if (!this.live || swap.chain !== "eth" || swap.role !== "alice") return null;
+    if (!this.live || !isEvmChain(swap.chain) || swap.role !== "alice") return null;
     if (!swap.reveal_tx_hash || swap.reveal_reverted === true || swap.terminal_phase !== null) return null;
     if (typeof this.adapters.revealCounter !== "function") return null;
     const blk = tickRes && tickRes.intent;
@@ -5085,6 +7123,25 @@ class MakerExecutor extends EventEmitter {
       this._flagOperatorAttention(swap, "REVEAL_BUMPS_EXHAUSTED", `${bumps} fee bumps of ${swap.reveal_tx_hash} did not get it mined`, now);
       return { bumped: false, reason: "bumps_exhausted" };
     }
+    // Check whether the configured fee ceiling prevents meeting live.js's +12.5% replacement floor before invoking revealCounter
+    // (otherwise live.js refuses on bump #6 at a 3x ceiling and 3 ticks later trips the consecutiveSettlementErrors engine halt!).
+    if (this.ethBaseFeeCapGwei !== null) {
+      const prevCap = escalateGweiWei(this.ethBaseFeeCapGwei, bumps, this.ethFeeCeilingFactor);
+      const nextCap = escalateGweiWei(this.ethBaseFeeCapGwei, bumps + 1, this.ethFeeCeilingFactor);
+      if (prevCap !== null && nextCap !== null && nextCap * 8n < prevCap * 9n) {
+        swap.reveal_bump_count = this.revealBumpMax;
+        swap.reveal_sent_at = now;
+        swap.updated_at = now;
+        this._persistState(now);
+        this._flagOperatorAttention(
+          swap,
+          "REVEAL_BUMPS_EXHAUSTED",
+          `reveal ${swap.reveal_tx_hash} reached fee ceiling (${escalateGwei(this.ethBaseFeeCapGwei, bumps, this.ethFeeCeilingFactor)} gwei after ${bumps} bump(s)); cannot meet +12.5% replacement floor`,
+          now,
+        );
+        return { bumped: false, reason: "fee_ceiling_reached" };
+      }
+    }
     const invoke = () =>
       this.adapters.revealCounter(swap, tickRes, now, {
         live: this.live,
@@ -5094,11 +7151,16 @@ class MakerExecutor extends EventEmitter {
       });
     try {
       const res = await this.enqueueEthTx(invoke);
+      this._clearDegraded("reveal_bump");
+      this._addGasSpent(swap, res);
       const txHash = res && (res.txHash || res.sentTxHash);
       swap.reveal_bump_count = bumps + 1;
       swap.reveal_sent_at = now;
       if (typeof txHash === "string" && HEX64_0X_RE.test(txHash)) swap.reveal_tx_hash = txHash;
-      if (res && res.reverted === true && res.secretPublic === true) swap.reveal_reverted = true;
+      if (res && res.reverted === true && res.secretPublic === true) {
+        swap.reveal_reverted = true;
+        swap.reveal_reverted_seen = true;
+      }
       swap.updated_at = now;
       this._persistState(now);
       this.emit("reveal-bumped", { swap_id: swap.swap_id, tx_hash: swap.reveal_tx_hash, bumps: swap.reveal_bump_count });
@@ -5111,13 +7173,98 @@ class MakerExecutor extends EventEmitter {
         swap.updated_at = now;
         this._persistState(now);
       }
-      // Already mined / nothing to replace: the loop is over, not an error.
-      const msg = String(err && err.message ? err.message : "");
-      if (/already mined|nothing to replace/i.test(msg) || (err && /already mined|nothing to replace/i.test(String(err.stderr || "")))) {
+      const combined = `${err && err.message ? err.message : ""}\n${err && err.stderr ? err.stderr : ""}`;
+      // Already mined / claimed on chain: the loop is over, not an error.
+      if (/already mined|already claimed/i.test(combined)) {
         swap.reveal_sent_at = now; // re-arm the clock; the next tick sees the mined reveal and the loop ends by itself
         swap.updated_at = now;
         this._persistState(now);
         return { bumped: false, reason: "already_mined" };
+      }
+      // Transient load-balanced RPC lag: the chosen node does not yet see the pending reveal tx. Note degraded without halting the engine.
+      if (/is not known to this node/i.test(combined)) {
+        this._noteDegraded("reveal_bump", err, now, swap.chain);
+        swap.reveal_sent_at = now;
+        swap.updated_at = now;
+        this._persistState(now);
+        return { bumped: false, reason: "rpc_tx_unknown" };
+      }
+      // Dropped/evicted from mempool (or mined right before this tick saw it): clear stale tx hash and immediately retry a fresh
+      // non-`--replace` claim while inside `late_cutoff` (live.js checks on-chain `lock.claimed` before broadcasting).
+      if (/nothing to replace|no pending transaction/i.test(combined)) {
+        const droppedTx = swap.reveal_tx_hash;
+        const resends = Number.isSafeInteger(swap.reveal_resend_count) ? swap.reveal_resend_count : 0;
+        swap.reveal_tx_hash = null;
+        swap.reveal_reverted = false;
+        swap.reveal_sent_at = null;
+        swap.reveal_bump_count = 0;
+        swap.updated_at = now;
+        if ((lateCutoff !== null && now >= lateCutoff) || (tickRes && tickRes.reveal_cutoff_passed === true)) {
+          this._persistState(now);
+          this._flagOperatorAttention(
+            swap,
+            "REVEAL_WINDOW_CLOSED",
+            `dropped reveal ${droppedTx || "(unknown)"} is past T_reveal - DE (${lateCutoff ?? "cutoff"}); cannot resend`,
+            now,
+          );
+          return { bumped: false, reason: "window_closed" };
+        }
+        if (resends >= MAX_REVEAL_RESEND_RETRIES) {
+          this._persistState(now);
+          this._flagOperatorAttention(
+            swap,
+            "REVEAL_RESEND_EXHAUSTED",
+            `dropped reveal ${droppedTx || "(unknown)"} exhausted ${resends} fresh resend attempt(s)`,
+            now,
+          );
+          return { bumped: false, reason: "resend_exhausted" };
+        }
+        swap.reveal_resend_count = resends + 1;
+        this._persistState(now);
+        const invokeFresh = () =>
+          this.adapters.revealCounter(swap, tickRes, now, {
+            live: this.live,
+            replace: false,
+            replaceTx: null,
+          });
+        try {
+          const freshRes = await this.enqueueEthTx(invokeFresh);
+          this._clearDegraded("reveal_bump");
+          this._addGasSpent(swap, freshRes);
+          const freshHash = freshRes && (freshRes.txHash || freshRes.sentTxHash);
+          if (typeof freshHash === "string" && HEX64_0X_RE.test(freshHash)) {
+            swap.reveal_tx_hash = freshHash;
+            swap.reveal_sent_at = now;
+          }
+          if (freshRes && freshRes.reverted === true && freshRes.secretPublic === true) {
+            swap.reveal_reverted = true;
+            swap.reveal_reverted_seen = true;
+          }
+          swap.updated_at = now;
+          this._persistState(now);
+          this.emit("reveal-resent", {
+            swap_id: swap.swap_id,
+            previous_tx_hash: droppedTx,
+            tx_hash: swap.reveal_tx_hash,
+            resends: swap.reveal_resend_count,
+            reason: "dropped_tx",
+          });
+          return { bumped: true, resent: true, reason: "dropped_tx_resent", tx_hash: swap.reveal_tx_hash };
+        } catch (freshErr) {
+          if (freshErr && typeof freshErr.sentTxHash === "string" && HEX64_0X_RE.test(freshErr.sentTxHash)) {
+            swap.reveal_tx_hash = freshErr.sentTxHash;
+            swap.reveal_sent_at = now;
+            swap.updated_at = now;
+            this._persistState(now);
+          }
+          const freshCombined = `${freshErr && freshErr.message ? freshErr.message : ""}\n${freshErr && freshErr.stderr ? freshErr.stderr : ""}`;
+          if (/already mined|already claimed/i.test(freshCombined)) {
+            swap.updated_at = now;
+            this._persistState(now);
+            return { bumped: false, reason: "already_mined" };
+          }
+          throw freshErr;
+        }
       }
       throw err;
     }
@@ -5144,10 +7291,36 @@ class MakerExecutor extends EventEmitter {
   }
 
   async _tickActiveSwapsUnlocked(ts) {
+    this._lagCycle = { noted: new Set(), clean: new Set(), evmTicked: new Set() };
+    let out;
+    try {
+      out = await this._tickActiveSwapsCycleUnlocked(ts);
+    } finally {
+      const c = this._lagCycle;
+      this._lagCycle = null;
+      for (const key of c.clean) if (!c.noted.has(key)) this._clearNodeLag(key);
+      // An Ethereum-type lag that nothing reads any more (its swap ended, was parked, or never reached the tick: a hand-over read that
+      // lagged once) would hold offers and reach the 30-minute halt with no node behind it: it ends when no swap of that chain was ticked
+      // and none saw it lag in this cycle. A real lag that holds offers is still the price engine's own (producer:evm).
+      for (const key of [...this._nodeLags.keys()]) {
+        if (!key.startsWith("engine:evm:") || c.noted.has(key)) continue;
+        if (!c.evmTicked.has(key.slice("engine:evm:".length))) this._clearNodeLag(key);
+      }
+    }
+    // F5: the 30-minute lag halt is checked here too, not only when the price engine polls: while draining (no producer) a node that stays
+    // behind still stops the engine and raises the alert. Active swaps keep being ticked after a halt.
+    if (this.live && (await this._haltOnPersistentLagUnlocked(ts))) out.nodeLagHalted = true;
+    return out;
+  }
+
+  async _tickActiveSwapsCycleUnlocked(ts) {
+    // M4: If any wraps were dropped under rate/concurrency caps, cycle the wrap subscription once cleared.
+    this._cycleWrapSubIfDropped(ts);
     const swapIds = Object.keys(this.state.activeSwaps).sort();
     const results = [];
     let cycleErrors = 0;
     let tickedCount = 0;
+    let cleanTickedCount = 0;
     let syncedCleanly = false;
 
     // [C-5] Sync mm-vault at the start of every live settlement tick when vaultPath is configured. N-4: serialised behind the
@@ -5164,9 +7337,13 @@ class MakerExecutor extends EventEmitter {
       try {
         this._lastVaultStatus = await this._vaultCall("mmVaultSync", { vaultPath: this.vaultPath });
         this._lastVaultSyncAt = ts;
+        this._reconcileExpiredFundingFromSync(this.vaultPath, this._lastVaultStatus, ts);
+        this._reconcileConfirmedFundingFromSync(this.vaultPath, this._lastVaultStatus, ts);
         syncedCleanly = true;
         this._clearDegraded("vault_sync");
         this._clearDegraded("vault_sync_startup");
+        // F5: the vault sync reads the Parano1d node only: it ends a Parano1d lag, never an Ethereum, Base or Arbitrum one
+        this._cleanNodeRead("engine:noid");
       } catch (e) {
         if (isTransientReadError(e)) {
           this._noteDegraded("vault_sync", e, ts);
@@ -5198,6 +7375,7 @@ class MakerExecutor extends EventEmitter {
               await this.driveHandover(swap, hv, tOut, ts);
             }
             if (swap.terminal_phase !== null) {
+              cleanTickedCount += 1;
               results.push({ swap_id: swapId, terminal_phase: swap.terminal_phase });
               return;
             }
@@ -5249,20 +7427,48 @@ class MakerExecutor extends EventEmitter {
             return;
           }
 
+          // [v0.8.0] Alice's tick waits for Bob's signed `checked`: an applied tick in `created` records a fund_noid intent.
+          if (this._awaitingHandoverCheck(swap, hv)) {
+            results.push({ swap_id: swapId, phase: swap.phase, terminal_phase: null, dispatched: null, skipped: "awaiting_handover_check" });
+            return;
+          }
+
           if (typeof this.adapters.tickSwap === "function") {
             let tickRes;
+            if (this._lagCycle && isEvmChain(swap.chain)) this._lagCycle.evmTicked.add(swap.chain);
+            // While a pre-persist funding refusal is in backoff, observe read-only so `swap-cli tick --apply` does not
+            // record a stranded `fund_noid` pending_intent on disk before we are even allowed to retry funding.
+            const inFundingBackoff =
+              this.live &&
+              swap.role === "alice" &&
+              !swap.funding_intent_recorded &&
+              !swap.funded_txid &&
+              !swap.funding_attempt_kind &&
+              Number.isSafeInteger(swap.funding_retry_after) &&
+              ts < swap.funding_retry_after;
             try {
-              tickRes = await this.adapters.tickSwap(swap, ts, { live: this.live });
+              tickRes = await this.adapters.tickSwap(swap, ts, inFundingBackoff ? { live: this.live, readOnly: true } : { live: this.live });
             } catch (te) {
               // N-4: a failed READ (node unreachable, timeout) skips this swap for this cycle; it is not a settlement fault.
               if (isTransientReadError(te)) {
-                this._noteDegraded("tick", te, ts);
-                results.push({ swap_id: swapId, skipped: "transient_read_error", error: redactUrls(te.message || "") });
+                this._noteDegraded("tick", te, ts, swap.chain);
+                results.push({ swap_id: swapId, skipped: "transient_read_error", error: redactPaths(redactUrls(te.message || "")) });
                 return;
               }
               throw te;
             }
             this._clearDegraded("tick");
+            this._clearDegraded("handover_check");
+            // F5: swap-cli's tick waits (it does not fail) when a node lags: "eth latest block time trails the clock ... the node lags".
+            // That wait is a lag on record; a tick of an EVM swap with no lag in its answer is a clean read of that chain's node.
+            const tickLag = tickLagReason(tickRes);
+            if (tickLag) this._noteNodeLag(this._engineLagKey(tickLag, swap.chain), ob.sanitizeDisplayText(redactPaths(redactUrls(tickLag)), 200), ts);
+            const head = evmHeadLagOf(tickRes, swap);
+            if (head) {
+              const key = this._engineLagKey("eth latest block time trails", swap.chain);
+              if (head.lag) this._noteNodeLag(key, head.lag, ts);
+              else if (!(tickLag && lagKindOf(tickLag) === "evm")) this._cleanNodeRead(key);
+            }
             const nextPhase = tickRes && (tickRes.phase ?? tickRes.phase_after ?? tickRes.next_phase);
             if (typeof nextPhase === "string" && nextPhase.length > 0 && this.live) {
               swap.phase = nextPhase;
@@ -5280,17 +7486,31 @@ class MakerExecutor extends EventEmitter {
             const bumped = await this._maybeBumpReveal(swap, tickRes, ts);
             if (bumped && bumped.bumped && !dispatched.dispatched) dispatched = { dispatched: "reveal_bumped", res: bumped };
             const terminal = mapTerminalPhase(nextPhase);
-            if (terminal && this.live) {
+            if (terminal && this.live && !inFundingBackoff) {
               await this._finalizeSwapTerminal(swap, terminal, ts);
+            } else if (
+              !terminal &&
+              isProvablyUnstartedAbort(swap, tickRes, {
+                live: this.live,
+                inFundingBackoff,
+                inFlightFunding: this._inFlightFunding,
+              })
+            ) {
+              swap.phase = "aborted";
+              await this._finalizeSwapTerminal(swap, "aborted", ts);
             } else {
               this._persistState(ts);
             }
+            this._clearDegraded("swap_tick");
+            cleanTickedCount += 1;
             results.push({
               swap_id: swapId,
               phase: this.live ? swap.phase : nextPhase || swap.phase,
               terminal_phase: swap.terminal_phase,
               dispatched: dispatched.dispatched,
             });
+          } else {
+            cleanTickedCount += 1;
           }
         } catch (e) {
           // [H-3] Quarantine DOUBLE_FUND_BLOCKED / MISSING_HASHLOCK on this swap, halt & withdraw quotes,
@@ -5299,20 +7519,29 @@ class MakerExecutor extends EventEmitter {
             swap.funding_quarantined = true;
             swap.updated_at = ts;
             cycleErrors += 1;
-            results.push({ swap_id: swapId, error: e.message, code: e.code, quarantined: true });
+            results.push({ swap_id: swapId, error: redactPaths(redactUrls(e.message || "")), code: e.code, quarantined: true });
             await this._haltUnlocked(e.code, ts, [swapId]);
             return;
           }
+          // F5 / M5: an action (fund-htlc, reveal bump, intent reconciliation, claim) refused because a node lags
+          // or hit a transient RPC/lock read error sent nothing: note degraded without feeding the permanent breaker.
+          if (isNodeLagError(e) || isTransientReadError(e)) {
+            const skipKind = isNodeLagError(e) ? "node_lag" : "transient_read_error";
+            this._noteDegraded("swap_tick", e, ts, swap.chain);
+            results.push({ swap_id: swapId, skipped: skipKind, error: redactPaths(redactUrls(e && e.message ? e.message : "")) });
+            return;
+          }
           cycleErrors += 1;
-          results.push({ swap_id: swapId, error: redactUrls(e ? e.message : "tick failed") });
-          await this._recordErrorAndCheckBreaker("settlement", e ? e.message : "tick failed", ts);
+          const safeErr = redactPaths(redactUrls(e && e.message ? e.message : "tick failed"));
+          results.push({ swap_id: swapId, error: safeErr });
+          await this._recordErrorAndCheckBreaker("settlement", safeErr, ts);
         }
       });
     }
 
-    // N-4: reset the settlement error counter on ANY clean signal (a vault sync that succeeded, or a swap that ticked with
-    // no error), idle or not. Only an idle cycle that did nothing at all (throttled, no swaps) leaves it alone.
-    if (cycleErrors === 0 && (tickedCount > 0 || syncedCleanly)) {
+    // N-4 / M5: reset the settlement error counter only on a genuinely clean signal (when active swaps exist, at least one
+    // swap must finish its tick cleanly without hitting a transient skip/catch; when idle, a clean vault sync resets it).
+    if (cycleErrors === 0 && (cleanTickedCount > 0 || (tickedCount === 0 && syncedCleanly))) {
       this.state.consecutiveSettlementErrors = 0;
     }
     this.recoveryPending = this.hasActivePreRestartSwaps();
@@ -5399,6 +7628,8 @@ function acknowledgeParkedSwap(stateDir, swapIdOrPrefix, opts = {}) {
 }
 
 module.exports = {
+  engineContractVersion,
+  swapContractVersion,
   acknowledgeParkedSwap,
   PRESETS,
   REQUIRED_LIVE_ADAPTERS,
@@ -5409,16 +7640,25 @@ module.exports = {
   DEFAULT_MAX_CONCURRENT_SWAPS,
   DEFAULT_MAX_QUOTE_AGE_S,
   DEFAULT_MAX_CONSECUTIVE_ERRORS,
+  MAX_REVEAL_RESEND_RETRIES,
+  escalateGwei,
   ExecutorStateError,
   redactUrls,
+  redactPaths,
+  computeEvmGasReserveWei,
   buildMinimalChildEnv,
   deriveEthLockApproval,
   normalizeActionName,
   mapTerminalPhase,
+  isProvablyUnstartedAbort,
   extractHashlockFromBundleText,
   extractContractRootFromBundleText,
   writeFileAtomic0600,
   execFileRaw,
+  isTransientReadError,
   createCliAdapters,
   MakerExecutor,
+  // F5 / P2-1: which node a lag message is about, and what a tick's head times say (tests)
+  lagKindOf,
+  evmHeadLagOf,
 };

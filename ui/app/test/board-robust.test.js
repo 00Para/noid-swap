@@ -102,7 +102,7 @@ test("a counterparty that sends eight oversized messages ahead of their turn can
   const alice = makeConsole("alice", shared);
   const raw = rawTaker(alice, shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     await raw.take();
     await drive([alice], () => alice.host.m.phase === "await_addresses", { what: "the accept" });
     for (let seq = 4; seq <= 11; seq++) await raw.send(seq, "bundle", { bundle: "x".repeat(39000), digest: "a".repeat(64) });
@@ -131,7 +131,7 @@ test("a state that cannot be saved: nothing escapes the relay callback, the stat
   const alice = makeConsole("alice", shared, { deps: { writeHandover: failing } });
   const bob = makeConsole("bob", shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     await until(() => bob.host.offers().length === 1, 3000, "the offer on the board");
     const before = JSON.stringify(alice.host.m.snapshot());
     const peerBefore = alice.host.hs.peer_key;
@@ -161,7 +161,7 @@ test("onWrap never throws, whatever the handler raises; a message dropped after 
   const shared = makeShared();
   const alice = makeConsole("alice", shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     alice.host.onWrapNow = () => {
       throw new Error("boom");
     };
@@ -186,7 +186,7 @@ test("the tip read: a promise that rejects, and a callback whose state cannot be
   try {
     // 1. the read rejects: the board is cancelled (as before), nothing is unhandled
     const c1 = makeConsole("alice", makeShared(), { deps: { readTip: () => Promise.reject(new Error("node down")) } });
-    c1.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await c1.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     c1.host.taskTip();
     await new Promise((r) => setTimeout(r, 30));
     assert.ok(c1.host.hs.stopped, "the board was cancelled, as before");
@@ -194,7 +194,7 @@ test("the tip read: a promise that rejects, and a callback whose state cannot be
     // 2. the read rejects and the save of the cancel fails: nothing escapes, the state is as it was
     let fail = false;
     const c2 = makeConsole("alice", makeShared(), { deps: { readTip: () => Promise.reject(new Error("node down")), writeHandover: (...a) => (fail ? (() => { throw Object.assign(new Error("x"), { code: "EIO" }); })() : writeHandover(...a)) } });
-    c2.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await c2.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     fail = true;
     c2.host.taskTip();
     await new Promise((r) => setTimeout(r, 30));
@@ -205,7 +205,7 @@ test("the tip read: a promise that rejects, and a callback whose state cannot be
     // 3. the read answers and the save of the fact fails
     let fail3 = false;
     const c3 = makeConsole("alice", makeShared(), { deps: { readTip: async () => 123456, writeHandover: (...a) => (fail3 ? (() => { throw Object.assign(new Error("x"), { code: "EIO" }); })() : writeHandover(...a)) } });
-    c3.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await c3.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     const snap = JSON.stringify(c3.host.m.snapshot());
     fail3 = true;
     c3.host.taskTip();

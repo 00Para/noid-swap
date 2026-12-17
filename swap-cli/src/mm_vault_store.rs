@@ -181,9 +181,21 @@ impl PendingVaultSend {
     ///   inside the successor opening's root address.
     /// - `FundHtlc` inside the current period (`call_height < state.accounting.next_boundary_height`):
     ///   `min(anchor_height + B_EPOCH, next_boundary_height - 1, recover_at - 1)`.
+    /// - In all cases, if `next_auth_boundary(call_height)` is `Some(b)`, clamped to `b - 1`
+    ///   because a proof built at `call_height` is invalid from height `b` onward.
     pub fn effective_last_valid_height(&self, state: &MmVaultState) -> u64 {
+        self.effective_last_valid_height_with_boundaries(state, crate::params::AUTH_BOUNDARIES)
+    }
+
+    /// Testable variant of [`Self::effective_last_valid_height`] accepting an explicit
+    /// owner-authorization boundary list.
+    pub fn effective_last_valid_height_with_boundaries(
+        &self,
+        state: &MmVaultState,
+        boundaries: &[u64],
+    ) -> u64 {
         let epoch_end = self.anchor_height.saturating_add(B_EPOCH);
-        match self.kind {
+        let raw = match self.kind {
             VaultTxKind::Recover => epoch_end,
             VaultTxKind::FundHtlc => {
                 if self.call_height >= state.accounting.next_boundary_height {
@@ -194,12 +206,27 @@ impl PendingVaultSend {
                         .min(state.params.recover_at.saturating_sub(1))
                 }
             }
+        };
+        match crate::params::next_auth_boundary_in(self.call_height, boundaries) {
+            Some(b) => raw.min(b.saturating_sub(1)),
+            None => raw,
         }
     }
 
     /// Tip height from which any possible effect of this transaction is final (`effective_last_valid_height + 18`).
     pub fn effective_final_after_tip(&self, state: &MmVaultState) -> u64 {
         self.effective_last_valid_height(state)
+            .saturating_add(NOID_FINALITY_DEPTH)
+    }
+
+    /// Testable variant of [`Self::effective_final_after_tip`] accepting an explicit
+    /// owner-authorization boundary list.
+    pub fn effective_final_after_tip_with_boundaries(
+        &self,
+        state: &MmVaultState,
+        boundaries: &[u64],
+    ) -> u64 {
+        self.effective_last_valid_height_with_boundaries(state, boundaries)
             .saturating_add(NOID_FINALITY_DEPTH)
     }
 
@@ -558,6 +585,12 @@ pub struct MmVaultState {
     pub history: Vec<VaultTransitionRecord>,
     #[serde(default)]
     pub pending_tx: Option<PendingVaultSend>,
+    /// Crash-durable record of the most recently cleared expired `pending_tx` (set on
+    /// `cleared_expired_pending_tx`, cleared when a new `pending_tx` is persisted or confirmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleared_pending_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleared_pending_kind: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1169,6 +1202,8 @@ impl MmVaultState {
             history_pruned_count: 0,
             history: Vec::new(),
             pending_tx: None,
+            last_cleared_pending_txid: None,
+            last_cleared_pending_kind: None,
         };
         state.validate()?;
         Ok(state)
@@ -1891,6 +1926,27 @@ impl MmVaultState {
             }
         }
 
+        match (
+            self.last_cleared_pending_txid.as_deref(),
+            self.last_cleared_pending_kind.as_deref(),
+        ) {
+            (None, None) => {}
+            (Some(txid), Some(kind)) => {
+                validate_canonical_lower_fixed_hex("last_cleared_pending_txid", txid, 32)?;
+                if kind != "fund_htlc" && kind != "recover" {
+                    return Err(format!(
+                        "last_cleared_pending_kind must be \"fund_htlc\" or \"recover\" (got {kind:?})"
+                    ));
+                }
+            }
+            _ => {
+                return Err(
+                    "last_cleared_pending_txid and last_cleared_pending_kind must both be set or both be absent"
+                        .to_string(),
+                );
+            }
+        }
+
         Ok(mm_params)
     }
 
@@ -2568,5 +2624,43 @@ mod tests {
         opts.open(lock1.path()).unwrap();
         let err_replaced = lock1.verify_still_bound().unwrap_err();
         assert!(err_replaced.contains("replaced"), "{err_replaced}");
+    }
+
+    #[test]
+    fn last_cleared_pending_fields_roundtrip_and_validation() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("cleared-meta.mm-vault.json");
+        let mut st = MmVaultState::new("cleared-meta".to_string(), sample_params()).unwrap();
+        st.last_cleared_pending_txid = Some("ab".repeat(32));
+        st.last_cleared_pending_kind = Some("fund_htlc".to_string());
+        st.save_new(&vault_path).unwrap();
+
+        let loaded = MmVaultState::load(&vault_path).unwrap();
+        assert_eq!(loaded.last_cleared_pending_txid.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!(loaded.last_cleared_pending_kind.as_deref(), Some("fund_htlc"));
+
+        // Half-set must be rejected fail-closed.
+        let mut half = loaded.clone();
+        half.last_cleared_pending_kind = None;
+        assert!(half.validate().unwrap_err().contains("both be set or both be absent"));
+
+        // Invalid kind must be rejected.
+        let mut bad_kind = loaded.clone();
+        bad_kind.last_cleared_pending_kind = Some("bogus".to_string());
+        assert!(bad_kind.validate().unwrap_err().contains("last_cleared_pending_kind"));
+
+        // Non-canonical hex txid must be rejected.
+        let mut bad_txid = loaded.clone();
+        bad_txid.last_cleared_pending_txid = Some("AB".repeat(32));
+        assert!(bad_txid.validate().is_err());
+
+        // Backwards-compatibility: omitting both fields in JSON deserializes cleanly as None.
+        let mut json_val: serde_json::Value = serde_json::to_value(&loaded).unwrap();
+        json_val.as_object_mut().unwrap().remove("last_cleared_pending_txid");
+        json_val.as_object_mut().unwrap().remove("last_cleared_pending_kind");
+        let legacy: MmVaultState = serde_json::from_value(json_val).unwrap();
+        assert_eq!(legacy.last_cleared_pending_txid, None);
+        assert_eq!(legacy.last_cleared_pending_kind, None);
+        legacy.validate().unwrap();
     }
 }

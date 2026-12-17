@@ -105,7 +105,7 @@ test("New swap opens on Ethereum mainnet with #ns-profile outside #ns-optional, 
   assert.equal(g("ns-single-fold").open, false, "the one-node tick sits in a closed fold");
   assert.equal(g("ns-single-fold").contains(g("ns-single_node_ok")), true);
   assert.equal(!!g("ns-single_node_ok").checked, false, "and stays off");
-  assert.equal(textOf(g("ns-hint-noid_amount")), "At most 20,000 NOID per swap on mainnet.");
+  assert.equal(textOf(g("ns-hint-noid_amount")), "At least 5 NOID and at most 20,000 NOID per swap on mainnet.");
   assert.equal(textOf(g("ns-hint-eth_amount")), "At most 1 ETH per swap on mainnet.");
   assert.equal(g("ns-mainnet-tag").hidden, false);
 
@@ -501,4 +501,360 @@ test("detached-mount mainnet-fee wake-up: root.isConnected false -> true fires /
   await page.flush();
   assert.equal(page.calls.filter((c) => c.url === "/api/program?want=mainnet-fee").length, callsBeforeUnmounted, "unmounted form never leaks mainnet-fee request");
   assert.equal(timers.filter((t) => t.ms === 4000).length, timers4sBeforeUnmounted, "unmounted form never leaks 4s timer");
+});
+
+test("Transient background poll failures keep loaded swap rendered for 1-2 misses, show non-destructive reconnecting banner at 3 misses, and recover cleanly", async () => {
+  let failRun = false;
+  const summary = F.summary({ swap: F.SWAP_A, active: true, phase: "funding_final" });
+  const runBody = F.runPayload("alice", {
+    phase: "funding_final",
+    program: { swap: null, own_noid: MY_NOID },
+    wallet: {
+      roles: {
+        alice: {
+          swap_file: true,
+          addresses_file: true,
+          status: { at: NOW, age_s: 5, ok: true, show: true, problems: [], noid: { address: MY_NOID, plain_micronoid: "5009000", amount_micronoid: "5000000", fee_reserve_micronoid: "9000", need_micronoid: "5009000", covers: true }, eth: { address: TEST_ETH, required_wei: "1000000000000000", reserve_wei: "1000000000000000", amount_wei: "0", balance_wei: "2000000000000000", shortfall_wei: "0", covered: true, key_checked: true } },
+        },
+        bob: {},
+      },
+    },
+    autopilot: {
+      alice: { available: true, on: true, terms_changed: false, expected_typed: "5 NOID", gets_text: "0.001 ETH", statements: [], needs_you: [], wallet: true, payouts: { noid: MY_NOID, eth: TEST_ETH } },
+      bob: null,
+    },
+  });
+  const page = await loadPage({
+    fetch: (url) => {
+      if (url.startsWith("/api/program")) return { status: 200, body: F.prog({ swaps: [summary] }) };
+      if (url.startsWith("/api/run")) {
+        if (failRun) return Promise.reject(new Error("transient blip"));
+        return { status: 200, body: runBody };
+      }
+      return { status: 404, body: { error: "not found" } };
+    },
+  });
+  // Open swap cleanly
+  await page.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"))[0].click();
+  await page.flush();
+  assert.match(textOf(page.byId("pg-card")), /Deposit received/);
+  const poll = page.intervals.find((x) => x.ms === 4000);
+  assert.ok(poll);
+
+  // Miss 1 & 2: silently tolerated, swap stays intact with no reconnect banner and no error flash
+  failRun = true;
+  await poll.f();
+  await page.flush();
+  await poll.f();
+  await page.flush();
+  assert.match(textOf(page.byId("pg-card")), /Deposit received/);
+  assert.doesNotMatch(textOf(page.byId("pg-card")), /Something needs a look/);
+  assert.equal(page.byId("pg-swapbar").all((n) => n.className.includes("poll-reconnect")).length, 0);
+
+  // Miss 3: non-destructive reconnecting banner appears, swap STILL stays rendered
+  await poll.f();
+  await page.flush();
+  assert.match(textOf(page.byId("pg-card")), /Deposit received/);
+  assert.equal(page.byId("pg-swapbar").all((n) => n.className.includes("poll-reconnect")).length, 1);
+
+  // Recovery: next successful poll clears reconnecting banner
+  failRun = false;
+  await poll.f();
+  await page.flush();
+  assert.equal(page.byId("pg-swapbar").all((n) => n.className.includes("poll-reconnect")).length, 0);
+  assert.match(textOf(page.byId("pg-card")), /Deposit received/);
+});
+
+test("Newly created swap shows calm 'Setting up swap…' during transient initial read instead of 'Something needs a look'", async () => {
+  let runReady = false;
+  const page = await loadPage({
+    fetch: (url) => {
+      if (url === "/api/program") return { status: 200, body: F.prog({ swaps: [F.summary({ swap: F.SWAP_A, active: true, phase: "created" })] }) };
+      if (url === "/api/settings") return { status: 200, body: { ok: true, settings: BASE_SETTINGS, payout_history: [], payout_history_state: "ok" } };
+      if (url === "/api/newswap") return { status: 200, body: { ok: true, swap: F.SWAP_A } };
+      if (url.startsWith("/api/run")) {
+        if (!runReady) return { status: 404, body: { error: "initializing swap folder" } };
+        return { status: 200, body: F.runPayload("alice", { first_steps: { running: "wallet", failed: null, waiting: null } }) };
+      }
+      return { status: 200, body: { state: "off", ref: null } };
+    },
+  });
+  await page.byId("pg-new").click();
+  await page.flush();
+  const g = (id) => page.byId("pg-root").all((n) => n.attrs.id === id)[0];
+  g("ns-noid_amount").value = "5";
+  g("ns-eth_amount").value = "0.001";
+  await g("ns-go").click();
+  await page.flush();
+
+  // During initial transient 404 on newly created swap, calm "Setting up swap…" card is shown
+  assert.match(textOf(page.byId("pg-card")), /Setting up swap…/);
+  assert.match(textOf(page.byId("pg-card")), /Preparing swap keys and reading the chains…/);
+  assert.doesNotMatch(textOf(page.byId("pg-card")), /Something needs a look/);
+  assert.doesNotMatch(textOf(page.byId("swap-head")), /This swap cannot be shown/);
+
+  // Once the swap folder is ready on the next poll, normal swap card renders
+  runReady = true;
+  const poll = page.intervals.find((x) => x.ms === 4000);
+  await poll.f();
+  await page.flush();
+  assert.match(textOf(page.byId("pg-card")), /Setting up this swap/);
+});
+
+test("M11: opening grace never masks HTTP 401/403/500 or unknown-role errors, and auto-expires via scheduled timer", async () => {
+  // (a) HTTP 500 during newly created swap immediately surfaces error (no grace masking)
+  const page500 = await loadPage({
+    fetch: (url) => {
+      if (url === "/api/program") return { status: 200, body: F.prog({ swaps: [F.summary({ swap: F.SWAP_A, active: true, phase: "created" })] }) };
+      if (url === "/api/settings") return { status: 200, body: { ok: true, settings: BASE_SETTINGS, payout_history: [], payout_history_state: "ok" } };
+      if (url === "/api/newswap") return { status: 200, body: { ok: true, swap: F.SWAP_A } };
+      if (url.startsWith("/api/run")) return { status: 500, body: { error: "internal failure" } };
+      return { status: 200, body: { state: "off", ref: null } };
+    },
+  });
+  await page500.byId("pg-new").click();
+  await page500.flush();
+  const g5 = (id) => page500.byId("pg-root").all((n) => n.attrs.id === id)[0];
+  g5("ns-noid_amount").value = "5";
+  g5("ns-eth_amount").value = "0.001";
+  await g5("ns-go").click();
+  await page500.flush();
+  assert.doesNotMatch(textOf(page500.byId("pg-card")), /Setting up swap…/, "HTTP 500 must never be masked by opening grace");
+  assert.match(textOf(page500.byId("pg-card")), /internal failure/);
+
+  // (b) Unknown role on newly created swap immediately surfaces error (no grace masking)
+  const pageRole = await loadPage({
+    fetch: (url) => {
+      if (url === "/api/program") return { status: 200, body: F.prog({ swaps: [] }) };
+      if (url === "/api/settings") return { status: 200, body: { ok: true, settings: BASE_SETTINGS, payout_history: [], payout_history_state: "ok" } };
+      if (url === "/api/newswap") return { status: 200, body: { ok: true, swap: F.SWAP_A } };
+      if (url.startsWith("/api/run")) return { status: 200, body: { readable: true, role: null, roles: {}, dirs: [], errors: [], actions: { enabled: true } } };
+      return { status: 200, body: { state: "off", ref: null } };
+    },
+  });
+  await pageRole.byId("pg-new").click();
+  await pageRole.flush();
+  const gR = (id) => pageRole.byId("pg-root").all((n) => n.attrs.id === id)[0];
+  gR("ns-noid_amount").value = "5";
+  gR("ns-eth_amount").value = "0.001";
+  await gR("ns-go").click();
+  await pageRole.flush();
+  assert.doesNotMatch(textOf(pageRole.byId("pg-card")), /Setting up swap…/, "unknown role must never be masked by opening grace");
+  assert.match(textOf(pageRole.byId("pg-card")), /The role of this swap is not known/);
+
+  // (c) Pure 404 grace schedules expiry timer and automatically re-renders to error once grace expires
+  const timers = [];
+  const pageExp = await loadPage({
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    fetch: (url) => {
+      if (url === "/api/program") return { status: 200, body: F.prog({ swaps: [F.summary({ swap: F.SWAP_A, active: true, phase: "created" })] }) };
+      if (url === "/api/settings") return { status: 200, body: { ok: true, settings: BASE_SETTINGS, payout_history: [], payout_history_state: "ok" } };
+      if (url === "/api/newswap") return { status: 200, body: { ok: true, swap: F.SWAP_A } };
+      if (url.startsWith("/api/run")) return { status: 404, body: { error: "initializing swap folder" } };
+      return { status: 200, body: { state: "off", ref: null } };
+    },
+  });
+  await pageExp.byId("pg-new").click();
+  await pageExp.flush();
+  const gE = (id) => pageExp.byId("pg-root").all((n) => n.attrs.id === id)[0];
+  gE("ns-noid_amount").value = "5";
+  gE("ns-eth_amount").value = "0.001";
+  await gE("ns-go").click();
+  await pageExp.flush();
+  assert.match(textOf(pageExp.byId("pg-card")), /Setting up swap…/);
+  const graceTimer = timers.find((t) => t.ms >= 10_000 && t.ms <= 13_000);
+  assert.ok(graceTimer, "opening grace scheduled an expiry timer");
+  graceTimer.fn();
+  assert.match(textOf(pageExp.byId("pg-card")), /initializing swap folder/, "grace expiry re-renders real error cleanly");
+});
+
+test("M12 operator.js: permanent HTTP 401/403/404/500 surfaces immediately on background poll, and 6+ transient failures escalate reconnect banner to danger", async () => {
+  let runMode = "ok";
+  const summary = F.summary({ swap: F.SWAP_A, active: true, phase: "funding_final" });
+  const runBody = F.runPayload("alice", {
+    phase: "funding_final",
+    program: { swap: null, own_noid: MY_NOID },
+    wallet: {
+      roles: {
+        alice: {
+          swap_file: true,
+          addresses_file: true,
+          status: { at: NOW, age_s: 5, ok: true, show: true, problems: [], noid: { address: MY_NOID, plain_micronoid: "5009000", amount_micronoid: "5000000", fee_reserve_micronoid: "9000", need_micronoid: "5009000", covers: true }, eth: { address: TEST_ETH, required_wei: "1000000000000000", reserve_wei: "1000000000000000", amount_wei: "0", balance_wei: "2000000000000000", shortfall_wei: "0", covered: true, key_checked: true } },
+        },
+        bob: {},
+      },
+    },
+    autopilot: {
+      alice: { available: true, on: true, terms_changed: false, expected_typed: "5 NOID", gets_text: "0.001 ETH", statements: [], needs_you: [], wallet: true, payouts: { noid: MY_NOID, eth: TEST_ETH } },
+      bob: null,
+    },
+  });
+  const page = await loadPage({
+    fetch: (url) => {
+      if (url.startsWith("/api/program")) return { status: 200, body: F.prog({ swaps: [summary] }) };
+      if (url.startsWith("/api/run")) {
+        if (runMode === "503") return { status: 503, body: { error: "busy" } };
+        if (runMode === "401") return { status: 401, body: { error: "unauthorized" } };
+        return { status: 200, body: runBody };
+      }
+      return { status: 404, body: { error: "not found" } };
+    },
+  });
+  await page.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"))[0].click();
+  await page.flush();
+  const poll = page.intervals.find((x) => x.ms === 4000);
+
+  // 3..5 transient 503 failures show info reconnect banner; 6th escalates to danger alert
+  runMode = "503";
+  for (let i = 0; i < 3; i++) {
+    await poll.f();
+    await page.flush();
+  }
+  const b3 = page.byId("pg-swapbar").querySelector(".poll-reconnect");
+  assert.ok(b3 && b3.className.includes("info"), "3 failures show info reconnect banner");
+  for (let i = 0; i < 3; i++) {
+    await poll.f();
+    await page.flush();
+  }
+  const b6 = page.byId("pg-swapbar").querySelector(".poll-reconnect");
+  assert.ok(b6 && b6.className.includes("danger"), "6 failures escalate reconnect banner to danger");
+  assert.match(textOf(b6), /Lost connection to local program — displayed state may be stale\./);
+
+  // Recovery clears banner, then permanent 401 surfaces immediately on first miss
+  runMode = "ok";
+  await poll.f();
+  await page.flush();
+  assert.equal(page.byId("pg-swapbar").querySelector(".poll-reconnect"), null);
+
+  runMode = "401";
+  await poll.f();
+  await page.flush();
+  assert.match(textOf(page.byId("pg-card")), /unauthorized/, "permanent HTTP 401 surfaces immediately on background poll");
+});
+
+test("M12 operator.js: pollFailures >= 3 surfaces non-destructive reconnect banner on list, form (preserving typed input), and practice screens", async () => {
+  let progMode = "ok";
+  let pracMode = "ok";
+  const page = await loadPage({
+    fetch: (url) => {
+      if (url.startsWith("/api/program")) {
+        if (progMode === "503") return { status: 503, body: { error: "busy" } };
+        return { status: 200, body: F.prog({ form: FULL_FORM, swaps: [F.summary({ swap: F.SWAP_A, active: true, phase: "created" })] }) };
+      }
+      if (url.startsWith("/api/settings")) {
+        return { status: 200, body: { ok: true, settings: BASE_SETTINGS, payout_history: [], payout_history_state: "ok" } };
+      }
+      if (url.startsWith("/api/practice")) {
+        if (pracMode === "503") return { status: 503, body: { error: "busy" } };
+        return { status: 200, body: { enabled: true, session: null, scenarios: [] } };
+      }
+      return { status: 404, body: { error: "not found" } };
+    },
+  });
+  const poll = page.intervals.find((x) => x.ms === 4000);
+  const tickPolls = async (n) => {
+    for (let i = 0; i < n; i++) {
+      await poll.f();
+      await page.flush();
+    }
+  };
+
+  // 1. List screen: 3 transient failures show .poll-reconnect info banner; recovery clears it
+  progMode = "503";
+  await tickPolls(3);
+  const listBanner = page.byId("pg-root").querySelector(".poll-reconnect");
+  assert.ok(listBanner && listBanner.className.includes("info"), "list screen shows reconnect banner at 3 failures");
+  progMode = "ok";
+  await tickPolls(1);
+  assert.equal(page.byId("pg-root").querySelector(".poll-reconnect"), null, "list screen clears reconnect banner on recovery");
+
+  // 2. Form screen (New swap): 3 transient failures show .poll-reconnect WITHOUT wiping typed input
+  await page.byId("pg-new").click();
+  await page.flush();
+  const amtInput = page.byId("pg-root").all((n) => n.attrs.id === "ns-noid_amount")[0];
+  assert.ok(amtInput);
+  amtInput.value = "12.5";
+  progMode = "503";
+  await tickPolls(3);
+  const formBanner = page.byId("pg-root").querySelector(".poll-reconnect");
+  assert.ok(formBanner && formBanner.className.includes("info"), "form screen shows reconnect banner at 3 failures");
+  assert.equal(page.byId("pg-root").all((n) => n.attrs.id === "ns-noid_amount")[0].value, "12.5", "typed form input preserved");
+  progMode = "ok";
+  await tickPolls(1);
+  assert.equal(page.byId("pg-root").querySelector(".poll-reconnect"), null, "form screen clears reconnect banner on recovery");
+  assert.equal(page.byId("pg-root").all((n) => n.attrs.id === "ns-noid_amount")[0].value, "12.5", "typed form input still preserved after recovery");
+
+  // 3. Practice screen: 3 transient failures show .poll-reconnect banner
+  const pracBtn = page.byId("pg-bar").all((n) => n.tag === "button" && textOf(n).includes("Practice"))[0];
+  if (pracBtn) {
+    await pracBtn.click();
+    await page.flush();
+    pracMode = "503";
+    await tickPolls(3);
+    const pracBanner = page.byId("pg-root").querySelector(".poll-reconnect");
+    assert.ok(pracBanner && pracBanner.className.includes("info"), "practice screen shows reconnect banner at 3 failures");
+    pracMode = "ok";
+    await tickPolls(1);
+    assert.equal(page.byId("pg-root").querySelector(".poll-reconnect"), null, "practice screen clears reconnect banner on recovery");
+  }
+});
+
+test("M12 final sign-off: permanent HTTP 500/401 error renders alert banner on pgForm (preserving typed input & clean children[0] when clear) and on loaded practice screen", async () => {
+  let progMode = "ok";
+  let pracMode = "ok";
+  const page = await loadPage({
+    fetch: (url) => {
+      if (url.startsWith("/api/program")) {
+        if (progMode === "500") return { status: 500, body: { error: "the program could not answer this request" } };
+        if (progMode === "401") return { status: 401, body: { error: "bad token" } };
+        return { status: 200, body: F.prog({ swaps: [F.SWAP_A], practice: true }) };
+      }
+      if (url.startsWith("/api/practice")) {
+        if (pracMode === "500") return { status: 500, body: { error: "practice backend error" } };
+        return { status: 200, body: { enabled: true, session: null, scenarios: [] } };
+      }
+      return { status: 404, body: { error: "not found" } };
+    },
+  });
+  const poll = page.intervals.find((x) => x.ms === 4000);
+
+  // 1. Form screen (New swap): permanent HTTP 500 surfaces inside .pg-form-poll-slot WITHOUT wiping typed input
+  await page.byId("pg-new").click();
+  await page.flush();
+  const root = page.byId("pg-root");
+  assert.equal(root.querySelector(".pg-form-poll-slot"), null, "no poll slot when healthy");
+  const formFirstChild = root.children[0];
+  const amtInput = root.all((n) => n.attrs.id === "ns-noid_amount")[0];
+  assert.ok(amtInput);
+  amtInput.value = "42.5";
+
+  progMode = "500";
+  await poll.f();
+  await page.flush();
+  const slot = root.querySelector(".pg-form-poll-slot");
+  assert.ok(slot, "permanent error creates .pg-form-poll-slot above form");
+  assert.match(textOf(slot), /The last read failed: the program could not answer this request/);
+  assert.equal(root.all((n) => n.attrs.id === "ns-noid_amount")[0].value, "42.5", "typed form input preserved on HTTP 500");
+
+  // Recovery removes .pg-form-poll-slot and restores root.children[0] === form node
+  progMode = "ok";
+  await poll.f();
+  await page.flush();
+  assert.equal(root.querySelector(".pg-form-poll-slot"), null, "slot removed on recovery");
+  assert.equal(root.children[0], formFirstChild, "root.children[0] restored to form node");
+  assert.equal(root.all((n) => n.attrs.id === "ns-noid_amount")[0].value, "42.5");
+
+  // 2. Loaded practice screen: permanent HTTP 500 surfaces alert banner above loaded practice UI
+  const pracBtn = page.byId("pg-bar").all((n) => n.tag === "button" && textOf(n).includes("Practice"))[0];
+  assert.ok(pracBtn, "Practice button exists");
+  await pracBtn.click();
+  await page.flush();
+  pracMode = "500";
+  await poll.f();
+  await page.flush();
+  const pracAlerts = root.all((n) => n.tag === "p" && n.attrs.role === "alert" && n.className.includes("attn"));
+  assert.ok(pracAlerts.some((n) => /The last read failed: practice backend error/.test(textOf(n))), "HTTP 500 surfaces on loaded practice screen");
 });

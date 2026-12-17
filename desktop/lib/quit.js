@@ -40,6 +40,13 @@ function formatSol(lamports) {
   return trimDecimal((n / 10n ** 9n).toString(), (n % 10n ** 9n).toString().padStart(9, "0"));
 }
 
+/** "15000000" satoshis (8 decimals: BTC) -> "0.15". null on bad input. */
+function formatBtc(sats) {
+  if (typeof sats !== "string" || !/^\d+$/.test(sats)) return null;
+  const n = BigInt(sats);
+  return trimDecimal((n / 10n ** 8n).toString(), (n % 10n ** 8n).toString().padStart(8, "0"));
+}
+
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
@@ -74,13 +81,16 @@ function lineFor(s) {
   const rawAsset = (s && (s.asset || (s.coins && s.coins.asset))) || null;
   const upperAsset = typeof rawAsset === "string" ? rawAsset.trim().toUpperCase() : null;
   const isSol = upperAsset === "SOL";
+  const isBtc = upperAsset === "BTC";
   const isToken = upperAsset === "USDT" || upperAsset === "USDC";
-  const bobUnit = isSol ? "SOL" : isToken ? upperAsset : nativeUnitFor(s, upperAsset);
+  const bobUnit = isSol ? "SOL" : isBtc ? "BTC" : isToken ? upperAsset : nativeUnitFor(s, upperAsset);
   const role = s.role === "bob" ? `You sell ${bobUnit}` : "You sell NOID";
   let coin = null;
   if (s.role === "bob") {
     if (isSol) {
       coin = formatSol(s.coins && (s.coins.sol_lamports ?? s.coins.sol_units));
+    } else if (isBtc) {
+      coin = formatBtc(s.coins && s.coins.btc_sats);
     } else if (isToken) {
       coin = formatToken(s.coins && (s.coins.token_amount ?? s.coins.sol_units), tokenDecimalsFor(s));
     } else {
@@ -164,4 +174,4 @@ function createQuitGuard({ electron, getList, getWindow, onAccepted }) {
   };
 }
 
-module.exports = { createQuitGuard, quitText, lineFor, formatNoid, formatEth, formatToken, formatSol };
+module.exports = { createQuitGuard, quitText, lineFor, formatNoid, formatEth, formatToken, formatSol, formatBtc };

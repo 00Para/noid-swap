@@ -757,7 +757,8 @@ test("E2E-3. Real MakerExecutor + createCliAdapters: pre-file 6 consecutive tick
       }),
       relay,
       // No ethVerify passed -> proves Wave 2 built-in defaultEthVerify verifies real live.js sign-message!
-      adapters: makerAdapters,
+      // Offline handover test has no ethRpc running, so stub checkAliceGas here while keeping all other CLI adapters real.
+      adapters: { ...makerAdapters, checkAliceGas: async () => ({ covered: true }) },
     });
 
     await exec.start(clock);

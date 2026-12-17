@@ -19,7 +19,7 @@ const cleanup = (...cs) => cs.forEach((c) => c.cleanup());
 async function aliceOffers(shared) {
   const alice = makeConsole("alice", shared);
   const bob = makeConsole("bob", shared);
-  alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+  await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
   await until(() => bob.host.offers().length === 1, 3000, "the offer on the board");
   return { alice, bob };
 }
@@ -230,7 +230,7 @@ test("POST /api/board take: refused unless the offer id is one the run payload l
   const post = (b) => raw(port, { method: "POST", path: "/api/board", headers: ok, body: JSON.stringify(b) });
   const get = () => raw(port, { path: "/api/run", headers: { "x-swap-token": server.runToken } });
   try {
-    maker.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await maker.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     await until(() => server.boardHost.offers().length === 1, 3000, "the offer on the board");
     const r = await get();
     assert.equal(r.status, 200);
@@ -278,7 +278,7 @@ test("the payload's board object has the screens' fields on a console with nothi
     assert.equal(v.can_start, true);
     assert.deepEqual(v.payouts, { noid: ADDR.aliceNoidPayout, eth: ADDR.aliceEthPayout });
     // a take for a posted offer is blocked in the view as soon as there is one
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     assert.equal(alice.host.view().start_blocked, "has_swap");
     assert.equal(alice.host.view().can_start, false);
   } finally {

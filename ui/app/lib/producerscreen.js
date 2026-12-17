@@ -60,6 +60,9 @@ function producerScreen(tick, nowS, o = {}) {
       remembered: "The two Parano1d nodes once named different producers or blocks for this swap. That cannot be waived, and this swap cannot be locked: do not start it.",
       one_node: "There is no second Parano1d node, and your node is not on this computer. Give a second node in this swap's settings: the producer check needs it.",
     };
+    if (ps.state === "cannot_check" && tick && tick.noid && tick.noid.producers && tick.noid.producers.complete === false && !tick.noid.second_error) {
+      return no("Parano1d headers are still syncing on your node (first swap warm-up). Wait ~15–30 seconds and try again.");
+    }
     return no(WHY[ps.state] || "The second Parano1d node could not be checked. That cannot be waived: wait for the next check, or fix the node.");
   }
   const noid = tick && typeof tick === "object" && tick.noid && typeof tick.noid === "object" ? tick.noid : null;

@@ -167,3 +167,34 @@ fn stock_wallet_v3_v4_roundtrip_and_cross_rejected() {
     let o = real_opening(&c, addr_derived(m, 0));
     check_both_versions(&c, &o, derive_bytes(m, 0));
 }
+
+#[test]
+fn revendor_tripwire_proof_hash_v5_not_yet_in_vendor_params() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        manifest_dir.join("../../vendor/parano1d/noid_chain/src/consensus/params.rs"),
+        manifest_dir.join("../../vendor/parano1d/crates/noid_chain/src/consensus/params.rs"),
+    ];
+    let existing: Vec<_> = candidates.iter().filter(|p| p.exists()).collect();
+    assert!(
+        !existing.is_empty(),
+        "re-vendor tripwire failed: could not locate vendor/parano1d/**/noid_chain/src/consensus/params.rs (checked {candidates:?}); update this tripwire path and audit owner-authorization versions"
+    );
+    for path in existing {
+        let src = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        assert!(
+            src.contains("MAINNET_V2_1_ACTIVATION_HEIGHT"),
+            "unexpected vendor params file {}: missing MAINNET_V2_1_ACTIVATION_HEIGHT",
+            path.display()
+        );
+        assert!(
+            !src.contains("MAINNET_PROOF_HASH_ACTIVATION_HEIGHT"),
+            "RE-VENDOR TRIPWIRE FIRED ({}): `MAINNET_PROOF_HASH_ACTIVATION_HEIGHT` is now present in vendored Parano1d! \
+             Before proceeding, mirror `PROOF_HASH_ACTIVATION_HEIGHT` and `OwnerAuthorizationVersion::V5` in \
+             `parano1d/harness/src/lib.rs` (`auth_version_at`), append the mainnet activation height (when `Some(H)`) \
+             to `AUTH_BOUNDARIES` in `swap-cli/src/params.rs`, and update this tripwire test.",
+            path.display()
+        );
+    }
+}

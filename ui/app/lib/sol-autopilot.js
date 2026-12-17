@@ -1183,6 +1183,12 @@ function createSolAutopilot(opts = {}) {
         code: "MAINNET_NOT_DEPLOYED",
       });
     }
+    if (swap.hasSolKey === false) {
+      throw apError("Cannot arm autopilot: swap has no sealed Solana signing key to claim or lock funds", {
+        status: 409,
+        code: "SOL_KEY_MISSING",
+      });
+    }
 
     const remoteActive = isRemoteNoidActive(swap, remoteNoid === true);
     const reqStmts = requiredSolStatements(swap, { remoteNoid: remoteActive });

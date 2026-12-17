@@ -559,15 +559,26 @@ fn height_and_anchor(reads: &NodeReads<'_>) -> Result<(u64, [u8; 32]), WalletErr
     refuse("the epoch anchor rotated while it was being read; run the step again")
 }
 
-/// The T6 rotation guard: no new transaction in the last blocks of an epoch.
+/// The T6 rotation guard and H-guard: no new transaction in the last blocks before an epoch
+/// rotation or an owner-authorization version boundary.
 fn rotation_hold<T: NoidWalletTarget + ?Sized>(file: &T, child_height: u64) -> Option<String> {
-    match file.rotation_guard(child_height) {
-        RotationGuard::ProveNow => None,
-        RotationGuard::WaitForBoundary { blocks } => Some(format!(
+    if let RotationGuard::WaitForBoundary { blocks } = file.rotation_guard(child_height) {
+        return Some(format!(
             "the transaction epoch rotates in {blocks} block(s) (the swap's rotation guard is {} blocks): a transaction built now could miss its window; wait for the rotation and run the step again",
             file.rotation_guard_blocks()
-        )),
+        ));
     }
+    if let RotationGuard::WaitForBoundary { blocks } = params::auth_boundary_guard_with_blocks(
+        child_height,
+        file.rotation_guard_blocks(),
+        params::AUTH_BOUNDARIES,
+    ) {
+        return Some(format!(
+            "an owner-authorization version boundary activates in {blocks} block(s) (H-guard is {} blocks): a transaction built now could be evicted on version change; wait for activation and run the step again",
+            file.rotation_guard_blocks()
+        ));
+    }
+    None
 }
 
 // ---------------------------------------------------------------- balance

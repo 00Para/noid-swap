@@ -381,6 +381,7 @@ test("Solana swap backup refusals: run_id mismatch, disallowed paths, traversal,
   assert.deepEqual(bf.SOL_SWAP_ALLOWED_SUFFIXES, [
     ".sol.json",
     ".sol.json.solkey.json",
+    ".sol.handover.json",
     ".bundle.json",
     ".sol.json.wallet-fund.json",
     ".sol.json.wallet-recover.json",
@@ -479,10 +480,11 @@ test("Solana swap Alice-only wallet sidecars: Alice round-trips byte-for-byte; B
   const sweepBytes = Buffer.from(JSON.stringify({ v: 1, action: "wallet-sweep", txid: "c".repeat(64) }) + "\n");
 
   // Helper checks
-  assert.equal(bf.solSwapAllowedPaths(SOL_SWAP_NAME, "alice").length, 6);
+  assert.equal(bf.solSwapAllowedPaths(SOL_SWAP_NAME, "alice").length, 7);
   assert.deepEqual(bf.solSwapAllowedPaths(SOL_SWAP_NAME, "bob"), [
     `${SOL_SWAP_NAME}.sol.json`,
     `${SOL_SWAP_NAME}.sol.json.solkey.json`,
+    `${SOL_SWAP_NAME}.sol.handover.json`,
     `${SOL_SWAP_NAME}.bundle.json`,
   ]);
   for (const suffix of bf.SOL_SWAP_ALICE_ONLY_SUFFIXES) {

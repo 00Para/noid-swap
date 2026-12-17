@@ -142,10 +142,10 @@ async function settingsPage() {
 test("settings: each group is a section with a title and one line on the left and its fields on the right; there is no fieldset", async () => {
   const { root } = await settingsPage();
   const secs = root.all((n) => n.tag === "section" && has(n, "set-sec"));
-  assert.equal(secs.length, 8);
+  assert.equal(secs.length, 9); // v0.8.0: + Test networks (Advanced)
   assert.equal(root.all((n) => n.tag === "fieldset" || n.tag === "legend").length, 0);
   const lines = secs.map((s) => [s.querySelector("h2").textContent, (s.children[0].children[1] || { textContent: null }).textContent]);
-  assert.deepEqual(lines.slice(0, 6), [["Parano1d node", "Local node (recommended): the node of the Parano1d wallet app on this machine. Or, with no local sync, two public https:// nodes."], ["Ethereum node (mainnet)", "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address."], ["Your addresses", "They fill the form of a new swap."], ["Updates", "The program never installs anything by itself."], ["Alerts", "No alert address is set."], ["Ethereum test node (Sepolia)", "Sepolia, the public test network."]]);
+  assert.deepEqual(lines.slice(0, 6), [["Parano1d node", "Local node (recommended): the node of the Parano1d wallet app on this machine. Or, with no local sync, two public https:// nodes."], ["Ethereum node (mainnet)", "Ethereum mainnet, real funds. Two public endpoints from two operators. Each one sees this computer's IP address together with the swap key's address, the contract, the lock id, the timing and, at the sweep, your payout address."], ["Your addresses", "They fill the form of a new swap."], ["Updates", "The program never installs anything by itself."], ["Alerts", "No alert address is set."], ["Test networks", "Practice with test coins that have no value. Off: Offers, New swap and Provide Liquidity show mainnet only."]]);
   for (const s of secs) {
     assert.deepEqual(s.children.map((c) => c.className), ["set-head", "set-body"]);
     assert.equal(root.all((n) => n.attrs.id === s.attrs["aria-labelledby"]).length, 1);
@@ -162,7 +162,7 @@ test("settings: the end row holds Save settings and its note; the advanced fold 
   assert.equal(textOf(end.children[0]), "Save settings");
   assert.equal(end.children[1].attrs.id, "st-note");
   const fold = g("st-advanced");
-  assert.equal(fold.all((n) => has(n, "set-sec")).length, 3);
+  assert.equal(fold.all((n) => has(n, "set-sec")).length, 4);
   assert.equal(fold.open, false);
 });
 

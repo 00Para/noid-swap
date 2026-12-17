@@ -605,7 +605,7 @@ test("W4-4. crash/restart between `tick --apply` and the send: the held fund_noi
     execA.on("error", () => {});
     await execA.start();
     seedSwap(execA, world, dir, sid, prep, Math.floor(Date.now() / 1000));
-    execA.state.activeSwaps[sid].network = "hardhat";
+    execA.state.activeSwaps[sid].network = "rehearsal";
     execA._persistState();
     const doomed = execA.tickActiveSwaps(); // never resolves
     let settledEarly = null;
@@ -707,7 +707,7 @@ test("W4-5. FULL sell-noid settlement on real Hardhat + real HTTP: live vault fu
     exec.on("error", () => {});
     await exec.start();
     seedSwap(exec, world, dir, sid, prep, Math.floor(Date.now() / 1000));
-    exec.state.activeSwaps[sid].network = "hardhat";
+    exec.state.activeSwaps[sid].network = "rehearsal";
     exec._persistState();
 
     const tickLog = [];
@@ -721,7 +721,7 @@ test("W4-5. FULL sell-noid settlement on real Hardhat + real HTTP: live vault fu
     await tickAlice();
     assert.ok(exec.state.activeSwaps[sid].funded_txid, `funding must be live; ${JSON.stringify(tickLog)}`);
     // 2. the funding is mined: both engines SEE the HTLC instance now (finality is counted from first sight), then 18 blocks pass
-    const bobSwap = { swap_id: sid, chain: "eth", network: "hardhat", role: "bob", swap_file: bobSwapFile, swap_file_ready: true };
+    const bobSwap = { swap_id: sid, chain: "eth", network: "rehearsal", role: "bob", swap_file: bobSwapFile, swap_file_ready: true };
     mock.includeVaultTx(world.vaultPath, BASE_TIP + 1);
     await tickAlice();
     await bobAdapters.tickSwap(bobSwap, undefined, { live: true });
@@ -804,7 +804,7 @@ test("W4-6. FULL buy-noid settlement on real Hardhat + real HTTP: Bob's executor
     await exec.start();
     const now0 = Math.floor(Date.now() / 1000);
     exec.state.activeSwaps[sid] = {
-      swap_id: sid, order_d: "12345678".repeat(4), quote_id: "eth-eth-buy-t0-w46000000001", side: "buy-noid", chain: "eth", network: "hardhat", asset: "ETH",
+      swap_id: sid, order_d: "12345678".repeat(4), quote_id: "eth-eth-buy-t0-w46000000001", side: "buy-noid", chain: "eth", network: "rehearsal", asset: "ETH",
       fill_noid_micro: "5000000", locked_quote_units: "500000000000000", taker_pubkey: "aa".repeat(32), role: "bob", phase: "created", terminal_phase: null,
       handover_snapshot: null, order_snapshot: null, session_dir: dir, swap_file: bobSwapFile, swap_file_ready: true, bundle_file: prep.bundle_file,
       vault_path: null, hashlock: prep.hashlock, contract_root: prep.contract_root, funding_intent_recorded: false, funded_txid: null,
@@ -819,7 +819,7 @@ test("W4-6. FULL buy-noid settlement on real Hardhat + real HTTP: Bob's executor
     };
 
     // Both engines first SEE the funding at tip T (finality is counted from first sight); 18+ blocks later it is final.
-    const aliceSwap = { swap_id: sid, chain: "eth", network: "hardhat", role: "alice", swap_file: prep.swap_file, swap_file_ready: true };
+    const aliceSwap = { swap_id: sid, chain: "eth", network: "rehearsal", role: "alice", swap_file: prep.swap_file, swap_file_ready: true };
     await aliceAdapters.tickSwap(aliceSwap, undefined, { live: true });
     await tick();
     mock.tip = BASE_TIP + 21;
@@ -849,7 +849,7 @@ test("W4-6. FULL buy-noid settlement on real Hardhat + real HTTP: Bob's executor
     for (let i = 0; i < 8 && !plan; i++) {
       hint0 = mock.nextSlotHint;
       try {
-        const dry = await bobDry.claimNoid({ swap_id: sid, chain: "eth", network: "hardhat", role: "bob", swap_file: bobSwapFile, swap_file_ready: true, reveal_tx_hash: null });
+        const dry = await bobDry.claimNoid({ swap_id: sid, chain: "eth", network: "rehearsal", role: "bob", swap_file: bobSwapFile, swap_file_ready: true, reveal_tx_hash: null });
         if (dry && dry.plan && dry.plan.txid) plan = dry.plan;
       } catch {
         /* the engine does not offer claim_noid yet */
@@ -922,9 +922,9 @@ test("W4-7. a STUCK reveal (no block mined) is replaced by the executor's automa
     exec.on("alert", () => {});
     await exec.start();
     seedSwap(exec, world, dir, sid, prep, Math.floor(Date.now() / 1000));
-    exec.state.activeSwaps[sid].network = "hardhat";
+    exec.state.activeSwaps[sid].network = "rehearsal";
     exec._persistState();
-    const bobSwap = { swap_id: sid, chain: "eth", network: "hardhat", role: "bob", swap_file: bobSwapFile, swap_file_ready: true };
+    const bobSwap = { swap_id: sid, chain: "eth", network: "rehearsal", role: "bob", swap_file: bobSwapFile, swap_file_ready: true };
 
     await exec.tickActiveSwaps(); // live fund-htlc
     mock.includeVaultTx(world.vaultPath, BASE_TIP + 1);
@@ -1017,9 +1017,9 @@ test("W4-8. a reveal that is MINED but REVERTED (lock expired) exits 3: the exec
     exec.on("alert", () => {});
     await exec.start();
     seedSwap(exec, world, dir, sid, prep, Math.floor(Date.now() / 1000));
-    exec.state.activeSwaps[sid].network = "hardhat";
+    exec.state.activeSwaps[sid].network = "rehearsal";
     exec._persistState();
-    const bobSwap = { swap_id: sid, chain: "eth", network: "hardhat", role: "bob", swap_file: bobSwapFile, swap_file_ready: true };
+    const bobSwap = { swap_id: sid, chain: "eth", network: "rehearsal", role: "bob", swap_file: bobSwapFile, swap_file_ready: true };
 
     await exec.tickActiveSwaps(); // live fund-htlc
     mock.includeVaultTx(world.vaultPath, BASE_TIP + 1);

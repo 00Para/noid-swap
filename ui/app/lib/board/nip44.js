@@ -112,10 +112,52 @@ function unpad(padded) {
   }
 }
 
+// Pure-JS RFC 8439 ChaCha20 (32-byte key, 12-byte nonce, 32-bit LE counter starting at 0, per NIP-44 v2).
+// Electron ships BoringSSL, which does not expose bare "chacha20" via crypto.createCipheriv (throws ERR_CRYPTO_UNKNOWN_CIPHER).
+const CHACHA_CONST = new Uint32Array([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+
+function rotl32(v, n) {
+  return (v << n) | (v >>> (32 - n));
+}
+
+function qr(x, a, b, c, d) {
+  x[a] = (x[a] + x[b]) | 0; x[d] = rotl32(x[d] ^ x[a], 16);
+  x[c] = (x[c] + x[d]) | 0; x[b] = rotl32(x[b] ^ x[c], 12);
+  x[a] = (x[a] + x[b]) | 0; x[d] = rotl32(x[d] ^ x[a], 8);
+  x[c] = (x[c] + x[d]) | 0; x[b] = rotl32(x[b] ^ x[c], 7);
+}
+
 function chacha20(key, nonce12, data) {
-  const iv = Buffer.concat([Buffer.alloc(4), nonce12]); // counter 0
-  const c = crypto.createCipheriv("chacha20", key, iv);
-  return Buffer.concat([c.update(data), c.final()]);
+  if (!Buffer.isBuffer(key) || key.length !== 32) fail("nip44", "chacha20 key must be 32 bytes");
+  if (!Buffer.isBuffer(nonce12) || nonce12.length !== 12) fail("nip44", "chacha20 nonce must be 12 bytes");
+  const out = Buffer.allocUnsafe(data.length);
+  const init = new Uint32Array(16);
+  const x = new Uint32Array(16);
+  const block = Buffer.allocUnsafe(64);
+  try {
+    init[0] = CHACHA_CONST[0]; init[1] = CHACHA_CONST[1]; init[2] = CHACHA_CONST[2]; init[3] = CHACHA_CONST[3];
+    for (let i = 0; i < 8; i++) init[4 + i] = key.readUInt32LE(i * 4);
+    init[12] = 0; // NIP-44 v2 starts block counter at 0
+    init[13] = nonce12.readUInt32LE(0);
+    init[14] = nonce12.readUInt32LE(4);
+    init[15] = nonce12.readUInt32LE(8);
+    for (let off = 0, ctr = 0; off < data.length; off += 64, ctr++) {
+      init[12] = ctr >>> 0;
+      x.set(init);
+      for (let r = 0; r < 10; r++) {
+        qr(x, 0, 4, 8, 12); qr(x, 1, 5, 9, 13); qr(x, 2, 6, 10, 14); qr(x, 3, 7, 11, 15);
+        qr(x, 0, 5, 10, 15); qr(x, 1, 6, 11, 12); qr(x, 2, 7, 8, 13); qr(x, 3, 4, 9, 14);
+      }
+      for (let i = 0; i < 16; i++) block.writeUInt32LE((x[i] + init[i]) >>> 0, i * 4);
+      const n = Math.min(64, data.length - off);
+      for (let i = 0; i < n; i++) out[off + i] = data[off + i] ^ block[i];
+    }
+    return out;
+  } finally {
+    init.fill(0);
+    x.fill(0);
+    block.fill(0);
+  }
 }
 
 /**

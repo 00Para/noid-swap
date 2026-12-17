@@ -242,7 +242,7 @@ impl BtcSwapPublic {
             .alice_deadline(args.h_create)
             .map_err(|e| inv(e.to_string()))?;
         gates
-            .check_i5(args.h_create, deadline)
+            .check_i5_create(args.h_create, deadline)
             .map_err(|e| inv(e.to_string()))?;
         let max_fee = gates
             .compute_max_fee(args.contract_version, args.fee_estimate_1_1, args.amount_micronoid)
@@ -329,6 +329,23 @@ impl BtcSwapPublic {
     pub fn bob_pubkey_bytes(&self) -> Result<[u8; 33], SwapFileError> {
         parse_pubkey(&self.bob_btc_pubkey)
             .map_err(|e| SwapFileError::Invalid(format!("bob_btc_pubkey: {e}")))
+    }
+
+    /// Return any non-fatal `(I5)` load warning when this swap's window spans a future
+    /// owner-authorization version boundary (`> V2_1_ACTIVATION_HEIGHT`), without refusing load.
+    pub fn check_i5_load_warning(&self) -> Result<Option<String>, SwapFileError> {
+        self.check_i5_load_warning_with_boundaries(params::AUTH_BOUNDARIES)
+    }
+
+    /// Testable variant of [`Self::check_i5_load_warning`] accepting an explicit boundary list.
+    pub fn check_i5_load_warning_with_boundaries(
+        &self,
+        boundaries: &[u64],
+    ) -> Result<Option<String>, SwapFileError> {
+        self.profile
+            .gates()
+            .check_i5_load_with_boundaries(self.h_create, self.deadline_height, boundaries)
+            .map_err(|e| SwapFileError::Invalid(e.to_string()))
     }
 
     /// Strict validation of every public field, rebuilding both the Parano1d `ObjectOpening`
@@ -443,8 +460,8 @@ impl BtcSwapPublic {
                 gates.bob_lock_by(self.deadline_height)
             )));
         }
-        gates
-            .check_i5(self.h_create, self.deadline_height)
+        let _ = gates
+            .check_i5_load(self.h_create, self.deadline_height)
             .map_err(|e| inv(e.to_string()))?;
 
         // Fee cap checks
@@ -724,7 +741,34 @@ impl BtcSwapFile {
         equiv_verified: bool,
         now: u64,
     ) -> Result<Self, SwapFileError> {
+        Self::new_bob_with_boundaries(
+            public,
+            terms,
+            equiv_receipt_sha256,
+            equiv_image_id,
+            equiv_verified,
+            now,
+            params::AUTH_BOUNDARIES,
+        )
+    }
+
+    /// Testable variant of [`Self::new_bob`] accepting an explicit owner-authorization
+    /// boundary list for `(I5)` creation gating on Bob's bundle import.
+    pub fn new_bob_with_boundaries(
+        public: BtcSwapPublic,
+        terms: &BtcBobTerms,
+        equiv_receipt_sha256: Option<String>,
+        equiv_image_id: Option<String>,
+        equiv_verified: bool,
+        now: u64,
+        boundaries: &[u64],
+    ) -> Result<Self, SwapFileError> {
         public.validate()?;
+        public
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(public.h_create, public.deadline_height, boundaries)
+            .map_err(|e| SwapFileError::Invalid(e.to_string()))?;
         public.check_bob_terms(terms)?;
         let file = Self {
             version: BTC_SWAP_FILE_VERSION,

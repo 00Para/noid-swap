@@ -167,7 +167,10 @@ function prepare(ctx) {
     } catch {
       bundleSize = 0;
     }
-    if (bundleSize === 0) return stop(6, "no bundle; stop");
+    if (bundleSize === 0) {
+      try { fs.rmSync(bundleFile, { force: true }); } catch { /* best-effort cleanup of empty stdout file */ }
+      return stop(6, "no bundle; stop");
+    }
 
     // the swap file must now hold the wallet, the key and the payouts the setup made; only then are the standalone sealed copies deleted
     const wr = await C.runChild(ctx, { tool: "swapCli", args: ["wallet", "address", F] });

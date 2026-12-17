@@ -6,6 +6,7 @@
 const { ethers } = require("ethers");
 
 const GWEI = 10n ** 9n;
+const L2_DEFAULT_TIP_WEI = 100_000_000n; // 0.1 gwei on OP-Stack / Arbitrum L2s
 const DEFAULT_SWEEP_GAS_CAP = 300_000n;
 const ARBITRUM_SWEEP_GAS_CAP = 2_000_000n;
 
@@ -48,6 +49,7 @@ const EVM_CHAINS = Object.freeze({
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     defaultTipGwei: 1n,
+    defaultTipWei: GWEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -77,6 +79,7 @@ const EVM_CHAINS = Object.freeze({
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     defaultTipGwei: 1n,
+    defaultTipWei: GWEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -106,6 +109,7 @@ const EVM_CHAINS = Object.freeze({
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     defaultTipGwei: 1n,
+    defaultTipWei: GWEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -134,7 +138,8 @@ const EVM_CHAINS = Object.freeze({
     minConfirmations: 0,
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
-    defaultTipGwei: 1n,
+    defaultTipGwei: 0n,
+    defaultTipWei: L2_DEFAULT_TIP_WEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -162,7 +167,8 @@ const EVM_CHAINS = Object.freeze({
     minConfirmations: 0,
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
-    defaultTipGwei: 1n,
+    defaultTipGwei: 0n,
+    defaultTipWei: L2_DEFAULT_TIP_WEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -190,7 +196,8 @@ const EVM_CHAINS = Object.freeze({
     minConfirmations: 0,
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
-    defaultTipGwei: 1n,
+    defaultTipGwei: 0n,
+    defaultTipWei: L2_DEFAULT_TIP_WEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -219,7 +226,8 @@ const EVM_CHAINS = Object.freeze({
     minConfirmations: 0,
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
-    defaultTipGwei: 1n,
+    defaultTipGwei: 0n,
+    defaultTipWei: L2_DEFAULT_TIP_WEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -247,7 +255,8 @@ const EVM_CHAINS = Object.freeze({
     minConfirmations: 0,
     sweepGasCap: ARBITRUM_SWEEP_GAS_CAP,
     erc20SweepGasCap: ARBITRUM_SWEEP_GAS_CAP,
-    defaultTipGwei: 1n,
+    defaultTipGwei: 0n,
+    defaultTipWei: L2_DEFAULT_TIP_WEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -276,7 +285,8 @@ const EVM_CHAINS = Object.freeze({
     minConfirmations: 0,
     sweepGasCap: ARBITRUM_SWEEP_GAS_CAP,
     erc20SweepGasCap: ARBITRUM_SWEEP_GAS_CAP,
-    defaultTipGwei: 1n,
+    defaultTipGwei: 0n,
+    defaultTipWei: L2_DEFAULT_TIP_WEI,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: null,
@@ -305,6 +315,7 @@ const EVM_CHAINS = Object.freeze({
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     defaultTipGwei: 30n,
+    defaultTipWei: 30n * GWEI,
     minTipGwei: 30n,
     maxTipGwei: 200n,
     maxFeeCapGwei: 1000n,
@@ -334,6 +345,7 @@ const EVM_CHAINS = Object.freeze({
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     defaultTipGwei: 30n,
+    defaultTipWei: 30n * GWEI,
     minTipGwei: 30n,
     maxTipGwei: 200n,
     maxFeeCapGwei: 1000n,
@@ -362,6 +374,7 @@ const EVM_CHAINS = Object.freeze({
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     defaultTipGwei: 0n,
+    defaultTipWei: 0n,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: 50n,
@@ -391,6 +404,7 @@ const EVM_CHAINS = Object.freeze({
     sweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     erc20SweepGasCap: DEFAULT_SWEEP_GAS_CAP,
     defaultTipGwei: 0n,
+    defaultTipWei: 0n,
     minTipGwei: 0n,
     maxTipGwei: null,
     maxFeeCapGwei: 50n,
@@ -493,7 +507,8 @@ function erc20SweepGasCapFor(chainId) {
 
 function defaultTipWeiFor(chainId) {
   const c = chainById(chainId);
-  return c ? c.defaultTipGwei * GWEI : GWEI;
+  if (!c) return GWEI;
+  return c.defaultTipWei !== undefined ? c.defaultTipWei : c.defaultTipGwei * GWEI;
 }
 
 function nativeSymbolFor(chainId) {

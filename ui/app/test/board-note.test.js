@@ -365,3 +365,26 @@ test("pow: leading zero bits (the NIP-13 examples), mining, the commitment rule"
   throwsCode(() => P.mine({ kind: 1, created_at: 1, tags: [], content: "" }, pub, 50), "pow");
   throwsCode(() => P.mine({ kind: 1, created_at: 1, tags: [], content: "" }, pub, 30, { maxIterations: 10 }), "pow");
 });
+
+test("NIP-44: does not depend on OpenSSL chacha20 (works under Electron BoringSSL where createCipheriv('chacha20') throws ERR_CRYPTO_UNKNOWN_CIPHER)", () => {
+  const orig = crypto.createCipheriv;
+  crypto.createCipheriv = (alg, ...rest) => {
+    if (String(alg).toLowerCase() === "chacha20") {
+      const e = new Error("Unknown cipher");
+      e.code = "ERR_CRYPTO_UNKNOWN_CIPHER";
+      throw e;
+    }
+    return orig.call(crypto, alg, ...rest);
+  };
+  try {
+    const a = N.generateSecretKey();
+    const b = N.generateSecretKey();
+    const key = nip44.getConversationKey(a, N.getPublicKey(b));
+    // Multi-block payload (> 64 bytes) exercises block counter increment across multiple ChaCha20 blocks
+    const msg = "no1d-swap-v2-take:".repeat(40);
+    const payload = nip44.encrypt(msg, key);
+    assert.equal(nip44.decrypt(payload, key), msg);
+  } finally {
+    crypto.createCipheriv = orig;
+  }
+});

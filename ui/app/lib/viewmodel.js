@@ -847,7 +847,8 @@
     }
     for (const e of tick.events || []) {
       const n = e && e.event;
-      if (/reorged|dropped|instance_gone|evicted/.test(n || "")) add("attn", "event-" + n, `Engine event: ${n}${e.block_number ? " (block " + e.block_number + ")" : ""}.`);
+      const benignGone = role === "alice" && (n === "noid_instance_gone_before_d" || n === "noid_instance_back_after_gone") && ["lock_final", "reveal_submitted", "revealed", "done"].includes(tick.phase_after);
+      if (!benignGone && /reorged|dropped|instance_gone|evicted/.test(n || "")) add("attn", "event-" + n, `Engine event: ${n}${e.block_number ? " (block " + e.block_number + ")" : ""}.`);
     }
     // terms vs chain
     const lock = eth.lock;

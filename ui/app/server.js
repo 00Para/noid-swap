@@ -67,12 +67,18 @@ const { createOrderbookRoutes, ORDERBOOK_BODY_MAX, ORDERBOOK_POST_PATHS } = requ
 const { RelayPool } = require("./lib/board/relay");
 const { OrderbookHandoverManager, expectedBobFromInvite, resolveChainFamily } = require("./lib/board/orderbook-handover");
 const { KeyStore } = require("./lib/board/keys");
+const takerV2Service = require("./lib/board/taker-v2-service");
+const takerOrigin = require("./lib/board/taker-origin");
+const firststeps = require("./lib/firststeps");
+/** Steps of a Bob run that a take in progress runs itself: the page cannot start them on that folder meanwhile. */
+const TAKE_OWNED_ACTIONS = new Set(["join", "wallet-setup-bob"]);
 const { readHandover: readBoardHandoverFile, writeHandover: writeBoardHandoverFile } = require("./lib/board/handoverfile");
 const { recordCloseTxid, RECORD_CLOSE_ID } = require("./lib/stepexec");
 const programsettings = require("./lib/programsettings");
 const runsettings = require("./lib/runsettings");
 const { applyNodeOverrides } = require("./lib/restore");
 const newSwapNotice = require("./lib/newswapnotice");
+const makerRoutesLib = require("./lib/maker-routes");
 const payoutHistory = require("./lib/payouthistory");
 const Launch = require("./lib/launchfacts");
 const marketfetch = require("./lib/marketfetch");
@@ -114,6 +120,8 @@ const STATIC = {
   "/board.css": ["board.css", "text/css; charset=utf-8"],
   // the shareable offer card (pure; the panel reads a pasted card into a read-only review with it)
   "/offercard.js": ["lib/offercard.js", "text/javascript; charset=utf-8"],
+  // v0.8.0: the words of a take of a liquidity provider's offer (pure; the board panel draws them)
+  "/takeview.js": ["lib/takeview.js", "text/javascript; charset=utf-8"],
   // the two-sided orderbook panel (Stage 3B): browser UI & scoped dark stylesheet
   "/orderbook-panel.js": ["orderbook-panel.js", "text/javascript; charset=utf-8"],
   "/release-scope.js": ["release-scope.js", "text/javascript; charset=utf-8"],
@@ -121,6 +129,9 @@ const STATIC = {
   "/sol-panel.js": ["sol-panel.js", "text/javascript; charset=utf-8"],
   "/sol.css": ["sol.css", "text/css; charset=utf-8"],
   "/btc-panel.js": ["btc-panel.js", "text/javascript; charset=utf-8"],
+  // v0.8.0 P1-6 "Provide Liquidity" (Ethereum L1 sell-noid): the panel and its stylesheet
+  "/liquidity-panel.js": ["liquidity-panel.js", "text/javascript; charset=utf-8"],
+  "/liquidity.css": ["liquidity.css", "text/css; charset=utf-8"],
   "/btc.css": ["btc.css", "text/css; charset=utf-8"],
   "/console": ["console.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
@@ -266,6 +277,7 @@ class MockSources {
       s.status_file = m.status_text ? `mock:${s.id}` : null;
       if (m.fund_txid) s.fund_txid = m.fund_txid;
       if (m.close_txid) s.close_txid = m.close_txid;
+      if (m.i5 !== undefined) s.i5 = m.i5;
     }
   }
   elapsed() {
@@ -339,11 +351,12 @@ async function collectSwap(sources, cfg) {
       label: cfg.label,
       role: cfg.role,
       generated_at: now,
-      error: `terms unavailable: ${e.message}`,
+      error: `terms unavailable: ${scrubClientErrorText((e && e.message) || String(e || "unavailable"))}`,
       phase: { source: "none", value: "unknown", label: "terms unavailable", stale: true },
       noid: { ok: false, stale: true, reason: "not polled: terms unavailable" },
       eth: { ok: false, stale: true, reason: "not polled: terms unavailable" },
       engine: { connected: false, reason: "not read: terms unavailable" },
+      i5: { state: "unknown", ok: null, detail: null, boundary: null, source: null },
       timers: {},
       steps: [],
       checks: [],
@@ -643,6 +656,41 @@ function createOrderbookRelayFeed({ book, WebSocket, now, poolOpts } = {}) {
   let pool = null;
   let sub = null;
   let started = false;
+  let pendingEvents = [];
+  let pendingHead = 0;
+  let drainScheduled = false;
+  const INGEST_BATCH_SIZE = 8;
+  const INGEST_QUEUE_MAX = 2000;
+  const drainEvents = () => {
+    drainScheduled = false;
+    if (!started) {
+      pendingEvents = [];
+      pendingHead = 0;
+      return;
+    }
+    let processed = 0;
+    while (pendingHead < pendingEvents.length && processed < INGEST_BATCH_SIZE) {
+      const ev = pendingEvents[pendingHead++];
+      processed += 1;
+      try {
+        // RelayPool.onEvent already verified NIP-01 id + BIP-340 Schnorr signature before emitting "event".
+        book.ingest(ev, { now: resolveNowS(), preVerified: true });
+      } catch {
+        /* invalid relay event ignored */
+      }
+    }
+    if (pendingHead >= pendingEvents.length) {
+      pendingEvents = [];
+      pendingHead = 0;
+    } else if (started) {
+      if (pendingHead > 256) {
+        pendingEvents = pendingEvents.slice(pendingHead);
+        pendingHead = 0;
+      }
+      drainScheduled = true;
+      setImmediate(drainEvents);
+    }
+  };
   const start = () => {
     if (started) return;
     const safeOpts = {};
@@ -659,19 +707,29 @@ function createOrderbookRelayFeed({ book, WebSocket, now, poolOpts } = {}) {
     });
     pool.on("error", () => {});
     pool.on("event", (ev) => {
-      try {
-        book.ingest(ev, { now: resolveNowS() });
-      } catch {
-        /* invalid relay event ignored */
+      if (!started) return;
+      if (pendingEvents.length - pendingHead >= INGEST_QUEUE_MAX) return;
+      pendingEvents.push(ev);
+      if (!drainScheduled) {
+        drainScheduled = true;
+        setImmediate(drainEvents);
       }
     });
-    pool.start();
-    const filters = orderbook.orderbookFilters({ now: resolveNowS(), includeHandoverCaps: true });
-    sub = pool.subscribe(filters);
     started = true;
+    try {
+      pool.start();
+      const filters = orderbook.orderbookFilters({ now: resolveNowS(), includeHandoverCaps: true });
+      sub = pool.subscribe(filters);
+    } catch (e) {
+      started = false;
+      throw e;
+    }
   };
   const stop = () => {
     started = false;
+    pendingEvents = [];
+    pendingHead = 0;
+    drainScheduled = false;
     if (sub) {
       try {
         sub.close();
@@ -855,15 +913,28 @@ function writeJsonRegularFileAtomic(dirPath, fileName, record, fsMod = fs) {
   } catch (e) {
     if (!e || e.code !== "ENOENT") throw e;
   }
-  const clean = buildSanitizedHandoverRecord({
-    offerId: record.offer_id,
-    role: record.role,
-    chainFamily: record.chain_family,
-    digest: record.checked_digest,
-    checkLine: record.check_line,
-    bobSender: record.bob_sender,
-    verifiedAt: record.verified_at,
-  });
+  const clean =
+    record && record.sig_verified === false
+      ? {
+          v: 1,
+          offer_id: typeof record.offer_id === "string" && HANDOVER_HEX64_RE.test(record.offer_id) ? record.offer_id : null,
+          role: record.role === "bob" ? "bob" : "alice",
+          chain_family: record.chain_family === "sol" ? "sol" : "evm",
+          sig_verified: false,
+          checked_digest: null,
+          check_line: null,
+          bob_sender: typeof record.bob_sender === "string" && record.bob_sender.length > 0 ? record.bob_sender : null,
+          verified_at: null,
+        }
+      : buildSanitizedHandoverRecord({
+          offerId: record.offer_id,
+          role: record.role,
+          chainFamily: record.chain_family,
+          digest: record.checked_digest,
+          checkLine: record.check_line,
+          bobSender: record.bob_sender,
+          verifiedAt: record.verified_at,
+        });
   const text = JSON.stringify(clean, null, 2) + "\n";
   const tmpName = `.${fileName}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   const tmpPath = path.join(realDir, tmpName);
@@ -919,6 +990,28 @@ function writeSolHandoverAtomic(solDir, swapId, record, fsMod = fs) {
   return writeJsonRegularFileAtomic(solDir, `${stem}.sol.handover.json`, { ...record, chain_family: "sol" }, fsMod);
 }
 
+/** P1-01: Persist a fail-closed pending `.sol.handover.json` marker immediately upon Track 3 Solana swap creation (before `checked`). */
+function writeSolHandoverPendingAtomic(solDir, swapId, { offerId = null, role = "alice", bobSender = null } = {}, fsMod = fs) {
+  const stem = normalizeSolHandoverStem(swapId);
+  if (!stem) throw new Error("Invalid Solana swap id for handover metadata");
+  return writeJsonRegularFileAtomic(
+    solDir,
+    `${stem}.sol.handover.json`,
+    {
+      v: 1,
+      offer_id: typeof offerId === "string" && HANDOVER_HEX64_RE.test(offerId) ? offerId : null,
+      role: role === "bob" ? "bob" : "alice",
+      chain_family: "sol",
+      sig_verified: false,
+      checked_digest: null,
+      check_line: null,
+      bob_sender: typeof bobSender === "string" && bobSender.length > 0 ? bobSender : null,
+      verified_at: null,
+    },
+    fsMod,
+  );
+}
+
 function readEvmHandoverPill(runDir, fsMod = fs) {
   try {
     const res = readJsonRegularFileStrict(runDir, HANDOVER_CHECKED_FILE, fsMod);
@@ -932,6 +1025,39 @@ function readEvmHandoverPill(runDir, fsMod = fs) {
 
 function writeEvmHandoverCheckedAtomic(runDir, record, fsMod = fs) {
   return writeJsonRegularFileAtomic(runDir, HANDOVER_CHECKED_FILE, { ...record, chain_family: "evm" }, fsMod);
+}
+
+/**
+ * Records check-line.json + line-match.json for an EVM Track 3 automatic encrypted handover once
+ * the local swap step (`join` or `prepare`) and handover digest match on the exact 16-hex check line.
+ * Mirrors `taker-v2-program.js` `recordCheck` and fails closed if `check-line.json` disagrees with `digest`.
+ */
+function recordOrderbookHandoverLineMatch(targetDir, swap, role, digest, resultText, nowMs) {
+  try {
+    if (!targetDir || (role !== "alice" && role !== "bob") || typeof digest !== "string" || !HANDOVER_HEX64_RE.test(digest)) {
+      return false;
+    }
+    firststeps.writeCheckLine(targetDir, role, nowMs);
+    const cl = firststeps.readCheckLine(targetDir);
+    if (!cl || cl.hex !== digest.slice(0, 16)) return false;
+    if (firststeps.lineMatchFor(targetDir, role)) return true;
+    if (swap && swap.audit && typeof swap.audit.append === "function") {
+      swap.audit.append({
+        action: "check-line",
+        role,
+        phase: "note",
+        result: resultText,
+        detail: `${cl.hex}; bundle digest ${digest}`,
+      });
+    }
+    if (firststeps.readLineMatch(targetDir)) {
+      fs.unlinkSync(path.join(targetDir, firststeps.MATCH_FILE));
+    }
+    firststeps.confirmLineMatch(targetDir, role, cl.hex, nowMs);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function readLoopbackNoidTip(rpcUrl, { fetchImpl = fetch } = {}) {
@@ -1195,12 +1321,12 @@ function sanitizeHandoverSession(rawStatus, meta = null, nowSec = Math.floor(Dat
   } else if (phase === "alice_setup" || phase === "preparing") {
     state = "preparing_swap";
     stepLabel = "Preparing swap file";
+  } else if (phase === "bundle_sent" || phase === "await_ready" || phase === "bob_signing_checked") {
+    state = "exchanging_bundle";
+    stepLabel = "Waiting for maker to approve & deposit";
   } else if (
-    phase === "bundle_sent" ||
     phase === "bundle_wait_tip" ||
     phase === "joining" ||
-    phase === "await_ready" ||
-    phase === "bob_signing_checked" ||
     phase === "checked" ||
     phase === "checked_sent" ||
     phase === "funded_sent" ||
@@ -1584,6 +1710,12 @@ function createProgramHandoverCallbacks({
   }
 
   async function signMakerMessage(purpose, ctx = {}, textArg = undefined) {
+    if (purpose === "addresses" && program) {
+      const notice = newSwapNotice.read(program);
+      if (notice.unsafe) {
+        throw Object.assign(new Error(notice.why || "New swaps are paused in this version by a signed security notice."), { status: 409, code: "NEW_SWAP_PAUSED" });
+      }
+    }
     const text = typeof textArg === "string" ? textArg : typeof ctx.text === "string" ? ctx.text : null;
     if (typeof text !== "string" || !text) throw new Error("Signing text is required");
     const chainFamily = resolveChainFamily(ctx.chainFamily || ctx.chain_family || (text.startsWith("no1d-swap-sol-v1 ") ? "sol" : "evm"));
@@ -1639,7 +1771,7 @@ function createProgramHandoverCallbacks({
     if (!offerHex || !takeHex) throw new Error("Signing text does not carry valid offer id and take key");
     // Ensure handover-bob.json carries swap_id and take_key as steps/boardsign.js requires.
     const hb = readBoardHandoverFile(swap.dir, "bob");
-    const existingObj = hb && hb.value && typeof hb.value === "object" ? hb.value : { v: 1, role: "bob" };
+    const existingObj = hb && hb.value && typeof hb.value === "object" ? hb.value : { v: 1, role: "bob", maker: true, chain_family: "evm" };
     if (existingObj.swap_id !== offerHex || existingObj.take_key !== takeHex) {
       writeBoardHandoverFile(swap.dir, "bob", { ...existingObj, swap_id: offerHex, take_key: takeHex });
     }
@@ -1720,13 +1852,15 @@ function createProgramHandoverCallbacks({
       const noidRpc = effNoid && typeof effNoid.noid_rpc === "string" ? effNoid.noid_rpc : settings && typeof settings.noid_rpc === "string" ? settings.noid_rpc : undefined;
       const noidRpc2 = effNoid && typeof effNoid.noid_rpc2 === "string" ? effNoid.noid_rpc2 : undefined;
 
+      // P0-02: Generate & seal an app-controlled Solana claiming keypair for Alice (`hasSolKey: true`)
+      // so the desktop app can execute the principal claim after Bob locks SOL/USDC.
       await opsInst.keygenAndCreateSwap({
         id: swapName,
         role: "alice",
         profile: parsed.profile,
         asset: String(parsed.asset || inv.asset || "SOL").toLowerCase(),
         programId: inv.program,
-        aliceReceiver: own.solPayout,
+        generateSolKey: true,
         bobSender: inv.bob_sol,
         bobNoid: inv.bob_noid,
         ...(own.noidPayout
@@ -1748,6 +1882,11 @@ function createProgramHandoverCallbacks({
               ? { noidRpc, ...(noidRpc2 ? { noidRpc2 } : {}) }
               : {}),
       });
+      // P1-01: Mark this swap as a pending Track 3 handover immediately so sol-autopilot fails closed until `checked` is verified.
+      if (solDeps && solDeps.solDir) {
+        if (typeof solDeps.ensureSolDir === "function") solDeps.ensureSolDir(solDeps.solDir);
+        writeSolHandoverPendingAtomic(solDeps.solDir, swapName, { offerId, role: "alice", bobSender: inv.bob_sol }, solFs);
+      }
 
       const digRes = await opsInst.runSolBundleDigest({ id: swapName });
       const digest = digRes && typeof digRes.bundle_digest === "string" ? digRes.bundle_digest : null;
@@ -1850,6 +1989,11 @@ function createProgramHandoverCallbacks({
         offerKey: { keyFile: keyFilePath, pubkey: k.pubkey },
         bundle: resolvedBundle,
       });
+      // P1-01: Mark this Bob swap as a pending Track 3 handover immediately so sol-autopilot fails closed until `checked` is verified.
+      if (solDeps && solDeps.solDir) {
+        if (typeof solDeps.ensureSolDir === "function") solDeps.ensureSolDir(solDeps.solDir);
+        writeSolHandoverPendingAtomic(solDeps.solDir, swapName, { offerId, role: "bob", bobSender: k.pubkey }, solFs);
+      }
       const digRes = await opsInst.runSolBundleDigest({ id: swapName });
       const digest = digRes && typeof digRes.bundle_digest === "string" ? digRes.bundle_digest : null;
       if (!digest || !HANDOVER_HEX64_RE.test(digest)) return { failed: true };
@@ -1882,6 +2026,89 @@ function createProgramHandoverCallbacks({
       meta.updatedAt = nowSec();
     }
     return { ok: true, exit_code: 0, digest, swapId: swap.id };
+  }
+
+  /** P2-2: Record Bob's line-match.json ONLY AFTER Handover verifies Bob's join digest matches Alice's bundle digest. */
+  function onJoinMatched(ctxOrObj = {}, matchArg = undefined) {
+    const m = matchArg && typeof matchArg === "object" ? matchArg : ctxOrObj;
+    const offerId = ctxOrObj.offerId || ctxOrObj.offer_id || m.offerId || m.offer_id || null;
+    const meta = offerId ? sessionMeta.get(offerId) || {} : {};
+    const chainFamily = resolveChainFamily(ctxOrObj.chainFamily || ctxOrObj.chain_family || meta.chainFamily || "evm");
+    if (chainFamily !== "evm") return { ok: true, recorded: false };
+    const digest = typeof m.digest === "string" && HANDOVER_HEX64_RE.test(m.digest) ? m.digest : null;
+    if (!digest) return { ok: false, recorded: false, error: "missing digest" };
+    const swap = findEvmSwap({ swapId: ctxOrObj.swapId || ctxOrObj.swap_id || meta.swapId, runDir: ctxOrObj.runDir || ctxOrObj.dir || meta.runDir, offerId });
+    const targetDir = (swap && swap.dir) || ctxOrObj.runDir || ctxOrObj.dir || meta.runDir || null;
+    if (!targetDir || !fs.existsSync(targetDir)) return { ok: false, recorded: false, error: "swap folder not found" };
+    const recorded = recordOrderbookHandoverLineMatch(
+      targetDir,
+      swap,
+      "bob",
+      digest,
+      "checked by the program: Bob's join digest matched Alice's bundle over automatic encrypted handover",
+      now(),
+    );
+    return { ok: recorded, recorded, swapId: swap ? swap.id : null, digest, checkLine: digest.slice(0, 16) };
+  }
+
+  /** P1-2 / P1-03: Check whether a Track 3 maker swap folder/file has already been consumed by `join`. */
+  function isFolderConsumed(ctxOrObj = {}) {
+    const offerId = ctxOrObj.offerId || ctxOrObj.offer_id || null;
+    const meta = offerId ? sessionMeta.get(offerId) || {} : {};
+    const chainFamily = resolveChainFamily(ctxOrObj.chainFamily || ctxOrObj.chain_family || meta.chainFamily || "evm");
+    if (chainFamily === "sol") {
+      if (!solDeps || !solDeps.solDir) return false;
+      const k = findSolOfferKey(ctxOrObj);
+      const swapName = normalizeSolHandoverStem(ctxOrObj.swapName || ctxOrObj.swapId || meta.swapId || (k ? k.swapId : null));
+      if (!swapName) return false;
+      try {
+        return solFs.existsSync(path.join(solDeps.solDir, `${swapName}.sol.json`));
+      } catch {
+        return false;
+      }
+    }
+    const swap = findEvmSwap({ swapId: ctxOrObj.swapId || ctxOrObj.swap_id || meta.swapId, runDir: ctxOrObj.runDir || ctxOrObj.dir || meta.runDir, offerId });
+    const targetDir = (swap && swap.dir) || ctxOrObj.runDir || ctxOrObj.dir || meta.runDir || null;
+    if (!targetDir) return false;
+    try {
+      return fs.existsSync(path.join(targetDir, "bob", "bob.swap.json"));
+    } catch {
+      return false;
+    }
+  }
+
+  /** P1-2 / P1-03: Once a Bob swap folder/file has been consumed by `join`, close the public offer so future takers cannot hit a dead folder. */
+  function onOfferConsumed(ctxOrObj = {}) {
+    const offerId = ctxOrObj.offerId || ctxOrObj.offer_id || null;
+    const meta = offerId ? sessionMeta.get(offerId) || {} : {};
+    const chainFamily = resolveChainFamily(ctxOrObj.chainFamily || ctxOrObj.chain_family || meta.chainFamily || "evm");
+    if (chainFamily === "sol") {
+      if (solOffers && typeof solOffers.autoClose === "function") {
+        const k = findSolOfferKey(ctxOrObj);
+        const offerName = (k && k.offerId) || ctxOrObj.offer || null;
+        if (offerName) {
+          try {
+            return { ok: true, closed: Boolean(solOffers.autoClose({ offer: offerName })) };
+          } catch {
+            return { ok: true, closed: false };
+          }
+        }
+      }
+      return { ok: true, closed: false };
+    }
+    if (!offers || typeof offers.autoClose !== "function") return { ok: true, closed: false };
+    const swap = findEvmSwap({ swapId: ctxOrObj.swapId || ctxOrObj.swap_id || meta.swapId, runDir: ctxOrObj.runDir || ctxOrObj.dir || meta.runDir, offerId });
+    const targetDir = (swap && swap.dir) || ctxOrObj.runDir || ctxOrObj.dir || meta.runDir || null;
+    if (!targetDir || !fs.existsSync(targetDir)) return { ok: true, closed: false };
+    const closed = Boolean(offers.autoClose({ dir: targetDir }));
+    if (closed && swap && swap.audit && typeof swap.audit.append === "function") {
+      try {
+        swap.audit.append({ action: "offer-status", role: "bob", phase: "note", result: "offer closed: handover stopped after join consumed this swap folder" });
+      } catch {
+        /* best effort audit note */
+      }
+    }
+    return { ok: true, closed };
   }
 
   async function isReady(offerCtx = {}) {
@@ -2030,6 +2257,17 @@ function createProgramHandoverCallbacks({
       const targetDir = (swap && swap.dir) || ctxOrObj.runDir || meta.runDir || null;
       if (targetDir && fs.existsSync(targetDir)) {
         writeEvmHandoverCheckedAtomic(targetDir, record);
+        const lineRecorded = recordOrderbookHandoverLineMatch(
+          targetDir,
+          swap,
+          role,
+          digest,
+          role === "alice"
+            ? "checked by the program: maker's signed checked message matches Alice's bundle digest"
+            : "checked by the program: automatic encrypted handover verified both sides' bundle digest",
+          now(),
+        );
+        return { ok: true, swapId, digest, checkLine, lineRecorded };
       }
     }
     return { ok: true, swapId, digest, checkLine };
@@ -2066,10 +2304,14 @@ function createProgramHandoverCallbacks({
     const f = swapSet && typeof swapSet.facts === "function" ? swapSet.facts(swap) : null;
     const fundedMarker = fs.existsSync(path.join(swap.dir, "wallet-funded.marker"));
     const lockSentMarker = fs.existsSync(path.join(swap.dir, "bob", "bob.swap.json.lock-sent"));
+    const checkedMarker = fs.existsSync(path.join(swap.dir, HANDOVER_CHECKED_FILE));
+    const bobFundingSeen = role === "bob" && swapSet && fundingSeenOf(swapSet, swap).seen === true;
     const started =
       Boolean(f && f.in_contract === true) ||
       fundedMarker ||
       lockSentMarker ||
+      checkedMarker ||
+      bobFundingSeen ||
       (typeof swap.runner.mayHaveSentIds === "function" && swap.runner.mayHaveSentIds().length > 0);
     if (started) return { ok: true, revoked: false, ends_swap: false };
     try {
@@ -2092,6 +2334,9 @@ function createProgramHandoverCallbacks({
     readTip,
     joinSwap,
     isReady,
+    onJoinMatched,
+    isFolderConsumed,
+    onOfferConsumed,
     onChecked,
     revokeUnstarted,
   };
@@ -2311,7 +2556,9 @@ function createOrderbookHandoverRoutes({
           const eb = expectedBobFromInvite(inviteCode, "sol", pinnedPrograms ? { pinnedPrograms } : undefined);
           expectedBob = { bob_noid: eb.bob_noid, bob_sender: eb.bob_sender };
         } catch (e) {
-          return { status: 422, body: { ok: false, error: (e && e.message) || "Invalid Solana invitation code." } };
+          const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 422;
+          if (status >= 500) return { status: 500, body: { ok: false, error: SAFE_INTERNAL_ERROR } };
+          return { status, body: { ok: false, error: scrubClientErrorText((e && e.message) || "Invalid Solana invitation code.") } };
         }
       } else {
         const parsed = invitation.parseCode(inviteCode);
@@ -2341,7 +2588,9 @@ function createOrderbookHandoverRoutes({
           const eb = expectedBobFromInvite(inviteCode, "evm");
           expectedBob = { bob_noid: eb.bob_noid, bob_sender: eb.bob_sender };
         } catch (e) {
-          return { status: 422, body: { ok: false, error: (e && e.message) || "Invalid EVM invitation code." } };
+          const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 422;
+          if (status >= 500) return { status: 500, body: { ok: false, error: SAFE_INTERNAL_ERROR } };
+          return { status, body: { ok: false, error: scrubClientErrorText((e && e.message) || "Invalid EVM invitation code.") } };
         }
       }
 
@@ -2456,7 +2705,9 @@ function createOrderbookHandoverRoutes({
       } catch (e) {
         if (prevMeta !== undefined) sessionMeta.set(body.offer_id, prevMeta);
         else sessionMeta.delete(body.offer_id);
-        return { status: 422, body: { ok: false, error: solOps.scrubUrlCreds((e && e.message) || "Handshake could not be started.") } };
+        const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 422;
+        if (status >= 500) return { status: 500, body: { ok: false, error: SAFE_INTERNAL_ERROR } };
+        return { status, body: { ok: false, error: scrubClientErrorText((e && e.message) || "Handshake could not be started.") } };
       }
 
       const sessions = listAllSanitized(mgr, body.offer_id);
@@ -2728,7 +2979,10 @@ function createServer(opts) {
           const result = await runner.run(body.id);
           return send(res, 200, result);
         } catch (e) {
-          return send(res, e.status || 400, { error: e.message });
+          const isUnknownId = !(e && e.status) && typeof (e && e.message) === "string" && /^unknown helper id:/i.test(e.message);
+          const status = isUnknownId ? 400 : e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+          if (status >= 500) return send(res, 500, { error: SAFE_INTERNAL_ERROR });
+          return send(res, status, { error: scrubClientErrorText((e && e.message) || "bad request") });
         }
       }
 
@@ -2745,10 +2999,24 @@ function createServer(opts) {
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "body must be a JSON object" });
         try {
-          const out = handleActionPost(p, body, { actions, runDir: resolveDir(opts.runDirs[0]), board: boardHost });
+          const out = await handleActionPost(p, body, { actions, runDir: resolveDir(opts.runDirs[0]), board: boardHost });
           return send(res, out.status || 200, out.body);
         } catch (e) {
-          return send(res, e.status || 400, { error: e.message, reasons: e.reasons || undefined, errors: e.errors || undefined });
+          const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+          if (status >= 500) return send(res, 500, { error: SAFE_INTERNAL_ERROR });
+          const scrubStandalone = (raw) => {
+            const lockFile = server.runLock && typeof server.runLock.file === "string" ? server.runLock.file : "";
+            if (lockFile && typeof raw === "string" && raw.includes(lockFile)) {
+              const token = "__NOID_RUN_LOCK_FILE__";
+              return scrubClientErrorText(raw.split(lockFile).join(token)).split(token).join(lockFile);
+            }
+            return scrubClientErrorText(raw);
+          };
+          return send(res, status, {
+            error: scrubStandalone((e && e.message) || "bad request"),
+            reasons: Array.isArray(e && e.reasons) ? e.reasons.map((r) => (typeof r === "string" ? scrubStandalone(r) : r)) : undefined,
+            errors: e && e.errors ? scrubErrorObj(e.errors) : undefined,
+          });
         }
       }
 
@@ -2899,7 +3167,9 @@ function createServer(opts) {
       }
       return send(res, 404, { error: "not found" });
     } catch (e) {
-      return send(res, 500, { error: (e && e.message) || String(e) });
+      const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+      if (status >= 500) return send(res, 500, { error: SAFE_INTERNAL_ERROR });
+      return send(res, status, { error: scrubClientErrorText((e && e.message) || "bad request") });
     }
   };
   const server = http.createServer(requestHandler);
@@ -3065,7 +3335,12 @@ function removeSwapRoute(swapSet, swap, body) {
     swapSet.removeUnstarted(swap, { walletAck: body.wallet_ack === true });
     return { status: 200, body: { ok: true, removed: true } };
   } catch (e) {
-    return { status: (e && e.status) || 500, body: { error: (e && e.message) || "The swap was not removed.", removed: false } };
+    const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    if (status >= 500) {
+      const safeMsg = e && e.status === 500 && e.message === "The swap's folder could not be moved, so nothing was removed." ? e.message : SAFE_INTERNAL_ERROR;
+      return { status: 500, body: { error: safeMsg, removed: false } };
+    }
+    return { status, body: { error: scrubClientErrorText((e && e.message) || "The swap was not removed."), removed: false } };
   }
 }
 
@@ -3130,8 +3405,10 @@ const PROGRAM_BODY_MAX = {
   "/api/sol/offer/backup": 1024,
   ...ORDERBOOK_BODY_MAX,
   ...ORDERBOOK_HANDOVER_BODY_MAX,
+  ...takerV2Service.POST_PATHS,
   ...SOL_BODY_MAX,
   ...PROGRAM_BTC_BODY_MAX,
+  ...makerRoutesLib.MAKER_BODY_MAX,
 };
 /** The form's view of the networks (the test profiles and Ethereum mainnet): chain, caps, and the program's own contract for the network (`programPinFor`: the settings' override, else the one pin; null when there is none, as on mainnet until a deployment exists). Includes per-asset specs (`ETH`, `USDT`, `USDC`, USDT before USDC). */
 const releaseScope = require("./release-scope");
@@ -3396,12 +3673,44 @@ function programSolSwaps(program, solDeps) {
   }
 }
 
+const SAFE_INTERNAL_ERROR = "the program could not answer this request";
+const CLIENT_ERROR_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
+
+function scrubClientErrorText(raw) {
+  if (typeof raw !== "string") return "";
+  const base = typeof solOps.scrubUrlCreds === "function" ? solOps.scrubUrlCreds(raw) : raw;
+  return base.replace(CLIENT_ERROR_URL_RE, "[redacted-url]");
+}
+
+function scrubErrorObj(val) {
+  if (typeof val === "string") return scrubClientErrorText(val);
+  if (Array.isArray(val)) return val.map((x) => scrubErrorObj(x));
+  if (val && typeof val === "object") {
+    return Object.fromEntries(Object.entries(val).map(([k, v]) => [k, scrubErrorObj(v)]));
+  }
+  return val;
+}
+
 const BTC_SWAP_CACHE_MAX = 512;
 const BTC_SWAP_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.btc\.json$/;
 const BTC_MAX_SCANNED_FILES = 256;
 const BTC_MAX_FILE_BYTES = 1024 * 1024;
 const BTC_AT_STAKE_PHASES = new Set(["noid_funded", "btc_locked", "btc_claimed"]);
-const btcSwapFileCache = new Map(); // realTarget -> { mtimeMs, size, ctimeMs, ino, updatedAt, entry }
+const BTC_IN_CONTRACT = Object.freeze({
+  alice: new Set(["noid_funded", "btc_locked", "btc_claimed"]),
+  bob: new Set(["btc_locked", "btc_claimed"]),
+});
+const BTC_NOID_BLOCK_S = 30;
+const BTC_AT_STAKE_MONTHS = Object.freeze(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]);
+const btcSwapFileCache = new Map(); // realTarget -> { mtimeMs, size, ctimeMs, ino, updatedAt, entry, stakeMeta }
+
+function fmtBtcAtStakeTime(unix, nowMs) {
+  const d = new Date(unix * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  const same = new Date(nowMs).toDateString() === d.toDateString();
+  return same ? `about ${hm}` : `about ${hm} on ${d.getDate()} ${BTC_AT_STAKE_MONTHS[d.getMonth()]}`;
+}
 
 function cacheBtcSwapEntry(filePath, record) {
   if (btcSwapFileCache.has(filePath)) btcSwapFileCache.delete(filePath);
@@ -3412,8 +3721,8 @@ function cacheBtcSwapEntry(filePath, record) {
   btcSwapFileCache.set(filePath, record);
 }
 
-/** Sanitized Bitcoin swap summaries for GET /api/program: strictly non-secret fields (no addresses, pubkeys, keys, RPC URLs or paths). Fails safely to []. */
-function programBtcSwaps(program, btcDeps) {
+/** Shared bounded, symlink-safe scanner for `<data>/btc/*.btc.json`, returning sanitized entry + non-secret stake metadata. */
+function scanBtcSwaps(program, btcDeps) {
   try {
     const baseDataDir = (program && program.dataDir) || (program && program.runsDir ? path.dirname(program.runsDir) : null);
     const btcDir = (btcDeps && typeof btcDeps.btcDir === "string" && btcDeps.btcDir) || (baseDataDir ? path.join(baseDataDir, "btc") : null);
@@ -3462,7 +3771,7 @@ function programBtcSwaps(program, btcDeps) {
       ) {
         btcSwapFileCache.delete(realTarget);
         btcSwapFileCache.set(realTarget, cached);
-        if (cached.entry) items.push({ updatedAt: cached.updatedAt, entry: { ...cached.entry } });
+        if (cached.entry) items.push({ updatedAt: cached.updatedAt, entry: { ...cached.entry }, stakeMeta: cached.stakeMeta ? { ...cached.stakeMeta } : null });
         continue;
       }
 
@@ -3478,12 +3787,14 @@ function programBtcSwaps(program, btcDeps) {
             ino: st.ino,
             updatedAt: 0,
             entry: null,
+            stakeMeta: null,
           });
         }
         continue;
       }
 
       let entry = null;
+      let stakeMeta = null;
       let updatedAt = null;
       if (s && typeof s === "object" && !s.error && typeof s.id === "string" && s.id) {
         const role = s.role === "alice" || s.role === "bob" ? s.role : null;
@@ -3527,6 +3838,13 @@ function programBtcSwaps(program, btcDeps) {
             amount_noid: amountNoid,
             amount_btc: amountBtc,
           };
+          stakeMeta = {
+            sats: typeof s.sats === "string" && /^\d+$/.test(s.sats) ? s.sats : null,
+            amountMicronoid: typeof s.amountMicronoid === "string" && /^\d+$/.test(s.amountMicronoid) ? s.amountMicronoid : null,
+            locktime: Number.isSafeInteger(s.locktime) && s.locktime > 0 ? s.locktime : null,
+            deadlineHeight: Number.isSafeInteger(s.deadlineHeight) && s.deadlineHeight > 0 ? s.deadlineHeight : null,
+            lockIntentInFlight: Boolean(role === "bob" && s.pendingIntent && (s.pendingIntent.kind === "lock_btc" || s.pendingIntent.kind === "lock")),
+          };
         }
       }
       if (useCache) {
@@ -3537,15 +3855,67 @@ function programBtcSwaps(program, btcDeps) {
           ino: st.ino,
           updatedAt: updatedAt || 0,
           entry,
+          stakeMeta,
         });
       }
-      if (entry) items.push({ updatedAt: updatedAt || 0, entry: { ...entry } });
+      if (entry) items.push({ updatedAt: updatedAt || 0, entry: { ...entry }, stakeMeta: stakeMeta ? { ...stakeMeta } : null });
     }
     items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || String(a.entry.id).localeCompare(String(b.entry.id)));
-    return items.map((it) => it.entry);
+    return items;
   } catch {
     return [];
   }
+}
+
+/** Sanitized Bitcoin swap summaries for GET /api/program: strictly non-secret fields (no addresses, pubkeys, keys, RPC URLs or paths). Fails safely to []. */
+function programBtcSwaps(program, btcDeps) {
+  return scanBtcSwaps(program, btcDeps).map((it) => it.entry);
+}
+
+/**
+ * Derive strictly public `AtStake` entries for all Bitcoin swaps with `at_stake === true` (matching `solAtStake()` shape).
+ * Consumed by `SwapSet.atStake()`, `keepAwake`, `quitGuard`, `tray`, and `loginItem`. Fail-safe to [].
+ */
+function listBtcAtStake(program, btcDeps, opts = {}) {
+  const scanned = scanBtcSwaps(program, btcDeps);
+  const nowMs = Number.isFinite(opts && opts.nowMs) ? opts.nowMs : Date.now();
+  const aliceAnchorMs = Number.isFinite(opts && opts.noidCheckedAtMs) && opts.noidCheckedAtMs >= 1e11 ? opts.noidCheckedAtMs : nowMs;
+  const noidTip = Number.isSafeInteger(opts && opts.noidTip) ? opts.noidTip : null;
+  const out = [];
+  for (const { entry, stakeMeta } of scanned) {
+    if (!entry || entry.at_stake !== true) continue;
+    const role = entry.role;
+    const meta = stakeMeta || {};
+    const inContract = Boolean((BTC_IN_CONTRACT[role] && BTC_IN_CONTRACT[role].has(entry.phase)) || meta.lockIntentInFlight);
+    let untilUnix = null;
+    if (role === "bob") {
+      if (Number.isSafeInteger(meta.locktime) && meta.locktime >= 500_000_000) {
+        untilUnix = meta.locktime;
+      }
+    } else if (role === "alice" && noidTip !== null && Number.isSafeInteger(meta.deadlineHeight)) {
+      untilUnix = Math.floor(aliceAnchorMs / 1000) + Math.max(0, meta.deadlineHeight - noidTip) * BTC_NOID_BLOCK_S;
+    }
+    const untilText = untilUnix !== null ? fmtBtcAtStakeTime(untilUnix, role === "alice" ? aliceAnchorMs : nowMs) : null;
+    out.push({
+      swap_id: `btc:${entry.id}`,
+      chain: "bitcoin",
+      profile: entry.profile,
+      role,
+      asset: "BTC",
+      phase: entry.phase,
+      active: true,
+      in_contract: inContract,
+      coins: {
+        noid_micronoid: role === "alice" ? meta.amountMicronoid || null : null,
+        asset: "BTC",
+        btc_sats: role === "bob" ? meta.sats || null : null,
+      },
+      until_unix: untilUnix,
+      until_text: untilText,
+      needs_you: entry.needs_you === true,
+    });
+  }
+  return out.sort((a, b) => (a.swap_id < b.swap_id ? -1 : a.swap_id > b.swap_id ? 1 : 0));
 }
 
 /** The answer of GET /api/program (spec I9). Nothing secret: no key, no address, no node URL. */
@@ -3581,15 +3951,37 @@ function programPayload(program, swapSet, solDeps, btcDeps) {
   update.note = notice.note;
   update.note_unreadable = notice.note_unreadable;
   if (notice.unsafe && allowed && allowed.ok === true) allowed = { ok: false, why: notice.why };
+  let maker = { available: false, live: false, running: false, halted: false, waiting: false, has_error: false, active_swaps: 0, needs_you: 0 };
+  if (program && program.maker && typeof program.maker.status === "function") {
+    try {
+      const ms = program.maker.status();
+      if (ms && typeof ms === "object") {
+        maker = {
+          available: true,
+          live: Boolean(ms.live),
+          running: Boolean(ms.engineRunning),
+          halted: Boolean(ms.halted),
+          waiting: Boolean(ms.waiting),
+          has_error: Boolean(ms.lastError),
+          active_swaps: Array.isArray(ms.activeSwaps) ? ms.activeSwaps.length : 0,
+          needs_you: Array.isArray(ms.needsYou) ? ms.needsYou.length : 0,
+        };
+      }
+    } catch {
+      /* fail-soft: /api/program never fails because of maker */
+    }
+  }
   return {
     version: program.version,
     network,
+    show_test_networks: showTestNetworks(program),
     node: programNodeStatus(program),
     vault: { ready: !!(ready && ready.ok), recovery_confirmed: confirmed, why: ready && ready.ok ? null : (ready && ready.why) || null },
     new_swap_allowed: { ok: !!(allowed && allowed.ok), why: allowed && allowed.ok ? null : (allowed && allowed.why) || null },
     swaps,
     sol_swaps: programSolSwaps(program, solDeps),
     btc_swaps: programBtcSwaps(program, btcDeps),
+    maker,
     board: { enabled: !!(ps && ps.board.relays.length >= 2), slot: slot ? slot.id : null },
     update,
     form: { profiles: formProfileView(ps), roles: ["alice", "bob"], assets: [...ASSETS] },
@@ -4696,6 +5088,16 @@ function rememberAddresses(program, swapSet, id) {
 }
 
 /** The market reference follows the update check's opt-out: with "Check for a new version" set to "Never" the program makes no read of the site's snapshot either. */
+/** Settings, Advanced, "Show test networks" (soak decision D4): a display choice the page reads with the program's state. */
+function showTestNetworks(program) {
+  try {
+    const r = programsettings.loadSafe(program.dataDir);
+    return r.ok === true && r.settings.show_test_networks === true;
+  } catch {
+    return false;
+  }
+}
+
 function marketAllowed(program) {
   try {
     const r = programsettings.loadSafe(program.dataDir);
@@ -4732,6 +5134,7 @@ function fundingSeenOf(swapSet, swap) {
 function offerPostView(program, swapSet, swap, run, role, settings) {
   try {
     if (!settings || settings.role !== "bob" || (settings.profile !== "sepolia" && settings.profile !== "production")) return null;
+    if (swap && typeof swap.dir === "string" && takerOrigin.readOrigin(swap.dir)) return null;
     const posted = offerpost.viewOf(offerpost.readState(swap.dir), nowS());
     const key = invitation.readBobKeyAddress(swap.dir);
     const tk = run && run.roles && run.roles.bob ? run.roles.bob.tick || null : null;
@@ -4752,12 +5155,14 @@ function offerPostView(program, swapSet, swap, run, role, settings) {
 }
 
 /** One pass of the automatic "taken" (the program's timer): for each Bob swap with an open offer whose choice was ticked, once Alice's funding is seen. Never throws. */
-function offerAutoPass(swapSet, offers, handoverCtx = null) {
+function offerAutoPass(swapSet, offers, handoverCtx = null, program = null, nowFn = Date.now) {
   try {
+    const nowSec = Math.floor((typeof nowFn === "function" ? nowFn() : Date.now()) / 1000);
     for (const swap of swapSet.swaps.values()) {
       if (!swap.runner || swap.readOnly || !swap.dir || !fs.existsSync(path.join(swap.dir, offerpost.FILE))) continue;
       const f = fundingSeenOf(swapSet, swap);
-      const prevOfferId = offerIdOfOfferState(offerpost.readState(swap.dir));
+      const offerSt = offerpost.readState(swap.dir);
+      const prevOfferId = offerIdOfOfferState(offerSt);
       if (f.phase === "aborted" && offers.autoClose({ dir: swap.dir })) {
         if (prevOfferId && handoverCtx && typeof handoverCtx.unregisterMaker === "function") {
           handoverCtx.unregisterMaker(prevOfferId);
@@ -4773,6 +5178,58 @@ function offerAutoPass(swapSet, offers, handoverCtx = null) {
           swap.audit.append({ action: "offer-status", role: "bob", phase: "note", result: "offer marked taken: Alice's funding is seen" });
         } catch {
           /* a note that cannot be written changes nothing */
+        }
+      }
+      // P1-4: After a restart, reconcile open, unexpired Track 3 auto-handover EVM offers:
+      // if bob/bob.swap.json already exists (folder consumed before restart), close the stale offer;
+      // otherwise re-register the maker once the vault sealer is unlocked so takers are answered.
+      if (
+        !(program && program.selfTest === true) &&
+        offerSt &&
+        offerSt.handover_enabled === true &&
+        offerSt.status === "open" &&
+        offerSt.expires_at > nowSec &&
+        !f.seen &&
+        f.phase !== "aborted" &&
+        prevOfferId &&
+        handoverCtx &&
+        typeof handoverCtx.hasMaker === "function" &&
+        !handoverCtx.hasMaker(prevOfferId)
+      ) {
+        const hasBobSwap = fs.existsSync(path.join(swap.dir, "bob", "bob.swap.json"));
+        if (hasBobSwap) {
+          if (offers.autoClose({ dir: swap.dir })) {
+            try {
+              swap.audit.append({ action: "offer-status", role: "bob", phase: "note", result: "offer closed after restart: swap folder already joined" });
+            } catch {
+              /* best effort audit note */
+            }
+          }
+        } else if (
+          typeof offerSt.handover_pub === "string" &&
+          isValidHandoverPubHex(offerSt.handover_pub) &&
+          typeof handoverCtx.canRegisterMaker === "function" &&
+          handoverCtx.canRegisterMaker() &&
+          typeof handoverCtx.registerMaker === "function" &&
+          program
+        ) {
+          try {
+            const pre = prepareInvitation(program, swap, { allowOrderbookHandover: true });
+            if (!pre.err && pre.settings && pre.key) {
+              handoverCtx.registerMaker({
+                offerId: prevOfferId,
+                d: offerSt.d,
+                dir: swap.dir,
+                chainFamily: "evm",
+                bobNoid: pre.settings.bob_noid,
+                bobSender: pre.key,
+                hpub: offerSt.handover_pub,
+                terms: { swapId: swap.id },
+              });
+            }
+          } catch {
+            /* vault may still be locked; retries cleanly on the next pass after unlock */
+          }
         }
       }
     }
@@ -4805,6 +5262,9 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet, handoverC
       if (status === "open") {
         const seenNow = fundingSeenOf(swapSet, swap);
         if (seenNow.phase !== null && seenNow.phase !== "received") return refuse(409, "Alice's funding is already seen, or the swap has ended: an offer is for a swap that has not started.");
+        if (swap && typeof swap.dir === "string" && takerOrigin.readOrigin(swap.dir)) {
+          return refuse(409, "This swap came from an offer you took and cannot be posted to the offers board.");
+        }
         const pre = prepareInvitation(program, swap, { allowOrderbookHandover: true });
         if (pre.err) return pre.err;
         v = await offers.republish({ dir, code: invitation.encodeCode(pre.settings, pre.key) });
@@ -4838,6 +5298,14 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet, handoverC
           }
         }
       } else {
+        if (
+          status === "closed" &&
+          activeBefore &&
+          activeBefore.handover_enabled === true &&
+          (fs.existsSync(path.join(dir, HANDOVER_CHECKED_FILE)) || fundingSeenOf(swapSet, swap).seen === true)
+        ) {
+          return refuse(409, "This swap has already been accepted or funded; the offer cannot be withdrawn now.");
+        }
         v = await offers.setStatus({ dir, status, withdraw: status === "closed" && body.withdraw === true });
         if (status === "closed" && handoverCtx && typeof handoverCtx.unregisterMaker === "function" && prevOfferId) {
           handoverCtx.unregisterMaker(prevOfferId);
@@ -4849,6 +5317,9 @@ async function offerPostRoute(program, swap, offers, p, body, swapSet, handoverC
         /* a note that cannot be written changes nothing */
       }
       return { status: 200, body: { ok: true, offer: v } };
+    }
+    if (swap && typeof swap.dir === "string" && takerOrigin.readOrigin(swap.dir)) {
+      return refuse(409, "This swap came from an offer you took and cannot be posted to the offers board.");
     }
     const pre = prepareInvitation(program, swap, { allowOrderbookHandover: true });
     if (pre.err) return pre.err;
@@ -5659,7 +6130,12 @@ async function unifiedRestoreBackup({ program, swapSet, solDeps, solOffers, node
               : code === "io_error"
                 ? 500
                 : 422;
-      return { ok: false, status, code, error: (e && e.message) || "This backup could not be opened." };
+      return {
+        ok: false,
+        status,
+        code,
+        error: status >= 500 ? SAFE_INTERNAL_ERROR : scrubClientErrorText((e && e.message) || "This backup could not be opened."),
+      };
     }
 
     const parsed = opened && opened.parsed;
@@ -5821,7 +6297,12 @@ async function unifiedRestoreBackup({ program, swapSet, solDeps, solOffers, node
             : code === "io_error"
               ? 500
               : 422;
-        return { ok: false, status, code, error: (e && e.message) || "Solana backup could not be restored." };
+        return {
+          ok: false,
+          status,
+          code,
+          error: status >= 500 ? SAFE_INTERNAL_ERROR : scrubClientErrorText((e && e.message) || "Solana backup could not be restored."),
+        };
       } finally {
         if (pendingAdopt && typeof pendingAdopt.discard === "function") {
           try {
@@ -6109,6 +6590,13 @@ const SOL_STAKE_MUTATING_POSTS = new Set([
   "/api/sol/swaps/autopilot/disarm",
   "/api/sol/swaps/autopilot/clear-needs-you",
 ]);
+const BTC_STAKE_MUTATING_POSTS = new Set([
+  "/api/btc/swaps/create",
+  "/api/btc/swaps/intent",
+  "/api/btc/swaps/verify-equiv",
+  "/api/btc/swaps/tick",
+  "/api/btc/swaps/action",
+]);
 
 /** The request function of program mode: a plain (req, res) handler for the scheme adapter (no port is ever opened). */
 function programRequestHandler(program, swapSet, getServer, practiceCtx, market, offers, orderbookRoutes, solOpts, btcOpts, solOffers, handoffBox, handoverCtx) {
@@ -6167,6 +6655,8 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
     send,
   });
   const restoreHandoffBox = handoffBox || { current: null, inFlight: false };
+  // v0.8.0 P1 "Provide Liquidity": program.maker is made by the shell in main (desktop/lib/makercontrol.js); drafts and requests only
+  const makerRoutes = makerRoutesLib.createMakerRoutes({ getMaker: () => (program.maker && typeof program.maker.status === "function" ? program.maker : null), unsafe: () => newSwapNotice.read(program) });
   const swapOf = (id, res) => {
     // a practice swap is not a swap: no real route takes its id (the practice has its own routes, and they refuse a real id)
     if (practice.isPracticeId(id)) {
@@ -6206,6 +6696,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           return send(res, e.status || 400, { error: e.status ? e.message : "body is not JSON" });
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "body must be a JSON object" });
+        if (p.startsWith("/api/maker/")) {
+          const r = makerRoutes.post(p, body);
+          if (!r) return send(res, 404, { error: "not found" });
+          const out = await r;
+          return send(res, out.status, out.body);
+        }
         try {
           if (p === "/api/practice/start") return send(res, 200, practice.start(practiceHost, body, practiceNow()));
           if (p === "/api/practice/act") return send(res, 200, practice.act(practiceHost, body, practiceNow()));
@@ -6233,6 +6729,8 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
               if (typeof program.recheckNodes === "function") program.recheckNodes();
               else if (typeof program.invalidateNodeCheck === "function") program.invalidateNodeCheck();
             }
+            // a running liquidity engine read its nodes and relays at its start: it restarts on new ones (it compares them itself)
+            if (program.maker && typeof program.maker.nodesChanged === "function") program.maker.nodesChanged().catch(() => {});
             return send(res, 200, { ok: true, settings: programsettings.view(merged) });
           }
           if (p === "/api/clipboard/verify") {
@@ -6320,6 +6818,7 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           if (p === "/api/swap/remove") {
             const swap = swapOf(body.swap, res);
             if (!swap) return;
+            if (handoverCtx && handoverCtx.taker && handoverCtx.taker.takeHolds(swap.id)) return send(res, 409, { error: "a take of a board offer is still running on this swap: cancel it on the board first" });
             const out = removeSwapRoute(swapSet, swap, body);
             return send(res, out.status, out.body);
           }
@@ -6348,7 +6847,15 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             const out = await handoverCtx.routes.handlePost(p, body);
             return send(res, out.status, out.body);
           }
+          if (handoverCtx && handoverCtx.taker && Object.prototype.hasOwnProperty.call(takerV2Service.POST_PATHS, p)) {
+            const out = await handoverCtx.taker.handlePost(p, body);
+            return send(res, out.status, out.body);
+          }
           if (orderbookRoutes && ORDERBOOK_POST_PATHS.has(p)) {
+            if (p === "/api/orderbook/post") {
+              const notice = newSwapNotice.read(program);
+              if (notice.unsafe) return send(res, 409, { ok: false, error: notice.why, code: "NEW_SWAP_PAUSED" });
+            }
             const out = await orderbookRoutes.handlePost(p, body);
             return send(res, out.status, out.body);
           }
@@ -6371,7 +6878,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             return send(res, 404, { error: "not found" });
           }
           if (p.startsWith("/api/btc/")) {
-            if (await btcHandler.handlePost(req, res, p, body)) return;
+            if (await btcHandler.handlePost(req, res, p, body)) {
+              if (BTC_STAKE_MUTATING_POSTS.has(p) || btcRoutes.isBtcMutatingPost(p, body)) swapSet.emitStake();
+              return;
+            }
             return send(res, 404, { error: "not found" });
           }
           if (!(ACTION_POSTS.has(p) || p === "/api/helper") || p === "/api/funded") return send(res, 404, { error: "not found" });
@@ -6380,8 +6890,29 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
           if (!swap) return;
           if (p === "/api/helper") return send(res, 403, { error: "the read-only helper runner is replaced by the actions (POST /api/action): one runner, one busy flag, one audit log" });
           if (!swap.runner) return send(res, 409, { error: swap.refused || "this folder is not open" });
+          if (((p === "/api/action" && TAKE_OWNED_ACTIONS.has(body.id)) || p === "/api/board") && handoverCtx && handoverCtx.taker && handoverCtx.taker.takeHolds(swap.id)) {
+            return send(res, 409, { error: "a take of a board offer runs this step itself on this swap: wait for it, or cancel it on the board" });
+          }
+          if (p === "/api/action" && body.id === "join" && handoverCtx && typeof handoverCtx.makerHolds === "function" && handoverCtx.makerHolds(swap.dir)) {
+            return send(res, 409, { error: "Automatic encrypted handover is active on this offer: wait for a counterparty, or withdraw the offer first before joining a file by hand." });
+          }
+          if (p === "/api/board" && (body.op === "post" || body.op === "take")) {
+            const notice = newSwapNotice.read(program);
+            if (notice.unsafe) return send(res, 409, { error: notice.why });
+          }
           let startMeta;
           if (p === "/api/action" && body.id === "join") {
+            let hasBobSwap = false;
+            try {
+              fs.lstatSync(path.join(swap.dir, "bob", "bob.swap.json"));
+              hasBobSwap = true;
+            } catch {
+              hasBobSwap = false;
+            }
+            if (!hasBobSwap) {
+              const notice = newSwapNotice.read(program);
+              if (notice.unsafe) return send(res, 409, { error: notice.why });
+            }
             let file = null;
             try {
               file = typeof program.chooseBundleFile === "function" ? await program.chooseBundleFile(swap.id) : null;
@@ -6391,11 +6922,17 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
             if (typeof file !== "string" || !file) return send(res, 409, { error: "no file chosen: nothing was started" });
             startMeta = { bundlePath: file };
           }
-          const out = handleActionPost(p, body, { actions: swap.runner, runDir: swap.dir, board: swap.board, startMeta });
+          const out = await handleActionPost(p, body, { actions: swap.runner, runDir: swap.dir, board: swap.board, startMeta });
           return send(res, out.status || 200, out.body);
         } catch (e) {
-          if (e && e.errors && p === "/api/newswap") return send(res, e.status || 422, { ok: false, errors: e.errors });
-          return send(res, e.status || 400, { error: e.message, reasons: e.reasons || undefined, errors: e.errors || undefined });
+          const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+          if (status >= 500) return send(res, 500, { error: SAFE_INTERNAL_ERROR });
+          if (e && e.errors && p === "/api/newswap") return send(res, status || 422, { ok: false, errors: scrubErrorObj(forPage(e.errors)) });
+          return send(res, status, {
+            error: scrubClientErrorText(forPage((e && e.message) || "bad request")),
+            reasons: Array.isArray(e && e.reasons) ? e.reasons.map((r) => (typeof r === "string" ? scrubClientErrorText(forPage(r)) : r)) : undefined,
+            errors: e && e.errors ? scrubErrorObj(forPage(e.errors)) : undefined,
+          });
         }
       }
 
@@ -6403,6 +6940,12 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
       if (p.startsWith("/api/") && crossSiteRead(req, SCHEME_ORIGIN)) return send(res, 403, { error: "cross-site read refused" });
       if (p.startsWith("/api/") && !tokenOk(server, req)) return send(res, 401, { error: "missing or wrong token" });
 
+      if (p.startsWith("/api/maker/")) {
+        const r = makerRoutes.get(p);
+        if (!r) return send(res, 404, { error: "not found" });
+        const out = await r;
+        return send(res, out.status, out.body);
+      }
       if (PROGRAM_STATIC[p]) {
         const [file, type] = PROGRAM_STATIC[p];
         return send(res, 200, fs.readFileSync(path.join(APP_DIR, file)), type);
@@ -6437,6 +6980,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
       if (orderbookRoutes && p === "/api/orderbook/orders") {
         if (handoverCtx && typeof handoverCtx.ensureOrderbookFeed === "function") handoverCtx.ensureOrderbookFeed();
         const out = await buildOrdersResponse(orderbookRoutes, url.searchParams);
+        return send(res, out.status, out.body);
+      }
+      if (handoverCtx && handoverCtx.taker && p === "/api/orderbook/v2/takes") {
+        const out = handoverCtx.taker.handleGet(p);
         return send(res, out.status, out.body);
       }
       if (handoverCtx && handoverCtx.routes && p === "/api/orderbook/handover/status") {
@@ -6510,12 +7057,46 @@ async function startProgramServer(program, deps = {}) {
     }
     return solOps.listSolAtStake(programSolDeps.solDir, opts);
   };
+  // v0.8.0 P1: the active maker swaps count as at stake (quit confirmation, keep-awake, tray)
+  const makerAtStake = () => {
+    try {
+      return program.maker && typeof program.maker.atStake === "function" ? program.maker.atStake() || [] : [];
+    } catch {
+      return [];
+    }
+  };
+  // v0.8.0: a take in progress counts from the moment its swap folder exists (lib/board/taker-v2-service.js)
+  let takerService = null;
+  const takerAtStake = () => {
+    try {
+      return takerService ? takerService.atStake() : [];
+    } catch {
+      return [];
+    }
+  };
+  const btcAtStake = () => {
+    let noidTip = null;
+    let noidCheckedAtMs = null;
+    try {
+      const ns = typeof program.nodeStatus === "function" ? program.nodeStatus() : null;
+      if (ns && ns.noid && Number.isSafeInteger(ns.noid.tip)) noidTip = ns.noid.tip;
+      if (ns && ns.noid && Number.isFinite(ns.noid.checked_at)) noidCheckedAtMs = ns.noid.checked_at;
+    } catch {
+      noidTip = null;
+      noidCheckedAtMs = null;
+    }
+    return listBtcAtStake(program, deps.btc || null, {
+      nowMs: typeof deps.now === "function" ? deps.now() : Date.now(),
+      noidTip,
+      noidCheckedAtMs,
+    });
+  };
   const swapSetDeps = {
     ...deps,
     extraAtStake:
       typeof deps.extraAtStake === "function"
-        ? () => [...solAtStake(), ...(deps.extraAtStake() || [])]
-        : solAtStake,
+        ? () => [...solAtStake(), ...btcAtStake(), ...makerAtStake(), ...takerAtStake(), ...(deps.extraAtStake() || [])]
+        : () => [...solAtStake(), ...btcAtStake(), ...makerAtStake(), ...takerAtStake()],
   };
   const handoffBox = { current: null, inFlight: false };
   const programForSwapSet = new Proxy(program, {
@@ -6726,6 +7307,8 @@ async function startProgramServer(program, deps = {}) {
       pinnedPrograms: deps.orderbookPinnedPrograms !== undefined ? deps.orderbookPinnedPrograms : obDeps.pinnedPrograms,
       powBits: deps.orderbookPowBits !== undefined ? deps.orderbookPowBits : obDeps.powBits,
       minPowBits: deps.orderbookMinPowBits !== undefined ? deps.orderbookMinPowBits : obDeps.minPowBits,
+      // the in-app taker is made below (it reads this book): asked lazily, per row
+      takeVerdict: (maker, d, id) => (takerService ? takerService.verdict(maker, d, id) : null),
     });
   let orderbookRelayFeed = null;
   const orderbookFeedBlocked = Boolean(
@@ -6832,6 +7415,17 @@ async function startProgramServer(program, deps = {}) {
       if (!mgr || typeof mgr.registerOfferHandover !== "function") return null;
       return mgr.registerOfferHandover(spec);
     },
+    hasMaker: (offerId) => Boolean(handoverManager && handoverManager.makers && handoverManager.makers.has(offerId)),
+    makerHolds: (dir) => {
+      try {
+        if (!dir || fs.existsSync(path.join(dir, "bob", "bob.swap.json"))) return false;
+        const st = offerpost.readState(dir);
+        const nowSec = Math.floor((typeof deps.now === "function" ? deps.now() : Date.now()) / 1000);
+        return Boolean(st && st.handover_enabled === true && st.status === "open" && st.expires_at > nowSec);
+      } catch {
+        return false;
+      }
+    },
     unregisterMaker: (offerId) => {
       const mgr = getHandoverManager({ create: false });
       if (!mgr || typeof mgr.unregisterOfferHandover !== "function") return false;
@@ -6842,6 +7436,17 @@ async function startProgramServer(program, deps = {}) {
       }
     },
   };
+  // v0.8.0: the in-app v2 taker. Relays, addresses, the Parano1d mode and the own maker key come from the program's settings and vault only.
+  takerService = takerV2Service.createTakerV2Service({
+    program,
+    swapSet,
+    book: orderbookRoutes ? orderbookRoutes.book : null,
+    readTip: () => defaultHandoverCallbacks.readTip({}),
+    isReadOnly: () => Boolean(program.readOnly === true || deps.handoverReadOnly === true || deps.readOnly === true),
+    eligible: Boolean(program.selfTest !== true && (deps.takerWebSocket || deps.takerLive === true || !deps.steps)),
+    deps,
+  });
+  handoverCtx.taker = takerService;
   const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, wiredProgramSolDeps, deps.btc || null, solOffers, handoffBox, handoverCtx);
   swapSet.scan();
   swapSet.emitStake();
@@ -6849,11 +7454,16 @@ async function startProgramServer(program, deps = {}) {
   if (deps.timerMs !== 0) {
     timer = setInterval(() => {
       swapSet.tick();
-      offerAutoPass(swapSet, offers, handoverCtx);
+      offerAutoPass(swapSet, offers, handoverCtx, program, deps.now);
       solOffers.autoPass();
       reconcileClosedSolOfferHandovers(solOffers, handoverCtx);
       if (handoverManager && handoverManager.started && typeof handoverManager.step === "function") {
         handoverManager.step();
+      }
+      try {
+        takerService.step();
+      } catch {
+        /* the next tick tries again */
       }
     }, deps.timerMs || STEP_MS);
     timer.unref();
@@ -6875,6 +7485,7 @@ async function startProgramServer(program, deps = {}) {
         if (solAutopilot && typeof solAutopilot.stop === "function") solAutopilot.stop();
         if (orderbookRelayFeed) orderbookRelayFeed.stop();
         if (handoverManager && typeof handoverManager.stop === "function") handoverManager.stop();
+        takerService.stop();
         process.removeListener("exit", releaseOrderbookLock);
         releaseOrderbookLock();
         await swapSet.stopAll();
@@ -6896,6 +7507,7 @@ async function startProgramServer(program, deps = {}) {
       return orderbookRelayFeed;
     },
     getHandoverManager,
+    takerService,
     handler,
     mark,
     maxBody: Math.max(...Object.values(PROGRAM_BODY_MAX)),
@@ -6908,6 +7520,7 @@ module.exports = {
   withFeeAges,
   programNodeStatus,
   programPayload,
+  listBtcAtStake,
   createServer,
   parseArgs,
   collectSwap,

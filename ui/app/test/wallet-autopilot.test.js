@@ -234,9 +234,9 @@ test("rule 5: a funding whose outcome is unknown (exit 6) is not a stop: the hel
     assert.deepEqual(needs(A, "alice"), [], "an unknown outcome is no longer a stop for the funding");
     const end = A.audit.all().filter((r) => r.action === "send-fund" && r.phase === "end").slice(-1)[0];
     assert.match(end.result, /^may have been sent, the same bytes may be sent again/);
-    // the same tick: no second attempt, and the autopilot does not stop (it waits: the step was started on the tick now on disk)
+    // the same tick: no second attempt, and the autopilot does not stop (it waits with a humanized message)
     steps(A, 3);
-    assert.match(A.ap.state.alice.waiting_reason, /started on the tick now on disk/);
+    assert.match(A.ap.state.alice.waiting_reason, /Transaction sent — waiting for confirmation on the chain\./);
     assert.equal(real(A, "wallet-fund.sh"), 1, "at most once per tick");
     assert.deepEqual(needs(A, "alice"), []);
     // a newer tick: the dry run and the helper again (this time it says sent)

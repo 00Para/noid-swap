@@ -78,7 +78,7 @@ function createPageServer(pageDir, readFile = fs.readFileSync) {
   };
 }
 
-const ASK_KINDS = new Set(["restore", "fallback-new", "fallback", "invite", "backup-code"]);
+const ASK_KINDS = new Set(["restore", "fallback-new", "fallback", "invite", "backup-code", "cold-wallet"]);
 const CONFIRM_KINDS = new Set(["backup-adopt"]);
 const SAY_KINDS = new Set(["wrong-code", "wrong-passphrase", "other-install", "backup-wrong-code", "backup-other-install", "imported", "not-imported"]);
 const FOLDER_KINDS = new Map([
@@ -173,6 +173,11 @@ function createSecretUi({ electron, guard, preloadPath, htmlPath, getParent, ico
         };
         current = cur;
         win.on("closed", () => cur.finish({ cancelled: true, closed: true }));
+        if (win.webContents && typeof win.webContents.once === "function") {
+          win.webContents.once("render-process-gone", () => {
+            cur.finish({ cancelled: true, closed: true });
+          });
+        }
         win.webContents.once("did-finish-load", () => {
           if (win.isDestroyed()) return;
           win.webContents.send("no1d-secret:show", payload);
@@ -219,6 +224,12 @@ function createSecretUi({ electron, guard, preloadPath, htmlPath, getParent, ico
             win.webContents.once("did-fail-load", (_e, code, desc) =>
               done({ loaded: false, script: false, css: false, bridge: false, why: typeof desc === "string" && desc ? desc.slice(0, 80) : `error ${Number(code) || 0}` }),
             );
+            if (win.webContents && typeof win.webContents.once === "function") {
+              win.webContents.once("render-process-gone", (_ev, details) => {
+                const reason = details && typeof details.reason === "string" && details.reason ? details.reason.slice(0, 40) : "gone";
+                done({ loaded: false, script: false, css: false, bridge: false, why: `renderer process gone (${reason})` });
+              });
+            }
             win.webContents.once("did-finish-load", async () => {
               let r = null;
               try {

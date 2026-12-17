@@ -34,6 +34,8 @@
   // The alarms of the view model that are a reason to say "needs a look": the ones that mean the page cannot trust what it shows. An alarm of level "danger" is always one. The
   // engine's own caution notes ("fail closed", "stale": a step that is not offered yet) and the warnings about a single node are in Details only.
   const LOOK_ATTN = /^(tick-stale|stale-|second-|noid-disagree|noid-instance-disagree|eth-lag|eth-head-old|noid-head-old|file-behind-chain|event-)/;
+  // Transient chain-read / second-node freshness alarms that should not override an already-completed swap with no leftover leg.
+  const DONE_IGNORE_ATTN = /^(tick-stale|stale-|second-|eth-lag|eth-head-old|noid-head-old)/;
 
   const CHAIN_BY_ID = Object.freeze({
     1: "production",
@@ -381,21 +383,34 @@
     const unplaced = [];
     if (!w) unplaced.push("This swap does not use the program's own wallets, so the card cannot place it. Open Details.");
     if (!pre && w) {
+      const roleData = payload && payload.roles && payload.roles[role] ? payload.roles[role] : null;
+      const awaitingFirstTick = !!(
+        view &&
+        !view.phase &&
+        !funded &&
+        !on &&
+        view.status === "no-data" &&
+        (!roleData || (!roleData.tick && !roleData.tick_error)) &&
+        !(view.alarms || []).some((al) => al && (al.level === "danger" || (al.level === "attn" && LOOK_ATTN.test(al.id || "")))) &&
+        !m.safety.held &&
+        !(lb && lbLevel === "danger")
+      );
       if (!view) unplaced.push("The program could not read this swap's state.");
       else if (!view.phase) {
-        if (!funded) unplaced.push("There is no reading of the chains for this swap yet, so the program cannot say where it is.");
+        if (!funded && !awaitingFirstTick) unplaced.push("There is no reading of the chains for this swap yet, so the program cannot say where it is.");
       } else if (!view.phase.known) unplaced.push(`The program does not know this swap's state ("${view.phase.id}"). Read the engine's reason in Details.`);
       else if (view.phase.id === "lost") unplaced.push("Both legs of this swap are gone: the reveal was still pending when the other side refunded and took the NOID. Nothing can be recovered on a chain; keep the files.");
       // a funding that was sent has its marker: the card says only that, before the first reading after it
       const onlyMarker = !!(view && !view.phase && funded);
-      if (view && !onlyMarker && !unst && ["stale", "waiting-stale", "act-stale", "no-data", "unknown", "remote"].includes(view.status) && !(view.phase && view.phase.terminal)) {
+      if (view && !onlyMarker && !awaitingFirstTick && !unst && ["stale", "waiting-stale", "act-stale", "no-data", "unknown", "remote"].includes(view.status) && !(view.phase && view.phase.terminal)) {
         // with no reading at all (no-data) the age of the tick file's mtime says nothing: the sentence about the missing reading stands alone
         const age = view.status === "no-data" ? null : view.header && view.header.tick && view.header.tick.age_s;
         unplaced.push(typeof age === "number" ? `The last reading of the chains is ${V().fmtDur(age)} old. The program only acts on fresh readings.` : "The program has no fresh reading of the chains.");
       }
       if (view) {
+        const doneClean = !!(view.phase && view.phase.id === "done" && !view.leftover);
         for (const al of view.alarms || []) {
-          if (al.level === "attn" && LOOK_ATTN.test(al.id || "")) unplaced.push(al.text);
+          if (al.level === "attn" && LOOK_ATTN.test(al.id || "") && !(doneClean && DONE_IGNORE_ATTN.test(al.id || ""))) unplaced.push(al.text);
           else if (al.level === "danger" && !unplaced.includes("The engine raised an alarm: it is shown above.")) unplaced.push("The engine raised an alarm: it is shown above.");
         }
         if (lb && lbLevel === "danger" && !unst) unplaced.push(lb.text);
@@ -487,7 +502,12 @@
       } else if (next.rec === "running") set("check", "Checking the other person's file", "Running now. The result shows here when it ends.");
       else {
         const saved = Ac.card.noteOf("invitation");
-        if (saved && saved.ok === true) set("check", "Choose the other person's swap file", "The program checks it against your own terms. Nothing is sent.", { kind: "invitation", first: "join", paused: noticeUnsafe });
+        const isAutoBoard = !!(payload && payload.board && payload.board.declared === true);
+        const postedOffer = prg && prg.offer && prg.offer.posted ? prg.offer.posted : null;
+        const liveAutoHandover = Boolean(postedOffer && !postedOffer.expired && postedOffer.status === "open" && postedOffer.handover_enabled === true);
+        if (isAutoBoard) set("setup", "Connecting with provider…", "Exchanging swap terms and verifying automatically. Do not send coins yet.");
+        else if (liveAutoHandover) set("setup", "Waiting for a counterparty", "Your offer is live with automatic encrypted handover. Keep this app open — when someone takes it, this page advances to Approve automatically.");
+        else if (saved && saved.ok === true) set("check", "Choose the other person's swap file", "The program checks it against your own terms. Nothing is sent.", { kind: "invitation", first: "join", paused: noticeUnsafe });
         else set("setup", "Send the other person your invitation", "Then wait for their swap file and choose it here. Do not send coins yet.", { kind: "invitation", first: "invitation", paused: noticeUnsafe });
       }
       return null;
@@ -567,6 +587,10 @@
         }
       }
       // before the funding (Alice) or the lock (Bob): the file, the check lines, the approval, the deposit
+      if (view && !view.phase && !funded && !on && view.status === "no-data") {
+        set("setup", "Reading both chains…", `Checking Parano1d and ${chainName} (~15 s). Nothing is locked yet.`);
+        return null;
+      }
       if (ph.before.includes(id) || (view && !view.phase && funded)) {
         if (!on && !funded) {
           if (!confirmed) {
@@ -605,7 +629,8 @@
         const words = Ac.card.depositWords(a, role, payload);
         // the step waits only for this deposit when Bob's funding is final, or Alice's funding window is running: say so, with the engine's own words about the time or the margin
         const E = window.NoidEngineText;
-        const lbSay = lb ? ` The engine says: ${plainEngine(lb.text)}` : "";
+        const lbTxt = lb ? plainEngine(lb.text).replace(/\.?\s*$/, ".") : "";
+        const lbSay = lbTxt ? ` The engine says: ${lbTxt}` : "";
         let say = role === "alice" ? "The program starts as soon as both deposits are seen." : isErc20 ? `Your lock goes out once the other person's funding is final and both your ${asset} and ${nativeCoin} gas deposits are seen.` : "Your lock goes out once the other person's funding is final and your deposit is seen.";
         if (role === "bob" && id === "funding_final") say = isErc20 ? `The other person's funding is final: your lock waits only for your ${asset} and ${nativeCoin} gas deposits.${lbSay}` : `The other person's funding is final: your lock waits only for your deposit.${lbSay}`;
         else if (role === "alice" && lb && E && typeof E.fundingBlocksLeft === "function" && E.fundingBlocksLeft(lb.text) !== null && E.fundingBlocksLeft(lb.text) >= 0) say = `The funding waits only for this deposit.${lbSay}`;
@@ -676,8 +701,15 @@
         if (late) return look(late);
         const t = rowTime(view, "claim_target", now);
         set("swap", "Collecting your NOID", `The program claims the NOID by itself${t ? " before " + about(t) : ""}.`);
-      } else if (id === "claim_submitted") set("swap", "Collecting your NOID", "The claim was sent. Waiting for it to be mined.");
-      else set("swap", "Collecting your NOID", "The claim is mined. Waiting until it is final.");
+      } else if (id === "claim_submitted") {
+        const late = timePassed(id);
+        if (late) {
+          set("swap", "Collecting your NOID", late);
+          m.forceOpen = true;
+        } else {
+          set("swap", "Collecting your NOID", "The claim was sent. Waiting for it to be mined.");
+        }
+      } else set("swap", "Collecting your NOID", "The claim is mined. Waiting until it is final.");
       return null;
     }
 
@@ -689,7 +721,7 @@
         if (cut && cut.passed) return "The time to reveal the secret has passed. Read the engine's reason in Details.";
         if (startBy && startBy.passed) return "The last moment to start the reveal has passed. The program's helper refuses a reveal after it. Read the engine's reason in Details.";
       }
-      if (role === "bob" && id === "secret_seen") {
+      if (role === "bob" && (id === "secret_seen" || id === "claim_submitted")) {
         const t = rowTime(view, "claim_target", now);
         if (t && t.passed) return "The time to claim the NOID is nearly over. Read the engine's reason in Details.";
       }
@@ -708,7 +740,7 @@
       if (role === "alice" && id === "lock_final") {
         const t = pick("reveal_start_by", "reveal_cutoff");
         if (t) return ` Approve before ${about(t)}, or the reveal does not go out.`;
-      } else if (role === "bob" && id === "secret_seen") {
+      } else if (role === "bob" && (id === "secret_seen" || id === "claim_submitted")) {
         const t = pick("claim_target");
         if (t) return ` Approve before ${about(t)}, or the claim is late.`;
       } else if (role === "bob" && id === "locked") {
@@ -738,7 +770,14 @@
       m.claims.autopilot = true;
     }
     // while the approval is on, why the program is not moving is the autopilot's own "Waiting for": it belongs on the card
-    if (on && x.waiting_reason && (m.kind === "deposit" || m.kind === "swap")) m.status += ` Waiting for: ${x.waiting_reason}${/[.!?]$/.test(String(x.waiting_reason)) ? "" : "."}`;
+    if (on && x.waiting_reason && (m.kind === "deposit" || m.kind === "swap")) {
+      const rawWr = String(x.waiting_reason).trim();
+      const wr = /started on the tick now on disk/i.test(rawWr) ? "Transaction sent — waiting for confirmation on the chain." : rawWr;
+      if (wr) {
+        const prefix = /^waiting for\b/i.test(wr) ? " " : " Waiting for: ";
+        m.status += `${prefix}${wr}${/[.!?]$/.test(wr) ? "" : "."}`;
+      }
+    }
     if (m.kind === "look") {
       m.headline = "Something needs a look";
       m.status = "The program cannot say for sure where this swap is, so it shows no step. Details is open below.";
@@ -807,7 +846,7 @@
     if (tsw) {
       const sent = tokenOf(tsw.amount, asset, tokenDecimalsOf(payload, null));
       const tfee = tsw.feeWei ? ethOf(tsw.feeWei, nativeCoin) : null;
-      if (sent) rows.push({ label: role === "alice" ? `${asset} reached your address` : `Left over ${asset}, sent to you`, value: tsw.payout ? `${sent} to ${H.short(tsw.payout)}` : sent });
+      if (sent) rows.push({ label: role === "alice" ? `${asset} reached your address` : `Left over ${asset}, sent to you`, value: tsw.payout ? `${sent} to ${H.short(tsw.payout)}` : sent, ...(tsw.payout ? { copy: { value: tsw.payout, label: `${asset} payout address` } } : {}) });
       if (tfee) rows.push({ label: `Network fee of the ${asset} transfer`, value: tfee });
     }
     const sw = ethSweepOf(a, role);
@@ -815,7 +854,7 @@
       const left = ethOf(sw.valueWei, nativeCoin);
       const fee = sw.feeWei ? ethOf(sw.feeWei, nativeCoin) : null;
       // Alice's native sweep carries the swap's own native coin with the rest of her key; for ERC-20 swaps (and for Bob) the native sweep carries only leftover gas
-      if (left) rows.push({ label: role === "alice" && !isErc20 ? "Reached your address" : "Left over, sent to you", value: sw.payout ? `${left} to ${H.short(sw.payout)}` : left });
+      if (left) rows.push({ label: role === "alice" && !isErc20 ? "Reached your address" : "Left over, sent to you", value: sw.payout ? `${left} to ${H.short(sw.payout)}` : left, ...(sw.payout ? { copy: { value: sw.payout, label: "payout address" } } : {}) });
       if (fee) rows.push({ label: tsw ? `Network fee of the ${nativeCoin} transfer` : "Network fee of that transfer", value: fee });
     }
     // Alice's NOID wallet sweep, from the report lines the step printed (the amount that went to her address and the fee of that transfer)
@@ -823,7 +862,7 @@
     if (ns) {
       const left = noidOf(ns.amount);
       const fee = noidOf(ns.fee);
-      if (left) rows.push({ label: sw ? "Left over NOID, sent to you (confirming)" : "Left over, sent to you (confirming)", value: ns.payout ? `${left} to ${H.short(ns.payout)}` : left });
+      if (left) rows.push({ label: sw ? "Left over NOID, sent to you (confirming)" : "Left over, sent to you (confirming)", value: ns.payout ? `${left} to ${H.short(ns.payout)}` : left, ...(ns.payout ? { copy: { value: ns.payout, label: "NOID payout address" } } : {}) });
       if (fee) rows.push({ label: sw ? "Network fee of the NOID transfer" : "Network fee of that transfer", value: fee });
     }
     // Bob's leftover gas is swept by the program after the swap: until its marker exists (or ERC-20 dust is confirmed) the row says so (the amount is not known)
@@ -1124,8 +1163,8 @@
   /** Maps the card's stage and engine phase to the unified 4-step milestone index (0..3 active, 4 all complete). */
   function milestoneIndex(m) {
     if (!m) return 0;
-    if (m.kind === "done" || m.kind === "refund" || m.kind === "abort") return 4;
     if (m.stage < 0) return 0;
+    if (m.kind === "done" || m.kind === "refund" || m.kind === "abort") return 4;
     if (m.stage <= STAGE_AT.approve) return 0;
     if (m.stage === STAGE_AT.deposit) return 1;
     const ph = m.view && m.view.phase && typeof m.view.phase.id === "string" ? m.view.phase.id : null;
@@ -1136,18 +1175,73 @@
     return 2;
   }
 
+  // Note: AlicePhase::Lost ("lost") intentionally routes to unplaced/look() (m.stage = -1), not abort/refund.
+  const STOPPED_REVEAL_PHASES = new Set(["reveal_submitted", "revealed", "secret_seen", "claim_submitted", "claim_included"]);
+  const STOPPED_FUNDED_PHASES = new Set(["funding_submitted", "funded", "funding_final", "lock_submitted", "lock_seen", "lock_final", "locked", "refund_submitted", "refund_included", "refund_mined", "refunded"]);
+  const STOPPED_REVEAL_TL = new Set(["reveal_sent", "revealed", "secret_seen", "claim_sent", "claim_included"]);
+  const STOPPED_FUNDED_TL = new Set(["funded", "funding_final", "lock_sent", "lock_seen", "lock_final", "locked"]);
+  const STOPPED_BOB_FUNDED_TL = new Set(["lock_sent", "lock_seen", "lock_final", "locked"]);
+
+  /** Derives which milestone index (0..3) a stopped/aborted/refunded swap actually reached before stopping (never marking unreached steps green). */
+  function stoppedMilestone(m) {
+    if (!m) return -1;
+    if (m.kind !== "abort" && m.kind !== "refund") return -1;
+    if (m.unstarted || m.stage < 0) return 0;
+    const v = m.view || null;
+    const isAlice = m.role === "alice";
+    const phaseId = v && v.phase && typeof v.phase.id === "string" ? v.phase.id : null;
+    const receipts = v && Array.isArray(v.receipts) ? v.receipts : [];
+    const tlMain = v && v.timeline && Array.isArray(v.timeline.main) ? v.timeline.main : [];
+    // M10: NOID coins_at_contract and NOID funding receipts reflect Alice's leg only — never mark Bob's "2. Fund & Lock" green on pre-lock abort.
+    const hasContractCoins =
+      isAlice && !!(v && v.coins_at_contract && Array.isArray(v.coins_at_contract.instances) && v.coins_at_contract.instances.length > 0);
+
+    const hasRevealOrClaim =
+      (phaseId !== null && STOPPED_REVEAL_PHASES.has(phaseId)) ||
+      (v && v.secret_may_be_public === true) ||
+      receipts.some((r) => r && (r.kind === "claim_tx" || r.kind === "claim_pending" || (r.group === "Helper output" && /^claim\b/i.test(String(r.label || ""))))) ||
+      tlMain.some((n) => n && n.state === "done" && STOPPED_REVEAL_TL.has(n.id));
+    if (hasRevealOrClaim) return 3;
+
+    const hasFundingOrLock =
+      m.kind === "refund" ||
+      (phaseId !== null && STOPPED_FUNDED_PHASES.has(phaseId)) ||
+      hasContractCoins ||
+      receipts.some(
+        (r) =>
+          r &&
+          ((isAlice && (r.kind === "instance" || r.kind === "noid_tx" || r.kind === "noid_pending")) ||
+            r.kind === "lock_id" ||
+            r.kind === "lock_tx" ||
+            r.kind === "refund_tx" ||
+            (r.group === "Helper output" && /^(?:lock|refund)\b/i.test(String(r.label || "")))),
+      ) ||
+      tlMain.some((n) => n && n.state === "done" && (isAlice ? STOPPED_FUNDED_TL.has(n.id) : STOPPED_BOB_FUNDED_TL.has(n.id)));
+    if (hasFundingOrLock) return 2;
+
+    return 1;
+  }
+
   function stepper(m) {
     const idx = milestoneIndex(m);
-    const wrap = H.el("div", { class: "sc-stepper", role: "list", "aria-label": "Swap milestones" });
+    const stoppedAt = stoppedMilestone(m);
+    const wrap = H.el("div", { class: stoppedAt >= 0 ? "sc-stepper is-stopped" : "sc-stepper", role: "list", "aria-label": "Swap milestones" });
     MILESTONES.forEach((step, i) => {
-      const state = i < idx ? "is-done" : i === idx ? "is-now" : "is-todo";
+      let state;
+      if (stoppedAt >= 0) {
+        state = i < stoppedAt ? "is-done" : i === stoppedAt ? "is-stopped" : "is-todo";
+      } else if (m && m.stage < 0) {
+        state = "is-todo";
+      } else {
+        state = i < idx ? "is-done" : i === idx ? "is-now" : "is-todo";
+      }
       wrap.appendChild(
         H.el(
           "div",
           { class: `sc-step ${state}`, role: "listitem", dataset: { step: String(step.num), milestone: step.id } },
-          H.el("span", { class: "sc-step-num", "aria-hidden": "true", text: state === "is-done" ? "✓" : String(step.num) }),
+          H.el("span", { class: "sc-step-num", "aria-hidden": "true", text: state === "is-done" ? "✓" : state === "is-stopped" ? "×" : String(step.num) }),
           H.el("span", { class: "sc-step-lbl", text: `${step.num}. ${step.label}` }),
-          H.el("span", { class: "sr-only", text: state === "is-done" ? " (done)" : state === "is-now" ? " (current)" : " (upcoming)" })
+          H.el("span", { class: "sr-only", text: state === "is-done" ? " (done)" : state === "is-now" ? " (current)" : state === "is-stopped" ? " (stopped)" : " (upcoming)" })
         )
       );
     });
@@ -1218,18 +1312,21 @@
     const finChainName = chainNameOf(payload, view);
     const lf = LF();
     const finSec = lf && profKey && lf.PROFILES && lf.PROFILES[profKey] && Number.isFinite(lf.PROFILES[profKey].eth_finality_s) ? lf.PROFILES[profKey].eth_finality_s : 1140;
-    const blockSec = finSec <= 360 ? 3 : 12;
+    const BLOCK_SEC_BY_PROFILE = { base: 2, optimism: 2, arbitrum: 0.25, polygon: 2, bsc: 3 };
+    const blockSec = Object.prototype.hasOwnProperty.call(BLOCK_SEC_BY_PROFILE, profKey) ? BLOCK_SEC_BY_PROFILE[profKey] : finSec <= 360 ? 3 : 12;
 
     if (finalized !== null && lockBlock !== null && lockBlock > 0) {
       const prev = finSeen.get(key);
       let startFin = prev && Number.isFinite(prev.startFin) ? prev.startFin : null;
       if (startFin === null) {
         startFin = finalized;
-        finSeen.set(key, { startFin, startAt: nowS });
+        finSeen.set(key, { startFin, maxFin: finalized, startAt: nowS });
       }
+      const shownFin = Math.max(prev && Number.isFinite(prev.maxFin) ? prev.maxFin : finalized, finalized);
+      if (shownFin !== (prev && prev.maxFin)) finSeen.set(key, { startFin, maxFin: shownFin, startAt: (prev && prev.startAt) || nowS });
       const nominalSpan = Math.max(1, Math.round(finSec / blockSec));
-      const span = Math.max(nominalSpan, lockBlock - startFin, lockBlock - finalized, 1);
-      const blocksLeft = Math.max(0, lockBlock - finalized);
+      const span = Math.max(nominalSpan, lockBlock - startFin, lockBlock - shownFin, 1);
+      const blocksLeft = Math.max(0, lockBlock - shownFin);
       const done = Math.max(0, Math.min(span, span - blocksLeft));
       const pct = Math.max(0, Math.min(100, Math.round((done / span) * 100)));
       const eta = finEta(Math.min(finSec, blocksLeft * blockSec));
@@ -1238,7 +1335,7 @@
         label: `${finChainName} finality`,
         value: done,
         max: span,
-        detail: `Finalized block ${finGroup(finalized)} / ${finGroup(lockBlock)} · ~${pct}% · ${eta}`,
+        detail: `Finalized block ${finGroup(shownFin)} / ${finGroup(lockBlock)} · ~${pct}% · ${eta}`,
       };
     }
 
@@ -1272,14 +1369,20 @@
   }
 
   function progress(m) {
-    const ol = H.el("ol", { class: "sc-progress", "aria-label": "Progress of this swap" });
+    const stoppedAt = m && m.stage >= 0 ? (m.kind === "abort" ? STAGE_AT.swap : m.kind === "refund" ? STAGE_AT.done : -1) : -1;
+    const ol = H.el("ol", { class: stoppedAt >= 0 ? "sc-progress is-stopped" : "sc-progress", "aria-label": "Progress of this swap" });
     PROGRESS.forEach((name, i) => {
-      let st = m.stage < 0 ? "todo" : i < m.stage ? "done" : i === m.stage ? (m.kind === "done" || m.kind === "refund" || m.kind === "abort" ? "done" : "now") : "todo";
+      let st;
+      if (stoppedAt >= 0) {
+        st = i < stoppedAt ? "done" : i === stoppedAt ? "stopped" : "todo";
+      } else {
+        st = m.stage < 0 ? "todo" : i < m.stage ? "done" : i === m.stage ? (m.kind === "done" ? "done" : "now") : "todo";
+      }
       // an approval that lapsed in flight is asked for again: Approve is not done, though the swap is further on
       // (it is drawn with the "needs you" ring, not hollow, so that the line reads as one rail: the swap is on, and this is what it waits for)
       const lapsed = m.kind === "approve" && i === STAGE_AT.approve && m.stage > i;
       if (lapsed) st = "todo";
-      ol.appendChild(H.el("li", { class: st, "aria-current": st === "now" ? "step" : null, dataset: lapsed ? { due: "1" } : null }, st === "done" ? H.el("span", { class: "tick", "aria-hidden": "true", text: "✓ " }) : null, name, H.el("span", { class: "sr-only", text: st === "done" ? " (done)" : st === "now" ? " (now)" : lapsed ? " (needs you)" : " (not yet)" })));
+      ol.appendChild(H.el("li", { class: st, "aria-current": st === "now" ? "step" : null, dataset: lapsed ? { due: "1" } : null }, st === "done" ? H.el("span", { class: "tick", "aria-hidden": "true", text: "✓ " }) : null, name, H.el("span", { class: "sr-only", text: st === "done" ? " (done)" : st === "now" ? " (now)" : st === "stopped" ? " (stopped)" : lapsed ? " (needs you)" : " (not yet)" })));
     });
     return ol;
   }
@@ -2064,11 +2167,11 @@
 
   /** The done card's two blocks (for the eye; a sentence is for a screen reader) and the rows under them. */
   function doneBlock(d) {
-    const side = (x, caption, c) => H.el("div", { class: `side ${c}` }, H.el("span", { class: "k", text: caption }), H.el("span", { class: "v" }, H.coinGlyph ? H.coinGlyph(c) : null, H.el("span", { class: "num", text: x.num }), H.el("span", { class: "tic", text: x.tic })), H.el("span", { class: "on", text: x.on }));
+    const side = (x, caption, c) => H.el("div", { class: `side ${c}` }, H.el("span", { class: "k", text: caption }), H.el("span", { class: String(x.num || "").length >= 12 ? "v long" : "v" }, H.coinGlyph ? H.coinGlyph(c) : null, H.el("span", { class: "num", text: x.num }), H.el("span", { class: "tic", text: x.tic })), H.el("span", { class: "on", text: x.on }));
     const coinOf = (x) => coinClassOf(x.tic);
     const box = H.el("div", { class: "sc-act sc-done" }, H.el("p", { class: "sr-only", text: `You gave ${d.gave.text}. You got ${d.got.text}.` }), H.el("div", { class: "convert done", "aria-hidden": "true" }, side(d.gave, "You gave", coinOf(d.gave)), H.el("div", { class: "mid" }, H.el("i", {})), side(d.got, "You got", coinOf(d.got))));
     if (d.note) box.appendChild(H.el("p", { class: "plain dim done-note", text: d.note }));
-    if (d.rows.length) box.appendChild(H.el("dl", { class: "facts left" }, ...d.rows.map((r) => H.el("div", {}, H.el("dt", { text: r.label }), H.el("dd", { text: r.value })))));
+    if (d.rows.length) box.appendChild(H.el("dl", { class: "facts left" }, ...d.rows.map((r) => H.el("div", {}, H.el("dt", { text: r.label }), r.copy ? H.el("dd", {}, r.value, " ", H.copyButton(r.copy.value, r.copy.label, "Copy", { icon: true })) : H.el("dd", { text: r.value })))));
     return box;
   }
 
@@ -2123,11 +2226,13 @@
     const act = payload && payload.actions ? actionArea(m, payload) : null;
     const ob = payload && payload.actions ? offerBlock(payload) : null;
     const obFirst = !!ob && offerFirstNow;
+    const obLive = !obFirst && !!ob && !!(payload && payload.program && payload.program.offer_post && payload.program.offer_post.posted && !payload.program.offer_post.posted.expired);
     if (ob && obFirst) root.appendChild(ob);
     if (act) root.appendChild(act);
+    if (ob && obLive) root.appendChild(ob);
     const bk = payload && payload.actions ? backupBlock(payload) : null;
     if (bk) root.appendChild(bk);
-    if (ob && !obFirst) root.appendChild(ob);
+    if (ob && !obFirst && !obLive) root.appendChild(ob);
     // once per swap, bring the highlighted block into view
     const ost = obFirst ? offerUi.get((H.state && H.state.swap) || "") : null;
     if (ost && !ost.scrolled) {
@@ -2188,7 +2293,7 @@
         "div",
         { class: `tk-leg ${c}` },
         H.el("p", { class: "k" }, H.el("span", { text: caption }), H.el("span", { text: isNoid ? "on Parano1d" : c === "sol" ? "on Solana" : `on ${chainName}` })),
-        m2 ? H.el("p", { class: "v" }, H.coinGlyph ? H.coinGlyph(c) : null, H.el("span", { class: "num", text: m2[1] }), H.el("span", { class: "tic", text: m2[2] })) : null,
+        m2 ? H.el("p", { class: m2[1].length >= 12 ? "v long" : "v" }, H.coinGlyph ? H.coinGlyph(c) : null, H.el("span", { class: "num", text: m2[1] }), H.el("span", { class: "tic", text: m2[2] })) : null,
         H.el("div", { class: `lockline ${LINE_OF[l.state] || "none"}`, "aria-hidden": "true" }),
         H.el("p", { class: "st" }, l.state === "closed" ? ic("check") : null, H.el("span", { text: l.words })),
         l.note ? H.el("p", { class: "note", text: l.note }) : null
@@ -2202,7 +2307,7 @@
     const mine = role === "alice" ? { label: asset === "ETH" ? "Your ETH goes to" : `Your ${asset} goes to`, addr: p && p.eth, what: `your ${chainName} address` } : { label: "Your NOID goes to", addr: p && p.noid, what: "your Parano1d address" };
     if (typeof mine.addr === "string" && mine.addr) rows.push(H.el("div", {}, H.el("dt", { text: mine.label }), H.el("dd", {}, H.addrWhole ? H.addrWhole(mine.addr, mine.what) : H.copyButton(mine.addr, mine.what))));
     const cl = Ac.card.checkLineOf(a, role);
-    if (cl.hex && a.line_match && a.line_match.hex === cl.hex) rows.push(H.el("div", {}, H.el("dt", { text: "Check line" }), H.el("dd", {}, H.el("span", { class: "mono cl-done", text: groupHex(cl.hex) }), H.el("span", { class: "sub", text: "compared with the other person" }))));
+    if (cl.hex && a.line_match && a.line_match.hex === cl.hex) rows.push(H.el("div", {}, H.el("dt", { text: "Check line" }), H.el("dd", {}, H.el("span", { class: "mono cl-done", text: groupHex(cl.hex) }), H.el("span", { class: "sub", text: a.by_program === true ? "verified automatically" : "compared with the other person" }))));
     if (rows.length) out.push(H.el("dl", { class: "facts" }, ...rows));
     if (isErc20) {
       const prof = profileOf(payload, view);

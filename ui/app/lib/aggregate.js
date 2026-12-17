@@ -249,8 +249,55 @@ function engineView(engine, now) {
     applied: v.applied ?? null,
     noid_tip: v.noid && typeof v.noid.tip === "number" ? v.noid.tip : null,
     eth_latest: v.eth && typeof v.eth.latest === "number" ? v.eth.latest : null,
+    i5: v.i5 ?? null,
     blocks_in_file: v.blocks_in_file || null,
   };
+}
+
+/** Normalize structured I5 gate status from engine, terms, or config; defaults to unknown without hardcoded heights. */
+function resolveI5Status({ cfg, terms, engine } = {}) {
+  let raw = null;
+  let source = null;
+  if (engine && engine.connected && !engine.stale && engine.i5 !== null && engine.i5 !== undefined) {
+    raw = engine.i5;
+    source = "engine";
+  } else if (terms && terms.i5 !== null && terms.i5 !== undefined) {
+    raw = terms.i5;
+    source = "terms";
+  } else if (cfg && cfg.i5 !== null && cfg.i5 !== undefined) {
+    raw = cfg.i5;
+    source = "config";
+  }
+  if (raw === null || raw === undefined) {
+    return { state: "unknown", ok: null, detail: null, boundary: null, source: null };
+  }
+  const mapState = (s) => {
+    const v = String(s).trim().toLowerCase();
+    if (v === "pass" || v === "ok" || v === "clear") return "pass";
+    if (v === "closing" || v === "warn" || v === "warning") return "closing";
+    if (v === "passed") return "passed";
+    if (v === "fail" || v === "failed" || v === "blocked" || v === "straddles" || v === "error") return "fail";
+    return "unknown";
+  };
+  let state = "unknown";
+  let detail = null;
+  let boundary = null;
+  if (typeof raw === "boolean") {
+    state = raw ? "pass" : "fail";
+  } else if (typeof raw === "string") {
+    state = mapState(raw);
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    if (typeof raw.state === "string") state = mapState(raw.state);
+    else if (typeof raw.status === "string") state = mapState(raw.status);
+    else if (typeof raw.ok === "boolean") state = raw.ok ? "pass" : "fail";
+    if (typeof raw.detail === "string" && raw.detail.trim()) detail = raw.detail.trim();
+    else if (typeof raw.reason === "string" && raw.reason.trim()) detail = raw.reason.trim();
+    else if (typeof raw.message === "string" && raw.message.trim()) detail = raw.message.trim();
+    const b = raw.boundary !== undefined ? raw.boundary : raw.activation_height;
+    if (typeof b === "number" && Number.isSafeInteger(b) && b >= 0) boundary = b;
+  }
+  const ok = state === "pass" ? true : state === "fail" || state === "passed" ? false : null;
+  return { state, ok, detail, boundary, source };
 }
 
 /**
@@ -312,6 +359,7 @@ function buildSwapView(input) {
     noid: { ...noidStatus, ...(noid || {}), error: input.noid && !input.noid.ok ? input.noid.error : null },
     eth: { ...ethStatus, ...(eth || {}), error: input.eth && !input.eth.ok ? input.eth.error : null },
     timers: tm,
+    i5: resolveI5Status({ cfg, terms, engine }),
     engine,
     phase,
     steps: steps({ terms, noid, eth, tm, phase }),
@@ -322,6 +370,7 @@ function buildSwapView(input) {
 
 module.exports = {
   buildSwapView,
+  resolveI5Status,
   chainPhase,
   timers,
   steps,

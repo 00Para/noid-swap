@@ -122,3 +122,61 @@ test("top bar: degraded non-L1 EVM profile surfaces specific chain chip without 
   p3.node.eth.fees.polygon.stale = true;
   assert.notEqual(NP.signature(p1), NP.signature(p3), "signature reacts to non-L1 fee stale flip");
 });
+
+test("top bar: Provide Liquidity renders live green dot and active-swap pill when prog.maker is live/active, reacts in signature(), and CSS suppresses swaps underline while overlays are open", async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const maker = { available: true, live: true, running: true, active_swaps: 2, needs_you: 0 };
+  const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], maker }) }) }) });
+  const lpBtn = page.byId("pg-lp-toggle");
+  assert.ok(lpBtn, "#pg-lp-toggle is rendered");
+  assert.ok(has(lpBtn, "is-live") && has(lpBtn, "has-active"), lpBtn.className);
+  assert.ok(lpBtn.querySelector(".pg-lp-dot"), "green live dot rendered inside Provide Liquidity button");
+  assert.equal(lpBtn.querySelector(".pg-lp-count").textContent, "2 active");
+
+  // signature() reacts to maker live / active_swaps / needs_you transitions
+  const NP = page.window.NoidProgram;
+  const base = F.prog({ swaps: [], maker });
+  const idle = F.prog({ swaps: [], maker: { available: true, live: false, running: false, active_swaps: 0, needs_you: 0 } });
+  const oneActive = F.prog({ swaps: [], maker: { ...maker, active_swaps: 1 } });
+  assert.notEqual(NP.signature(base), NP.signature(idle), "signature reacts to maker.live change");
+  assert.notEqual(NP.signature(base), NP.signature(oneActive), "signature reacts to maker.active_swaps change");
+
+  // CSS checks: active tab underline suppressed when overlay panels are open, and single-row 1440px bar width
+  const css = fs.readFileSync(path.join(__dirname, "..", "operator.css"), "utf8");
+  assert.match(css, /body\.program:has\(main > :is\(#ob-root, #sol-root, #btc-root, #lp-root\):not\(\[hidden\]\)\) \.pg-swaps-btn\[aria-current="page"\]::after \{ display: none; \}/);
+  assert.match(css, /body\.program \.pg-bar > \.wrap \{ max-width: 1440px; \}/);
+  assert.match(css, /\.pg-lp-dot\.bad \{/);
+  assert.match(css, /\.pg-lp-dot\.warn \{/);
+});
+
+test("H4 top bar: Provide Liquidity renders red bad dot on halted/needs_you/has_error, amber warn dot on waiting, and signature() reacts to each", async () => {
+  const halted = { available: true, live: true, running: true, halted: true, waiting: false, has_error: false, active_swaps: 1, needs_you: 0 };
+  const pHalted = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], maker: halted }) }) }) });
+  const btnH = pHalted.byId("pg-lp-toggle");
+  assert.ok(btnH.querySelector(".pg-lp-dot.bad"), "halted maker shows red .pg-lp-dot.bad instead of green");
+  assert.equal(has(btnH, "is-live"), false, "halted maker is not styled green is-live");
+  assert.match(btnH.getAttribute("title"), /stopped for safety — needs attention/i);
+
+  const needs = { available: true, live: true, running: true, halted: false, waiting: false, has_error: false, active_swaps: 1, needs_you: 2 };
+  const pNeeds = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], maker: needs }) }) }) });
+  assert.ok(pNeeds.byId("pg-lp-toggle").querySelector(".pg-lp-dot.bad"), "needs_you > 0 shows red .pg-lp-dot.bad");
+  assert.match(pNeeds.byId("pg-lp-toggle").getAttribute("title"), /needs attention/i);
+
+  const errMk = { available: true, live: true, running: true, halted: false, waiting: false, has_error: true, active_swaps: 0, needs_you: 0 };
+  const pErr = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], maker: errMk }) }) }) });
+  assert.ok(pErr.byId("pg-lp-toggle").querySelector(".pg-lp-dot.bad"), "has_error shows red .pg-lp-dot.bad");
+  assert.match(pErr.byId("pg-lp-toggle").getAttribute("title"), /error — needs attention/i);
+
+  const waiting = { available: true, live: true, running: true, halted: false, waiting: true, has_error: false, active_swaps: 0, needs_you: 0 };
+  const pWait = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [], maker: waiting }) }) }) });
+  assert.ok(pWait.byId("pg-lp-toggle").querySelector(".pg-lp-dot.warn"), "waiting maker shows amber .pg-lp-dot.warn");
+  assert.equal(pWait.byId("pg-lp-toggle").querySelector(".pg-lp-dot.bad"), null);
+  assert.match(pWait.byId("pg-lp-toggle").getAttribute("title"), /waiting/i);
+
+  const NP = pHalted.window.NoidProgram;
+  const calm = F.prog({ swaps: [], maker: { available: true, live: true, running: true, halted: false, waiting: false, has_error: false, active_swaps: 0, needs_you: 0 } });
+  assert.notEqual(NP.signature(calm), NP.signature(F.prog({ swaps: [], maker: { ...calm.maker, halted: true } })), "signature reacts to halted");
+  assert.notEqual(NP.signature(calm), NP.signature(F.prog({ swaps: [], maker: { ...calm.maker, waiting: true } })), "signature reacts to waiting");
+  assert.notEqual(NP.signature(calm), NP.signature(F.prog({ swaps: [], maker: { ...calm.maker, has_error: true } })), "signature reacts to has_error");
+});

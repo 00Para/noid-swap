@@ -2681,3 +2681,20 @@ test("NEW-HIGH-1 regression: local-primary + remote-second-opinion Parano1d mode
   );
   assert.equal(postLockTick.ok, true);
 });
+
+test("audit M9: scrubUrlCreds and scrubOsPaths redact Unix, Windows, spaced macOS/Windows, and UNC local OS paths", () => {
+  const raw =
+    "failed opening /Users/cash/Library/Application Support/No1d Swap/vault.json, " +
+    "/home/alice/.noid-swap/sol/a.sol.json, /private/var/folders/xx/yy, " +
+    "/tmp/secret-123, C:\\Program Files (x86)\\No1d Swap\\bin.exe, " +
+    "C:\\Program Files\\Tool\\run.exe, \\\\fileserver\\share\\No1d Swap\\k.json, " +
+    "and C:\\Users\\bob\\AppData\\Local\\No1d Swap\\swap.json via https://user:pw@api.devnet.solana.com/v2/KEY";
+  const scrubbed = solOps.scrubUrlCreds(raw);
+  assert.doesNotMatch(
+    scrubbed,
+    /\/Users\/cash|Application Support|No1d Swap|\/home\/alice|\/private\/var|\/tmp\/secret|Program Files|fileserver|C:\\Users\\bob|user:pw|\/v2\/KEY/
+  );
+  assert.match(scrubbed, /\[redacted-path\]/);
+  assert.ok(scrubbed.includes("https://api.devnet.solana.com"), "origin remains readable");
+  assert.ok(scrubbed.includes("failed opening [redacted-path]"), "surrounding prose preserved");
+});

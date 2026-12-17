@@ -1075,8 +1075,49 @@ pub const MIN_CLOSE_FEE: u64 = htlc_harness::MIN_CLOSE_FEE;
 /// v2.1 activation height: owner-authorization V3 -> V4 (harness mirror of
 /// `noid_chain::consensus::params`).
 pub const V2_1_ACTIVATION_HEIGHT: u64 = htlc_harness::V2_1_ACTIVATION_HEIGHT;
+/// Scheduled Parano1d owner-authorization proof-version activation boundaries.
+///
+/// Today only v2.1 (`V3 -> V4` at `279,370`) is active; when a future upgrade (e.g. V5)
+/// commits a mainnet activation height `H`, append `H` here alongside updating
+/// `htlc_harness::auth_version_at`.
+pub const AUTH_BOUNDARIES: &[u64] = &[V2_1_ACTIVATION_HEIGHT];
 /// Trials start only at `activation + NF` = `activation + 18` (PROJECT.md decision 8).
 pub const TRIAL_START_HEIGHT: u64 = V2_1_ACTIVATION_HEIGHT + NOID_FINALITY_DEPTH;
+
+/// Smallest owner-authorization boundary `b` in `boundaries` strictly greater than `h`,
+/// or `None` if no scheduled boundary lies ahead of `h`.
+pub fn next_auth_boundary_in(h: u64, boundaries: &[u64]) -> Option<u64> {
+    boundaries.iter().copied().filter(|&b| b > h).min()
+}
+
+/// Smallest scheduled owner-authorization boundary in [`AUTH_BOUNDARIES`] strictly greater than `h`.
+pub fn next_auth_boundary(h: u64) -> Option<u64> {
+    next_auth_boundary_in(h, AUTH_BOUNDARIES)
+}
+
+/// Structured `"i5"` JSON payload emitted by ETH, SOL, and BTC `tick` commands from
+/// `check_i5_load()` / `check_i5_load_warning()`:
+/// - `Ok(None)` -> `{"state": "pass", "ok": true}`
+/// - `Ok(Some(warning))` -> `{"state": "closing", "ok": true, "detail": warning}`
+/// - `Err(e)` -> `{"state": "fail", "ok": false, "detail": e.to_string()}`
+pub fn i5_load_status_json<E: fmt::Display>(res: &Result<Option<String>, E>) -> serde_json::Value {
+    match res {
+        Ok(None) => serde_json::json!({
+            "state": "pass",
+            "ok": true,
+        }),
+        Ok(Some(warning)) => serde_json::json!({
+            "state": "closing",
+            "ok": true,
+            "detail": warning,
+        }),
+        Err(e) => serde_json::json!({
+            "state": "fail",
+            "ok": false,
+            "detail": e.to_string(),
+        }),
+    }
+}
 
 /// T6, production: do not start a proof in the last `ceil(P_auth / tau_fast) + 3` blocks of
 /// an epoch; wait for the boundary instead. With `P_auth` = 20 s that is 4.
@@ -1541,18 +1582,102 @@ impl Gates {
         t_reveal.saturating_sub(t_b) >= self.w_a_min_s
     }
 
-    /// (I5): no owner-authorization version change inside `[H_create, D + B_post]`,
-    /// and the trial starts at `activation + 18` or later.
-    pub fn check_i5(&self, h_create: u64, d: u64) -> Result<(), GateError> {
+    /// (I5) creation gate against an explicit boundary list: refuse any new swap whose
+    /// window `[H_create, D + B_post]` spans a scheduled owner-authorization version boundary,
+    /// and require `H_create >= TRIAL_START_HEIGHT`.
+    pub fn check_i5_create_with_boundaries(
+        &self,
+        h_create: u64,
+        d: u64,
+        boundaries: &[u64],
+    ) -> Result<(), GateError> {
         let end = d.checked_add(self.b_post()).ok_or(GateError::Overflow)?;
-        let boundary = V2_1_ACTIVATION_HEIGHT;
-        if h_create <= boundary && boundary <= end {
-            return Err(GateError::VersionBoundaryInWindow { h_create, d, window_end: end, boundary });
+        for &boundary in boundaries {
+            if h_create <= boundary && boundary <= end {
+                return Err(GateError::VersionBoundaryInWindow {
+                    h_create,
+                    d,
+                    window_end: end,
+                    boundary,
+                });
+            }
         }
         if h_create < TRIAL_START_HEIGHT {
             return Err(GateError::BeforeTrialStart { h_create, start: TRIAL_START_HEIGHT });
         }
         Ok(())
+    }
+
+    /// Backwards-compatible alias for [`Self::check_i5_create_with_boundaries`].
+    pub fn check_i5_with_boundaries(
+        &self,
+        h_create: u64,
+        d: u64,
+        boundaries: &[u64],
+    ) -> Result<(), GateError> {
+        self.check_i5_create_with_boundaries(h_create, d, boundaries)
+    }
+
+    /// (I5) creation gate against [`AUTH_BOUNDARIES`]: no owner-authorization version change
+    /// inside `[H_create, D + B_post]`, and `H_create >= TRIAL_START_HEIGHT`.
+    pub fn check_i5_create(&self, h_create: u64, d: u64) -> Result<(), GateError> {
+        self.check_i5_create_with_boundaries(h_create, d, AUTH_BOUNDARIES)
+    }
+
+    /// (I5): no owner-authorization version change inside `[H_create, D + B_post]`,
+    /// and the trial starts at `activation + 18` or later. Delegates to [`Self::check_i5_create`].
+    pub fn check_i5(&self, h_create: u64, d: u64) -> Result<(), GateError> {
+        self.check_i5_create(h_create, d)
+    }
+
+    /// (I5) load gate against an explicit boundary list (prevents Trap R2):
+    /// - Hard-refuses `h_create < TRIAL_START_HEIGHT` and any boundary `<= V2_1_ACTIVATION_HEIGHT`.
+    /// - For any future boundary `b > V2_1_ACTIVATION_HEIGHT` spanned by `[H_create, D + B_post]`,
+    ///   returns `Ok(Some(warning))` instead of refusing so in-flight swaps and restored
+    ///   `.no1dbackup` files remain loadable, claimable, and refundable across an upgrade.
+    pub fn check_i5_load_with_boundaries(
+        &self,
+        h_create: u64,
+        d: u64,
+        boundaries: &[u64],
+    ) -> Result<Option<String>, GateError> {
+        let end = d.checked_add(self.b_post()).ok_or(GateError::Overflow)?;
+        let mut crossed_future: Vec<u64> = Vec::new();
+        for &boundary in boundaries {
+            if h_create <= boundary && boundary <= end {
+                if boundary <= V2_1_ACTIVATION_HEIGHT {
+                    return Err(GateError::VersionBoundaryInWindow {
+                        h_create,
+                        d,
+                        window_end: end,
+                        boundary,
+                    });
+                }
+                crossed_future.push(boundary);
+            }
+        }
+        if h_create < TRIAL_START_HEIGHT {
+            return Err(GateError::BeforeTrialStart { h_create, start: TRIAL_START_HEIGHT });
+        }
+        if crossed_future.is_empty() {
+            Ok(None)
+        } else {
+            crossed_future.sort_unstable();
+            crossed_future.dedup();
+            let list = crossed_future
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(Some(format!(
+                "(I5 load warning) swap window [{h_create}, {end}] (D={d}) spans future owner-authorization version boundary {list}; keeping swap loadable for claim/refund"
+            )))
+        }
+    }
+
+    /// (I5) load gate against [`AUTH_BOUNDARIES`].
+    pub fn check_i5_load(&self, h_create: u64, d: u64) -> Result<Option<String>, GateError> {
+        self.check_i5_load_with_boundaries(h_create, d, AUTH_BOUNDARIES)
     }
 
     /// Alice's deadline for the ETH pair: `D = H_create + D_offset`.
@@ -1568,6 +1693,18 @@ impl Gates {
         } else {
             RotationGuard::ProveNow
         }
+    }
+
+    /// H-guard against an explicit boundary list: avoid proving in the last
+    /// `rotation_guard_blocks` blocks before an owner-authorization version boundary.
+    pub fn auth_boundary_guard_in(&self, child_height: u64, boundaries: &[u64]) -> RotationGuard {
+        auth_boundary_guard_with_blocks(child_height, self.rotation_guard_blocks(), boundaries)
+    }
+
+    /// H-guard against [`AUTH_BOUNDARIES`]: avoid proving in the last `rotation_guard_blocks`
+    /// blocks before an owner-authorization version boundary.
+    pub fn auth_boundary_guard(&self, child_height: u64) -> RotationGuard {
+        self.auth_boundary_guard_in(child_height, AUTH_BOUNDARIES)
     }
 
     /// `D_offset` as section 4.2 derives it: `B_fund + B_final + B_bob + RHS(I1)(W_A) + margin`.
@@ -1864,6 +2001,36 @@ pub enum RotationGuard {
     ProveNow,
     /// Too close to the boundary: wait this many blocks, then re-anchor and prove.
     WaitForBoundary { blocks: u64 },
+}
+
+/// H-guard helper: wait if `child_height` sits within `guard_blocks` blocks before an upcoming
+/// owner-authorization version boundary `b` (`0 < b - child_height <= guard_blocks`).
+pub fn auth_boundary_guard_with_blocks(
+    child_height: u64,
+    guard_blocks: u64,
+    boundaries: &[u64],
+) -> RotationGuard {
+    match next_auth_boundary_in(child_height, boundaries) {
+        Some(b) => {
+            let left = b - child_height;
+            if left <= guard_blocks {
+                RotationGuard::WaitForBoundary { blocks: left }
+            } else {
+                RotationGuard::ProveNow
+            }
+        }
+        None => RotationGuard::ProveNow,
+    }
+}
+
+/// H-guard against an explicit boundary list using [`ROTATION_GUARD_BLOCKS`].
+pub fn auth_boundary_guard_in(child_height: u64, boundaries: &[u64]) -> RotationGuard {
+    auth_boundary_guard_with_blocks(child_height, ROTATION_GUARD_BLOCKS, boundaries)
+}
+
+/// H-guard against [`AUTH_BOUNDARIES`] using [`ROTATION_GUARD_BLOCKS`].
+pub fn auth_boundary_guard(child_height: u64) -> RotationGuard {
+    auth_boundary_guard_in(child_height, AUTH_BOUNDARIES)
 }
 
 #[cfg(test)]

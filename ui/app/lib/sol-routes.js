@@ -1071,11 +1071,22 @@ function createSolRoutes(opts = {}) {
                   : code === "TIMEOUT"
                     ? 504
                     : 400;
+          if (status >= 500) {
+            return {
+              status,
+              body: {
+                ok: false,
+                error: SAFE_INTERNAL_ERROR,
+                ...(code ? { code } : {}),
+              },
+            };
+          }
+          const rawErr = (res && res.error) || "Solana deposit plan failed";
           return {
             status,
             body: {
               ok: false,
-              error: scrub((res && res.error) || "Solana deposit plan failed"),
+              error: solOpsModule.scrubOsPaths(scrub(rawErr)).replace(ERROR_URL_RE, "[redacted-url]"),
               ...(code ? { code } : {}),
             },
           };
@@ -1465,11 +1476,25 @@ function createSolRoutes(opts = {}) {
     }
   }
 
+  const SAFE_INTERNAL_ERROR = "the program could not answer this request";
+  const ERROR_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
+
   function toErrorReply(e) {
     const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    if (status >= 500) {
+      const body = {
+        ok: false,
+        error: SAFE_INTERNAL_ERROR,
+      };
+      if (e && typeof e.code === "string") body.code = e.code;
+      if (e && typeof e.maybeSent === "boolean") body.maybeSent = e.maybeSent;
+      return { status: e && e.status === 504 && e.maybeSent === true ? 504 : 500, body };
+    }
+    const rawMsg = (e && e.message) || "Solana request failed";
+    const scrubbed = solOpsModule.scrubOsPaths(scrub(rawMsg)).replace(ERROR_URL_RE, "[redacted-url]");
     const body = {
       ok: false,
-      error: scrub((e && e.message) || "Solana request failed"),
+      error: scrubbed,
     };
     if (e && typeof e.code === "string") body.code = e.code;
     if (e && typeof e.expectedConfirm === "string") body.expectedConfirm = e.expectedConfirm;

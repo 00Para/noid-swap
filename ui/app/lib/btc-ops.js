@@ -171,6 +171,18 @@ const LABELED_SECRET_KV_RE =
 const ENV_PASSPHRASE_RE = /\bSWAP_PASSPHRASE\s*=\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n"'`]+)/g;
 const WIF_RE = /\b[5KLc9][1-9A-HJ-NP-Za-km-z]{49,51}\b/g;
 const HEX_SECRET_RE = /\b(?:0x)?[0-9a-fA-F]{64,}\b/g;
+const LOCAL_OS_PATH_SEG =
+  "(?:Application Support|No1d Swap|Program Files \\(x86\\)|Program Files|[^\\s\"'<>:),;\\\\/]+(?: (?=[^\\s\"'<>:),;\\\\/]+[\\\\/])[^\\s\"'<>:),;\\\\/]+)*)";
+const LOCAL_OS_PATH_BODY = `${LOCAL_OS_PATH_SEG}(?:[\\\\/]${LOCAL_OS_PATH_SEG})*[\\\\/]?`;
+const LOCAL_OS_PATH_RE = new RegExp(
+  `(?:\\/(?:Users|home|tmp|var|private|opt|etc|Applications|Library|Volumes)\\/${LOCAL_OS_PATH_BODY}|(?<![A-Za-z0-9_])[A-Za-z]:[\\\\/]${LOCAL_OS_PATH_BODY}|\\\\\\\\[A-Za-z0-9._-]+\\\\${LOCAL_OS_PATH_BODY})`,
+  "g"
+);
+
+function scrubOsPaths(text) {
+  if (typeof text !== "string" || !text) return typeof text === "string" ? text : String(text ?? "");
+  return text.replace(LOCAL_OS_PATH_RE, "[redacted-path]");
+}
 
 /**
  * Strip `https://user:pass@host` credentials, non-root URL paths, query secrets,
@@ -245,6 +257,7 @@ function scrubUrlCreds(text, opts = {}) {
   out = out.replace(ENV_PASSPHRASE_RE, "SWAP_PASSPHRASE=<redacted>");
   out = out.replace(LABELED_SECRET_KV_RE, '$1"<redacted>"');
   out = out.replace(WIF_RE, "<redacted-wif>");
+  out = scrubOsPaths(out);
 
   const allow = opts.allowHex instanceof Set ? opts.allowHex : null;
   out = out.replace(HEX_SECRET_RE, (match) => {
@@ -4131,6 +4144,7 @@ module.exports = {
   containWifKeyPath,
   scrubUrlCreds,
   scrubLocalPaths,
+  scrubOsPaths,
   resolveDefaultEquivProve,
   stripControlChars,
   readBtcSwapPublic,

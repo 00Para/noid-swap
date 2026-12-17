@@ -321,7 +321,7 @@ function makeShared(o = {}) {
 
 /** The offer (maker) and the take, both sides through the real offer and message code on the fake relays. Alice posts a sell-noid offer; Bob takes it. */
 async function postAndTake(alice, bob) {
-  alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+  await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
   await until(() => bob.host.offers().length === 1, 3000, "the offer on the board");
   bob.host.takeOffer(bob.host.offers()[0].id);
 }

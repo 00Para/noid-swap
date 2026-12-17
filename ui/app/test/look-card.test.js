@@ -249,3 +249,19 @@ test("a step that is still running says, under the engine's words, never to send
   assert.equal(box.querySelector(".more").textContent, "Never send this step again outside the program: the same coins could go twice.");
   assert.match(box.querySelector(".tx").textContent, /Still running after 25 minutes/);
 });
+
+test("a completed swap is not overridden by a transient second-node RPC timeout, while an in-flight swap still asks for a look", async () => {
+  const secErr = "eth watcher (second node): transport: /usr/bin/curl failed with exit code 28: Operation timed out";
+  const donePage = await openSwap(F.SWAP_B, (r) => cardPayload(r, { phase: "done", line_match: LM, tick: { eth: { second_error: secErr } } }));
+  assert.equal(cls(donePage), "sc-in done");
+  assert.match(card(donePage), /Swap complete/);
+  assert.doesNotMatch(card(donePage), /Something needs a look/);
+
+  const inflightPage = await openSwap(F.SWAP_B, (r) => cardPayload(r, { phase: "locked", line_match: LM, tick: { eth: { second_error: secErr } } }));
+  assert.equal(cls(inflightPage), "sc-in look");
+  assert.match(card(inflightPage), /Something needs a look/);
+
+  const leftoverPage = await openSwap(F.SWAP_B, (r) => cardPayload(r, { phase: "done", line_match: LM, tick: { eth: { second_error: secErr, lock: mkLock({ claimed: false, refunded: false }) } } }));
+  assert.equal(cls(leftoverPage), "sc-in look");
+  assert.match(card(leftoverPage), /Something needs a look/);
+});

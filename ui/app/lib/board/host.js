@@ -452,8 +452,9 @@ class BoardHost {
    * Posts an offer (the maker). `spec`: { noid_micro, wei } as decimal strings; the side follows from the console's role (an Alice sells NOID, a Bob buys it).
    * The offer's terms come from the board's own settings and this call only: the contract is the app's pinned one, the profile a test profile, the lock `poseidon`, the variant `raw`.
    */
-  postOffer(spec) {
+  async postOffer(spec) {
     this.requireStarted();
+    if (this.posting) throw Object.assign(new Error("an offer is already being posted"), { status: 409 });
     this.assertFreshRun();
     const board = this.board();
     if (board.mode === "public" && !this.settings.allow_public) throw Object.assign(new Error("the board is private until the outside review: an invite secret is needed (board-keys.json), or allow_public in the board settings"), { status: 409 });
@@ -461,24 +462,30 @@ class BoardHost {
     const terms = { side: this.role === "alice" ? "sell-noid" : "buy-noid", noid: String(spec && spec.noid_micro), wei: String(spec && spec.wei), chain: s.chain, profile: s.profile, htlc: s.pinned_htlc[s.chain], lock: "poseidon", variant: "raw", cv: s.contract_version, relays: s.relays };
     const { pub, secret } = this.keys.newKey();
     let ev;
+    this.posting = true;
     try {
-      ev = O.buildOffer({ secret, terms, policy: this.policy, now: this.nowS(), board, powBits: s.min_pow_bits });
-    } catch (e) {
-      if (e instanceof BoardError) throw Object.assign(new Error(`the offer is not acceptable: ${e.message}`), { status: 422 });
-      throw e;
+      try {
+        ev = await O.buildOfferAsync({ secret, terms, policy: this.policy, now: this.nowS(), board, powBits: s.min_pow_bits });
+      } catch (e) {
+        if (e instanceof BoardError) throw Object.assign(new Error(`the offer is not acceptable: ${e.message}`), { status: 422 });
+        throw e;
+      }
+      this.assertFreshRun();
+      const parsed = O.parseOffer(ev, { policy: this.policy, now: this.nowS() + 1, board });
+      if (!parsed.ok) throw Object.assign(new Error("the offer does not read back as valid"), { status: 500 });
+      const offer = parsed.offer;
+      this.hs = this.newState({ maker: true, offer, ourPub: pub });
+      this.m = this.makeMachine({ role: this.role, maker: true, offer: this.offerOf(offer), ourKey: pub });
+      this.persist();
+      this.note("offer posted", `${offer.terms.side}`);
+      this.openSwapPool(offer.terms.relays);
+      this.apply(this.m.start(this.nowS()));
+      this.lastPublish = this.nowS();
+      this.pool.publish(ev).catch(() => {}); // in the background: the relays' answers are not awaited by the request
+      return this.view();
+    } finally {
+      this.posting = false;
     }
-    const parsed = O.parseOffer(ev, { policy: this.policy, now: this.nowS() + 1, board });
-    if (!parsed.ok) throw Object.assign(new Error("the offer does not read back as valid"), { status: 500 });
-    const offer = parsed.offer;
-    this.hs = this.newState({ maker: true, offer, ourPub: pub });
-    this.m = this.makeMachine({ role: this.role, maker: true, offer: this.offerOf(offer), ourKey: pub });
-    this.persist();
-    this.note("offer posted", `${offer.terms.side}`);
-    this.openSwapPool(offer.terms.relays);
-    this.apply(this.m.start(this.nowS()));
-    this.lastPublish = this.nowS();
-    this.pool.publish(ev).catch(() => {}); // in the background: the relays' answers are not awaited by the request
-    return this.view();
   }
 
   /** Takes an offer that is on the board now (by its note id). */

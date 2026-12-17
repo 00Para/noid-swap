@@ -718,3 +718,47 @@ test("Audit 6B MEDIUM-3: /api/btc/swaps/create accepts noid_rpc_2 / noidRpc2 and
   });
   assert.equal(resConflict.status, 400);
 });
+
+test("audit M9: BTC routes return fixed 500 SAFE_INTERNAL_ERROR on unexpected 5xx, preserve 504 maybeSent, and scrub URLs + OS/spaced/UNC paths on 4xx", async () => {
+  const ops = makeMockOps();
+  ops.runBtcTip = async (p) => {
+    if (p.apiUrl === "https://boom500.example") {
+      throw new Error("internal crash at /Users/cash/Library/Application Support/No1d Swap/btc.json via https://u:p@secret.example/k");
+    }
+    if (p.apiUrl === "https://boom504.example") {
+      const err = new Error("timed out at C:\\Program Files (x86)\\No1d Swap\\cli.exe");
+      err.status = 504;
+      err.maybeSent = true;
+      err.code = "RPC_TIMEOUT";
+      throw err;
+    }
+    const err = new Error(
+      "bad file /Users/cash/Library/Application Support/No1d Swap/x.btc.json, " +
+      "C:\\Program Files\\No1d Swap\\bin, and \\\\fileserver\\share\\No1d Swap\\k.wif via https://u:pw@btc.secret.example/api/key",
+    );
+    err.status = 400;
+    throw err;
+  };
+  const routes = btcRoutes.createBtcRoutes({ btcOps: ops });
+
+  const r500 = makeFakeRes();
+  await routes.handlePost({}, r500, "/api/btc/tip", { profile: "btc-signet", api_url: "https://boom500.example" });
+  assert.equal(r500.status, 500);
+  assert.equal(r500.json.error, "the program could not answer this request");
+  assert.doesNotMatch(JSON.stringify(r500.json), /\/Users\/cash|No1d Swap|secret\.example|internal crash/);
+
+  const r504 = makeFakeRes();
+  await routes.handlePost({}, r504, "/api/btc/tip", { profile: "btc-signet", api_url: "https://boom504.example" });
+  assert.equal(r504.status, 504);
+  assert.equal(r504.json.error, "the program could not answer this request");
+  assert.equal(r504.json.maybeSent, true);
+  assert.equal(r504.json.code, "RPC_TIMEOUT");
+  assert.doesNotMatch(JSON.stringify(r504.json), /Program Files|No1d Swap|cli\.exe/);
+
+  const r400 = makeFakeRes();
+  await routes.handlePost({}, r400, "/api/btc/tip", { profile: "btc-signet", api_url: "https://bad400.example" });
+  assert.equal(r400.status, 400);
+  assert.doesNotMatch(r400.json.error, /\/Users\/cash|Application Support|No1d Swap|Program Files|fileserver|btc\.secret\.example|u:pw/);
+  assert.match(r400.json.error, /\[redacted-path\]/);
+  assert.match(r400.json.error, /\[redacted-url\]/);
+});

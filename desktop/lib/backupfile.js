@@ -104,6 +104,7 @@ const SOL_SWAP_ALICE_ONLY_SUFFIXES = Object.freeze([
 const SOL_SWAP_ALLOWED_SUFFIXES = Object.freeze([
   ".sol.json",
   ".sol.json.solkey.json",
+  ".sol.handover.json",
   ".bundle.json",
   ...SOL_SWAP_ALICE_ONLY_SUFFIXES,
 ]);
@@ -169,6 +170,7 @@ const ALLOWED_BACKUP_PATHS = Object.freeze([
   "alice.bundle.json",
   "eth-deploy-block.txt",
   "wallet-addresses.txt",
+  "taker-v2.json",
   "check-line.json",
   "line-match.json",
   "join-new-bob.out",

@@ -3306,3 +3306,63 @@ test("22. [Workstream A] Cross-asset mismatch (no BigInt throw!), unpinned Sepol
     assert.equal(res.code, "INVALID_ORDER");
   }
 });
+
+test("orderbookFilters include default limit: 200 and preVerified ingest skips double Schnorr while default ingest strictly verifies", () => {
+  const filters = ob.orderbookFilters({ now: NOW, includeHandoverCaps: true });
+  assert.equal(filters.length, 3);
+  for (const f of filters) assert.equal(f.limit, 200);
+  assert.equal(ob.orderbookCapFilter({ now: NOW }).limit, 200);
+
+  const book = ob.createOrderbook({ now: () => NOW, minPowBits: 4 });
+  const sk = note.generateSecretKey();
+  const ev = ob.buildOrderEvent({
+    ...makeOrderParams(),
+    secret: sk,
+    d: ob.newOrderId(),
+    now: NOW,
+    expirySeconds: 3600,
+    powBits: 4,
+  });
+  // Tampered signature MUST still fail default ingest (HTTP /api/orderbook/ingest path)
+  const forged = { ...ev, sig: ev.sig.slice(0, -2) + (ev.sig.endsWith("00") ? "ff" : "00") };
+  assert.equal(book.ingest(forged, { now: NOW }).ok, false);
+  // Valid event with preVerified: true (RelayPool path after RelayPool.onEvent already verified) succeeds
+  const okRes = book.ingest(ev, { now: NOW, preVerified: true });
+  assert.equal(okRes.ok, true);
+  // Even with preVerified: true, malformed envelope without id/pubkey/sig/tags is still rejected
+  assert.equal(book.ingest({ kind: ob.ORDERBOOK_KIND, tags: [] }, { now: NOW, preVerified: true }).ok, false);
+});
+
+test("ingestMany processes newest created_at first so fresh open offers are never crowded out by older closed tombstones", () => {
+  const sk = note.generateSecretKey();
+  const events = [];
+  for (let i = 0; i < 30; i++) {
+    events.push(
+      ob.buildOrderEvent({
+        ...makeOrderParams(),
+        secret: sk,
+        d: ob.newOrderId(),
+        status: "closed",
+        now: NOW - 1000 + i,
+        expirySeconds: 3600,
+        powBits: 4,
+      }),
+    );
+  }
+  const freshOpen = ob.buildOrderEvent({
+    ...makeOrderParams(),
+    secret: sk,
+    d: ob.newOrderId(),
+    status: "open",
+    now: NOW,
+    expirySeconds: 300,
+    powBits: 4,
+  });
+  // Put all 30 older closed tombstones BEFORE the fresh open offer in relay arrival order,
+  // with a tight maxSlotsPerPubkey = 10 to prove newest-first ordering keeps the open offer visible.
+  const book = ob.createOrderbook({ now: () => NOW, minPowBits: 4, maxSlotsPerPubkey: 10 });
+  book.ingestMany([...events, freshOpen], { now: NOW });
+  const snap = book.snapshot({ chain: "eth", network: "sepolia", asset: "ETH", now: NOW });
+  assert.equal(snap.bids.length, 1, "fresh open offer must remain visible despite 30 older closed tombstones");
+  assert.equal(snap.bids[0].id, freshOpen.id);
+});

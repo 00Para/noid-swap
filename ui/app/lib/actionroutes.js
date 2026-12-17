@@ -87,7 +87,7 @@ function handleActionPost(p, body, { actions, runDir, board, startMeta }) {
       actions.assertPendingLock("board");
       if (body.op === "post") {
         if (typeof body.noid_micro !== "string" || !/^[1-9]\d{0,19}$/.test(body.noid_micro) || typeof body.wei !== "string" || !/^[1-9]\d{0,29}$/.test(body.wei)) throw bad(400, "noid_micro and wei are whole numbers as text");
-        return { status: 200, body: { ok: true, board: board.postOffer({ noid_micro: body.noid_micro, wei: body.wei }) } };
+        return Promise.resolve(board.postOffer({ noid_micro: body.noid_micro, wei: body.wei })).then((view) => ({ status: 200, body: { ok: true, board: view } }));
       }
       if (body.op === "take") {
         if (typeof body.offer_id !== "string" || !/^[0-9a-f]{64}$/.test(body.offer_id)) throw bad(400, "offer_id is 64 lower-case hex characters");

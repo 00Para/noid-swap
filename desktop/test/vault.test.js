@@ -754,6 +754,7 @@ test("the invite secret and every key function refuse when the vault is not read
   await vault.open();
   assert.throws(() => vault.inviteSecret(), VaultError);
   await assert.rejects(() => vault.setInviteSecret(), VaultError);
+  assert.throws(() => vault.makerSecrets(), VaultError);
   await assert.rejects(() => vault.showRecoveryCode(), VaultError);
   assert.throws(() => vault.writeMigratedPassphrase(tmpDir(), R, "x"), VaultError);
 });
@@ -766,7 +767,7 @@ test("12.2: the vault exposes no function that hands the secret or the recovery 
   const { vault, ui, dataDir } = makeVault();
   assert.deepEqual(
     Object.keys(vault).sort(),
-    ["backupSealer", "boardSealer", "historySealer", "inviteSecret", "keyCheck", "mode", "newSwapAllowed", "open", "openBackup", "passphraseFor", "ready", "recoveryConfirmed", "restore", "setInviteSecret", "showRecoveryCode", "state", "writeMigratedPassphrase"].sort(),
+    ["backupSealer", "boardSealer", "historySealer", "inviteSecret", "keyCheck", "makerSecrets", "mode", "newSwapAllowed", "open", "openBackup", "passphraseFor", "ready", "recoveryConfirmed", "restore", "setInviteSecret", "showRecoveryCode", "state", "writeMigratedPassphrase"].sort(),
   );
   await vault.open();
   const S = secretFromShown(ui);
@@ -777,6 +778,13 @@ test("12.2: the vault exposes no function that hands the secret or the recovery 
   assert.ok(!blob.includes(S.toString("hex")));
   assert.ok(!blob.includes(codeFromShown(ui)));
   assert.ok(!blob.includes(codeFromShown(ui).replace(/-/g, "")));
+  // the maker keys (v0.8.0) are derived: five fresh 32-byte buffers, none equal to S, none holding the code
+  const mk = vault.makerSecrets();
+  assert.deepEqual(Object.keys(mk).sort(), ["btc", "eth", "nostr", "sol", "vaultPass"]);
+  for (const k of Object.keys(mk)) {
+    assert.equal(mk[k].length, 32, k);
+    assert.ok(!mk[k].equals(S), k);
+  }
   // the passphrase is derived (a different value), and no error text carries S or the code
   assert.notEqual(vault.passphraseFor(run.dir, R), S.toString("hex"));
   for (const bad of [() => vault.passphraseFor(run.dir, "no"), () => vault.passphraseFor("/nope", R)]) {

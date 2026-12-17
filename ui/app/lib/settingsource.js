@@ -16,10 +16,33 @@
 const fs = require("fs");
 const path = require("path");
 const runsettings = require("./runsettings");
+const offerpost = require("./offerpost");
 const { handoverFilePresent } = require("./board/runmode");
+const { readHandover } = require("./board/handoverfile");
 
 // the two host-only entries that run in a board slot before run.json exists (spec 5.A.8): offline, they start no sender
 const SLOT_ENTRIES = new Set(["board-verify-addresses", "board-verify-checked"]);
+
+/**
+ * True ONLY when a run folder's `handover-bob.json` belongs to Track 3 in-app orderbook handover
+ * (a normal offer-posted Bob swap), NOT a legacy `--board` slot run. Fails closed to false on any
+ * ambiguity, missing marker, legacy `board-slot.json`, `run.json` `handover: "board"`, or Alice file.
+ */
+function isOrderbookHandoverBobSwap(dir, loaded) {
+  try {
+    if (!loaded || loaded.ok !== true || !loaded.settings) return false;
+    if (loaded.settings.handover === "board" || loaded.settings.role !== "bob") return false;
+    if (fs.existsSync(path.join(dir, "board-slot.json"))) return false;
+    if (fs.existsSync(path.join(dir, "handover-alice.json"))) return false;
+    const st = offerpost.readState(dir);
+    if (!st || (st.handover_enabled !== true && st.handover_used !== true)) return false;
+    const hb = readHandover(dir, "bob");
+    if (!hb || !hb.exists || hb.error || !hb.value || typeof hb.value !== "object") return false;
+    return hb.value.maker === true && hb.value.chain_family === "evm";
+  } catch {
+    return false;
+  }
+}
 
 function readSlot(dir) {
   try {
@@ -63,6 +86,9 @@ function createRunJsonSource({ dir }) {
       const l = self.load();
       const declared = l.ok && l.settings.handover === "board";
       const file = handoverFilePresent(dir);
+      if (!declared && file && isOrderbookHandoverBobSwap(dir, l)) {
+        return { on: false, declared: false, file: false, ambiguous: false };
+      }
       return { on: declared || file, declared, file, ambiguous: false };
     },
     productionReason() {

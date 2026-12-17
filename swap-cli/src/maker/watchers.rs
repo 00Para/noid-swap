@@ -24,8 +24,11 @@ use serde_json::{json, Value};
 use sol_htlc::constants::NATIVE_SOL_MINT;
 
 use crate::btc_params::{ensure_profile_enabled, BTC_MAINNET_ENABLED};
-use crate::engine::{MAX_ETH_FINALIZED_DIFF, MAX_ETH_HEAD_LAG_S};
-use crate::params::{HTLC_CODE_HASH, HTLC_POSEIDON_ERC20_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH};
+use crate::engine::MAX_ETH_HEAD_LAG_S;
+use crate::params::{
+    pinned_htlc_address_str, EthAsset, HTLC_CODE_HASH, HTLC_POSEIDON_ERC20_CODE_HASH,
+    HTLC_POSEIDON_ERC20_V2_CODE_HASH, HTLC_POSEIDON_V2_CODE_HASH,
+};
 use crate::parano1d_ext::{normalize_fixed_hex, redact_url};
 use crate::sol_params::{is_reserved_program_id, MAINNET_GENESIS_HASH, SOL_MAINNET};
 use crate::solkey::{parse_pubkey_strict, pubkey_b58};
@@ -86,16 +89,38 @@ pub fn is_pinned_eth_erc20_htlc_code_hash(code_hash: &[u8; 32]) -> bool {
     *code_hash == HTLC_POSEIDON_ERC20_CODE_HASH
 }
 
-/// Chain-specific native Ethereum HTLC bytecode pin check:
-/// - `EthMainnet`: strictly requires [`HTLC_POSEIDON_V2_CODE_HASH`].
-/// - `EthSepolia` / `EthRehearsal`: accepts [`HTLC_CODE_HASH`] or [`HTLC_POSEIDON_V2_CODE_HASH`].
+/// Chain-specific native Ethereum/L2 HTLC bytecode pin check:
+/// - Mainnets (`EthMainnet`, `BaseMainnet`, `ArbitrumMainnet`): strictly requires [`HTLC_POSEIDON_V2_CODE_HASH`].
+/// - Testnets (`EthSepolia`, `EthRehearsal`, `BaseSepolia`, `ArbitrumSepolia`): accepts [`HTLC_CODE_HASH`] or [`HTLC_POSEIDON_V2_CODE_HASH`].
 pub fn is_pinned_eth_htlc_code_hash_for_chain(chain: MakerChain, code_hash: &[u8; 32]) -> bool {
     match chain {
-        MakerChain::EthMainnet => *code_hash == HTLC_POSEIDON_V2_CODE_HASH,
-        MakerChain::EthSepolia | MakerChain::EthRehearsal => {
+        MakerChain::EthMainnet | MakerChain::BaseMainnet | MakerChain::ArbitrumMainnet => {
+            *code_hash == HTLC_POSEIDON_V2_CODE_HASH
+        }
+        MakerChain::EthSepolia
+        | MakerChain::EthRehearsal
+        | MakerChain::BaseSepolia
+        | MakerChain::ArbitrumSepolia => {
             *code_hash == HTLC_CODE_HASH || *code_hash == HTLC_POSEIDON_V2_CODE_HASH
         }
         _ => false,
+    }
+}
+
+/// Chain-specific ERC-20 HTLC bytecode pin check:
+/// - L2 profiles (`uses_erc20_v2()`): strictly requires [`HTLC_POSEIDON_ERC20_V2_CODE_HASH`].
+/// - Ethereum L1 / Sepolia / Rehearsal: strictly requires [`HTLC_POSEIDON_ERC20_CODE_HASH`].
+pub fn is_pinned_eth_erc20_htlc_code_hash_for_chain(
+    chain: MakerChain,
+    code_hash: &[u8; 32],
+) -> bool {
+    let Some(profile) = chain.eth_profile() else {
+        return false;
+    };
+    if profile.uses_erc20_v2() {
+        *code_hash == HTLC_POSEIDON_ERC20_V2_CODE_HASH
+    } else {
+        *code_hash == HTLC_POSEIDON_ERC20_CODE_HASH
     }
 }
 
@@ -127,6 +152,310 @@ fn parse_eth_hex_u64(label: &str, val: &Value) -> Result<u64, String> {
     }
     u64::from_str_radix(hex_part, 16)
         .map_err(|e| format!("{label}: hex u64 overflow/parse error: {e}"))
+}
+
+/// OP-Stack `GasPriceOracle` predeploy address (`BaseMainnet`, `BaseSepolia`).
+pub const OP_GAS_PRICE_ORACLE_ADDR: &str = "0x420000000000000000000000000000000000000F";
+/// Arbitrum Nitro `NodeInterface` precompile address (`ArbitrumMainnet`, `ArbitrumSepolia`).
+pub const ARB_NODE_INTERFACE_ADDR: &str = "0x00000000000000000000000000000000000000C8";
+/// `GasPriceOracle.getL1Fee(bytes)` 4-byte selector (`keccak256("getL1Fee(bytes)")[..4]`).
+const OP_GET_L1_FEE_SELECTOR: [u8; 4] = [0x49, 0x94, 0x8e, 0x0e];
+/// `NodeInterface.gasEstimateL1Component(address,bool,bytes)` 4-byte selector
+/// (`keccak256("gasEstimateL1Component(address,bool,bytes)")[..4]`).
+const ARB_GAS_ESTIMATE_L1_SELECTOR: [u8; 4] = [0x77, 0xd4, 0x88, 0xa2];
+/// Representative secret-free HTLC claim/lock payload length (bytes) queried against L2 L1-data oracles.
+const L2_REPRESENTATIVE_CALLDATA_BYTES: usize = 600;
+/// Arbitrum `NodeInterface` `gasEstimateForL1` sanity cap (matching `ARB_MAX_L1_GAS_COMPONENT` in `eth/scripts/live.js`).
+const ARB_MAX_L1_GAS_COMPONENT: u64 = 5_000_000;
+/// Pinned Multi-EVM `HTLCPoseidonV2` address used as the non-zero target for Arbitrum `gasEstimateL1Component`.
+const ARB_L1_PROBE_TARGET_ADDR: [u8; 20] = [
+    0xa3, 0x79, 0x60, 0xe5, 0xfc, 0x51, 0xa9, 0x0c, 0xa3, 0x97,
+    0xc5, 0x22, 0x1b, 0xfb, 0x74, 0x22, 0xeb, 0xc7, 0x77, 0x33,
+];
+
+/// Deterministic, secret-free, high-entropy non-zero 600-byte payload so neither OP-Stack Fjord FastLZ
+/// nor Arbitrum Nitro Brotli compresses repeated bytes into an artificially cheap L1 data fee estimate.
+fn representative_l2_probe_payload() -> [u8; L2_REPRESENTATIVE_CALLDATA_BYTES] {
+    let mut out = [0u8; L2_REPRESENTATIVE_CALLDATA_BYTES];
+    let mut offset = 0usize;
+    let mut ctr: u32 = 0;
+    while offset < L2_REPRESENTATIVE_CALLDATA_BYTES {
+        let mut preimage = Vec::with_capacity(32);
+        preimage.extend_from_slice(b"no1d-swap-l2-l1-fee-probe:");
+        preimage.extend_from_slice(&ctr.to_be_bytes());
+        let digest = keccak256(&preimage);
+        for b in digest {
+            if offset >= L2_REPRESENTATIVE_CALLDATA_BYTES {
+                break;
+            }
+            out[offset] = if b == 0 { 0x01 } else { b };
+            offset += 1;
+        }
+        ctr = ctr.wrapping_add(1);
+    }
+    out
+}
+
+fn encode_op_get_l1_fee_calldata() -> String {
+    let payload = representative_l2_probe_payload();
+    let padded_len = payload.len().div_ceil(32) * 32;
+    let mut buf = Vec::with_capacity(4 + 32 + 32 + padded_len);
+    buf.extend_from_slice(&OP_GET_L1_FEE_SELECTOR);
+    // ABI offset to dynamic `bytes` parameter = 32 (0x20)
+    let mut word = [0u8; 32];
+    word[31] = 0x20;
+    buf.extend_from_slice(&word);
+    // ABI length = 600 (0x0258)
+    let mut len_word = [0u8; 32];
+    len_word[24..32].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+    buf.extend_from_slice(&len_word);
+    buf.extend_from_slice(&payload);
+    buf.resize(4 + 32 + 32 + padded_len, 0u8);
+    format!("0x{}", hex::encode(buf))
+}
+
+fn encode_arb_gas_estimate_l1_calldata() -> String {
+    let payload = representative_l2_probe_payload();
+    let padded_len = payload.len().div_ceil(32) * 32;
+    let mut buf = Vec::with_capacity(4 + 32 * 4 + padded_len);
+    buf.extend_from_slice(&ARB_GAS_ESTIMATE_L1_SELECTOR);
+    // Word 0: address `to` (left-padded with 12 zero bytes)
+    let mut to_word = [0u8; 32];
+    to_word[12..32].copy_from_slice(&ARB_L1_PROBE_TARGET_ADDR);
+    buf.extend_from_slice(&to_word);
+    // Word 1: bool `contractCreation` = false
+    buf.extend_from_slice(&[0u8; 32]);
+    // Word 2: ABI offset to dynamic `bytes` parameter = 96 (0x60)
+    let mut off_word = [0u8; 32];
+    off_word[31] = 0x60;
+    buf.extend_from_slice(&off_word);
+    // Word 3: ABI length = 600 (0x0258)
+    let mut len_word = [0u8; 32];
+    len_word[24..32].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+    buf.extend_from_slice(&len_word);
+    buf.extend_from_slice(&payload);
+    buf.resize(4 + 32 * 4 + padded_len, 0u8);
+    format!("0x{}", hex::encode(buf))
+}
+
+fn decode_eth_call_hex_bytes(label: &str, val: &Value) -> Result<Vec<u8>, String> {
+    let text = val
+        .as_str()
+        .ok_or_else(|| format!("{label}: expected 0x-hex string"))?
+        .trim();
+    let hex_part = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .ok_or_else(|| format!("{label}: missing 0x prefix"))?;
+    if hex_part.len() % 2 != 0 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{label}: invalid hex return payload"));
+    }
+    hex::decode(hex_part).map_err(|e| format!("{label}: hex decode failed: {e}"))
+}
+
+fn parse_abi_u128_word(label: &str, word: &[u8]) -> Result<u128, String> {
+    if word.len() != 32 {
+        return Err(format!("{label}: expected 32-byte ABI word, got {} bytes", word.len()));
+    }
+    if word[..16].iter().any(|&b| b != 0) {
+        return Err(format!("{label}: uint256 exceeds u128::MAX"));
+    }
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(&word[16..32]);
+    Ok(u128::from_be_bytes(arr))
+}
+
+fn parse_abi_u64_word(label: &str, word: &[u8]) -> Result<u64, String> {
+    if word.len() != 32 {
+        return Err(format!("{label}: expected 32-byte ABI word, got {} bytes", word.len()));
+    }
+    if word[..24].iter().any(|&b| b != 0) {
+        return Err(format!("{label}: uint64 exceeds u64::MAX"));
+    }
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&word[24..32]);
+    Ok(u64::from_be_bytes(arr))
+}
+
+enum L2OracleError {
+    RpcFailed(String),
+    InvalidResponse(String),
+}
+
+impl L2OracleError {
+    fn into_string(self) -> String {
+        match self {
+            Self::RpcFailed(s) | Self::InvalidResponse(s) => s,
+        }
+    }
+}
+
+fn query_op_stack_l1_fee_wei(
+    rpc: &dyn JsonRpc,
+    label: &str,
+    url_refs: &[&str],
+) -> Result<u128, L2OracleError> {
+    let data = encode_op_get_l1_fee_calldata();
+    let v = rpc
+        .call(
+            "eth_call",
+            json!([{ "to": OP_GAS_PRICE_ORACLE_ADDR, "data": data }, "latest"]),
+        )
+        .map_err(|e| {
+            L2OracleError::RpcFailed(scrub_sensitive_urls(
+                &format!("{label} GasPriceOracle.getL1Fee eth_call failed: {e}"),
+                url_refs,
+            ))
+        })?;
+    let bytes = decode_eth_call_hex_bytes(&format!("{label}.getL1Fee"), &v)
+        .map_err(L2OracleError::InvalidResponse)?;
+    if bytes.len() != 32 {
+        return Err(L2OracleError::InvalidResponse(format!(
+            "{label}.getL1Fee: expected 32-byte uint256, got {} bytes",
+            bytes.len()
+        )));
+    }
+    let raw_l1_fee = parse_abi_u128_word(&format!("{label}.getL1Fee"), &bytes)
+        .map_err(L2OracleError::InvalidResponse)?;
+    raw_l1_fee
+        .checked_mul(2)
+        .ok_or_else(|| L2OracleError::InvalidResponse(format!("{label}.getL1Fee: 2x padding overflow")))
+}
+
+fn query_arbitrum_l1_fee_wei(
+    rpc: &dyn JsonRpc,
+    effective_gas_price_wei: u128,
+    label: &str,
+    url_refs: &[&str],
+) -> Result<u128, L2OracleError> {
+    let data = encode_arb_gas_estimate_l1_calldata();
+    let v = rpc
+        .call(
+            "eth_call",
+            json!([{ "to": ARB_NODE_INTERFACE_ADDR, "data": data }, "latest"]),
+        )
+        .map_err(|e| {
+            L2OracleError::RpcFailed(scrub_sensitive_urls(
+                &format!("{label} NodeInterface.gasEstimateL1Component eth_call failed: {e}"),
+                url_refs,
+            ))
+        })?;
+    let bytes = decode_eth_call_hex_bytes(&format!("{label}.gasEstimateL1Component"), &v)
+        .map_err(L2OracleError::InvalidResponse)?;
+    if bytes.len() < 96 {
+        return Err(L2OracleError::InvalidResponse(format!(
+            "{label}.gasEstimateL1Component: expected >= 96 bytes (uint64,uint256,uint256), got {} bytes",
+            bytes.len()
+        )));
+    }
+    let gas_est_l1 = parse_abi_u64_word(&format!("{label}.gasEstimateForL1"), &bytes[..32])
+        .map_err(L2OracleError::InvalidResponse)?;
+    if gas_est_l1 > ARB_MAX_L1_GAS_COMPONENT {
+        return Err(L2OracleError::InvalidResponse(format!(
+            "{label}.gasEstimateForL1: {gas_est_l1} exceeds safety cap {ARB_MAX_L1_GAS_COMPONENT}"
+        )));
+    }
+    // ceil(gasEstimateForL1 * 1.25) = (gasEstimateForL1 * 125 + 99) / 100 (matching live.js)
+    let padded_l1_gas = u128::from(gas_est_l1)
+        .checked_mul(125)
+        .and_then(|x| x.checked_add(99))
+        .map(|x| x / 100)
+        .ok_or_else(|| {
+            L2OracleError::InvalidResponse(format!("{label}.gasEstimateForL1: padding overflow"))
+        })?;
+    padded_l1_gas
+        .checked_mul(effective_gas_price_wei)
+        .ok_or_else(|| {
+            L2OracleError::InvalidResponse(format!(
+                "{label}.gasEstimateForL1: L1 data fee multiplication overflow"
+            ))
+        })
+}
+
+/// [v0.8.0 P1-5 / H1] Chain-aware EVM/L2 gas oracle:
+/// - Queries `eth_gasPrice` from the primary and (when given) second node, taking the maximum.
+/// - On OP-Stack (`BaseMainnet`, `BaseSepolia`): also queries `GasPriceOracle.getL1Fee(bytes)` (`2x` padded)
+///   and takes `max(padded, MAKER_L2_L1_DATA_FEE_FLOOR_WEI)`.
+/// - On Arbitrum (`ArbitrumMainnet`, `ArbitrumSepolia`): also queries `NodeInterface.gasEstimateL1Component`
+///   and computes `max(ceil(gasEstimateForL1 * 1.25) * effective_gas_price, MAKER_L2_L1_DATA_FEE_FLOOR_WEI)`.
+/// - Mainnet L2s fail closed on oracle errors; testnet L2s fail soft to `None` (static floor) if an RPC
+///   does not implement the precompile `eth_call`, while still failing closed on malformed return payloads.
+pub fn poll_eth_gas_price_for_chain(
+    chain: MakerChain,
+    primary: &dyn JsonRpc,
+    second: Option<&dyn JsonRpc>,
+    now_unix: u64,
+    url_refs: &[&str],
+) -> Result<super::pricing::GasQuote, String> {
+    let one = |rpc: &dyn JsonRpc, label: &str| -> Result<u128, String> {
+        let v = rpc
+            .call("eth_gasPrice", json!([]))
+            .map_err(|e| scrub_sensitive_urls(&format!("{label} eth_gasPrice failed: {e}"), url_refs))?;
+        let wei = u128::from(parse_eth_hex_u64(&format!("{label}.eth_gasPrice"), &v)?);
+        if wei == 0 {
+            return Err(format!("{label}: eth_gasPrice answered 0"));
+        }
+        Ok(wei)
+    };
+    let mut wei = one(primary, "eth_primary")?;
+    if let Some(r2) = second {
+        wei = wei.max(one(r2, "eth_second")?);
+    }
+
+    let l1_floor = super::pricing::maker_eth_l1_data_fee_floor_wei(chain);
+    let l1_data_fee_wei = if l1_floor > 0 {
+        let eff_gas_price = super::pricing::maker_effective_eth_gas_price_wei(chain, wei)?;
+        let query_one = |rpc: &dyn JsonRpc, label: &str| match chain {
+            MakerChain::BaseMainnet | MakerChain::BaseSepolia => {
+                query_op_stack_l1_fee_wei(rpc, label, url_refs)
+            }
+            MakerChain::ArbitrumMainnet | MakerChain::ArbitrumSepolia => {
+                query_arbitrum_l1_fee_wei(rpc, eff_gas_price, label, url_refs)
+            }
+            _ => Ok(0),
+        };
+        let is_mainnet = chain.is_mainnet();
+        let mut best: Option<u128> = None;
+        for (rpc, label) in std::iter::once((primary, "eth_primary"))
+            .chain(second.map(|r2| (r2, "eth_second")))
+        {
+            match query_one(rpc, label) {
+                Ok(fee) => {
+                    best = Some(best.map_or(fee, |cur| cur.max(fee)));
+                }
+                Err(err @ L2OracleError::InvalidResponse(_)) => {
+                    return Err(err.into_string());
+                }
+                Err(err @ L2OracleError::RpcFailed(_)) => {
+                    if is_mainnet {
+                        return Err(err.into_string());
+                    }
+                    // On L2 testnets (BaseSepolia / ArbitrumSepolia), mock/test RPCs may not implement
+                    // precompile eth_call; fail soft to None so pricing falls back to MAKER_L2_L1_DATA_FEE_FLOOR_WEI.
+                }
+            }
+        }
+        best.map(|fee| fee.max(l1_floor))
+    } else {
+        None
+    };
+
+    Ok(super::pricing::GasQuote {
+        gas_price_wei: wei,
+        observed_at: now_unix,
+        l1_data_fee_wei,
+    })
+}
+
+/// [v0.8.0 P1-5 / H1] Backwards-compatible Ethereum L1 gas oracle (`eth_gasPrice` only).
+/// Prefer [`poll_eth_gas_price_for_chain`] for L2 chains (`BaseMainnet`, `BaseSepolia`, `ArbitrumMainnet`, `ArbitrumSepolia`).
+pub fn poll_eth_gas_price(
+    primary: &dyn JsonRpc,
+    second: Option<&dyn JsonRpc>,
+    now_unix: u64,
+    url_refs: &[&str],
+) -> Result<super::pricing::GasQuote, String> {
+    poll_eth_gas_price_for_chain(MakerChain::EthMainnet, primary, second, now_unix, url_refs)
 }
 
 fn parse_eth_block(label: &str, val: &Value) -> Result<(u64, String, u64), String> {
@@ -310,8 +639,8 @@ fn resolve_eth_htlc_addr(
     dual_issues: &mut Vec<String>,
     immut_issues: &mut Vec<String>,
 ) -> Option<String> {
-    match (chain, mainnet_pin, caller_override) {
-        (MakerChain::EthMainnet, Some(pinned), Some(given)) => {
+    match (chain.is_mainnet(), chain, mainnet_pin, caller_override) {
+        (true, _, Some(pinned), Some(given)) => {
             match (
                 normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned),
                 normalize_eth_address(flag_name, given),
@@ -319,7 +648,7 @@ fn resolve_eth_htlc_addr(
                 (Ok(p), Ok(g)) if p == g => Some(p),
                 (Ok(p), Ok(g)) => {
                     dual_issues.push(format!(
-                        "{flag_name} {g} cannot override pinned eth-mainnet {contract_label} address {p}"
+                        "{flag_name} {g} cannot override pinned {chain} {contract_label} address {p}"
                     ));
                     None
                 }
@@ -329,7 +658,7 @@ fn resolve_eth_htlc_addr(
                 }
             }
         }
-        (MakerChain::EthMainnet, Some(pinned), None) => {
+        (true, _, Some(pinned), None) => {
             match normalize_eth_address("pinned_eth_mainnet_htlc_addr", pinned) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -338,13 +667,13 @@ fn resolve_eth_htlc_addr(
                 }
             }
         }
-        (MakerChain::EthMainnet, None, None) => {
+        (true, _, None, None) => {
             immut_issues.push(format!(
-                "eth-mainnet requires a {contract_label} contract address to verify pinned bytecode hash"
+                "{chain} requires {flag_name} ({contract_label} contract address) to verify pinned bytecode hash"
             ));
             None
         }
-        (MakerChain::EthSepolia, _, None) => {
+        (false, MakerChain::EthSepolia, _, None) => {
             match normalize_eth_address("default_eth_sepolia_htlc_addr", sepolia_default) {
                 Ok(d) => Some(d),
                 Err(e) => {
@@ -353,14 +682,19 @@ fn resolve_eth_htlc_addr(
                 }
             }
         }
-        (_, _, Some(given)) => match normalize_eth_address(flag_name, given) {
+        (_, _, _, Some(given)) => match normalize_eth_address(flag_name, given) {
             Ok(g) => Some(g),
             Err(e) => {
                 dual_issues.push(e);
                 None
             }
         },
-        (_, _, None) => None,
+        (_, _, _, None) => {
+            immut_issues.push(format!(
+                "{chain} has no pinned {contract_label} contract address; pass {flag_name} <0x...> to verify pinned bytecode hash"
+            ));
+            None
+        }
     }
 }
 
@@ -506,8 +840,12 @@ pub fn poll_eth_chain_health_for_plan(
     };
 
     let gates = eth_profile.gates();
-    let expected_chain_ids = gates.eth_chain_ids.unwrap_or(&[]);
     let mut dual_issues: Vec<String> = Vec::new();
+    // [E2 / I1] A profile without a pinned chain id list is a health failure, never "any chain id".
+    let expected_chain_ids = gates.eth_chain_ids.unwrap_or(&[]);
+    if expected_chain_ids.is_empty() {
+        dual_issues.push(format!("{chain}: the profile pins no Ethereum chain id; refusing"));
+    }
     let mut immut_issues: Vec<String> = Vec::new();
 
     if !plan.check_native && !plan.check_erc20 {
@@ -517,10 +855,11 @@ pub fn poll_eth_chain_health_for_plan(
     }
 
     // Resolve and validate native ETH HTLC contract address when native ETH markets are enabled.
+    let native_pin = pinned_htlc_address_str(eth_profile, EthAsset::Eth);
     let effective_native_addr = if plan.check_native {
         resolve_eth_htlc_addr(
             chain,
-            PINNED_ETH_MAINNET_HTLC_ADDR,
+            native_pin,
             DEFAULT_ETH_SEPOLIA_HTLC_ADDR,
             plan.native_htlc_addr,
             "--eth-htlc-addr",
@@ -532,11 +871,12 @@ pub fn poll_eth_chain_health_for_plan(
         None
     };
 
-    // Resolve and validate v0.3.0 ERC-20 HTLC contract address when USDT/USDC markets are enabled.
+    // Resolve and validate ERC-20 HTLC contract address when USDT/USDC markets are enabled.
+    let erc20_pin = pinned_htlc_address_str(eth_profile, EthAsset::Usdc);
     let effective_erc20_addr = if plan.check_erc20 {
         resolve_eth_htlc_addr(
             chain,
-            PINNED_ETH_MAINNET_ERC20_HTLC_ADDR,
+            erc20_pin,
             DEFAULT_ETH_SEPOLIA_ERC20_HTLC_ADDR,
             plan.erc20_htlc_addr,
             "--eth-erc20-htlc-addr",
@@ -615,11 +955,12 @@ pub fn poll_eth_chain_health_for_plan(
     };
 
     // Dual-RPC finalized block skew + common-height fork hash verification.
+    let max_finalized_diff = gates.max_eth_finalized_diff_blocks;
     if let (Some(rpc2), Some(snap2)) = (second, &s2) {
         let diff = s1.block_number.abs_diff(snap2.block_number);
-        if diff > MAX_ETH_FINALIZED_DIFF {
+        if diff > max_finalized_diff {
             dual_issues.push(format!(
-                "dual-RPC Ethereum finalized block skew {diff} exceeds max {MAX_ETH_FINALIZED_DIFF} (primary={}, second={})",
+                "dual-RPC Ethereum finalized block skew {diff} exceeds max {max_finalized_diff} (primary={}, second={})",
                 s1.block_number, snap2.block_number
             ));
         } else if s1.block_number == snap2.block_number {
@@ -692,7 +1033,7 @@ pub fn poll_eth_chain_health_for_plan(
     let native_ok = if !plan.check_native {
         true
     } else if effective_native_addr.is_some() {
-        let expected_hash_desc = if chain == MakerChain::EthMainnet {
+        let expected_hash_desc = if chain.is_mainnet() {
             format!(
                 "pinned HTLC_POSEIDON_V2_CODE_HASH (0x{})",
                 hex::encode(HTLC_POSEIDON_V2_CODE_HASH)
@@ -720,19 +1061,26 @@ pub fn poll_eth_chain_health_for_plan(
         false
     };
 
-    // Pinned v0.3.0 ERC-20 HTLC bytecode hash check on BOTH nodes (when enabled).
+    // Pinned ERC-20 HTLC bytecode hash check on BOTH nodes (when enabled; V2 on L2s, V1 on L1/Sepolia).
     let erc20_ok = if !plan.check_erc20 {
         true
     } else if effective_erc20_addr.is_some() {
-        let expected_hash_desc = format!(
-            "pinned HTLC_POSEIDON_ERC20_CODE_HASH (0x{})",
-            hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH)
-        );
+        let expected_hash_desc = if eth_profile.uses_erc20_v2() {
+            format!(
+                "pinned HTLC_POSEIDON_ERC20_V2_CODE_HASH (0x{})",
+                hex::encode(HTLC_POSEIDON_ERC20_V2_CODE_HASH)
+            )
+        } else {
+            format!(
+                "pinned HTLC_POSEIDON_ERC20_CODE_HASH (0x{})",
+                hex::encode(HTLC_POSEIDON_ERC20_CODE_HASH)
+            )
+        };
         verify_eth_htlc_bytecode(
             chain,
             "ERC-20 HTLC",
             &expected_hash_desc,
-            is_pinned_eth_erc20_htlc_code_hash,
+            |h| is_pinned_eth_erc20_htlc_code_hash_for_chain(chain, h),
             s1.erc20_code_checked,
             s2.as_ref().map(|snap2| snap2.erc20_code_checked),
             second.is_some(),
@@ -1226,7 +1574,7 @@ pub fn poll_btc_chain_health(
             dual_rpc_ok: false,
             program_immutable_ok: false,
             issues: vec![
-                "btc-mainnet is FAIL-CLOSED: BTC_MAINNET_ENABLED = false (refusing mainnet health attestation)"
+                "btc-mainnet health attestation refused: Bitcoin mainnet is switched off in this build (btc_params::BTC_MAINNET_ENABLED)"
                     .to_string(),
             ],
         };
@@ -1827,5 +2175,287 @@ mod tests {
                 "expected Signet refusal for {bad_path}: {err_signet}"
             );
         }
+    }
+
+    #[test]
+    fn i1_unpinned_test_profiles_report_missing_htlc_addr_flags() {
+        use crate::watch::{RpcError, ScriptedRpc};
+
+        let fresh_ts = format!("0x{:x}", NOW - 10);
+        let h100 = format!("0x{}", "ab".repeat(32));
+
+        for (chain, chain_id_hex) in [
+            (MakerChain::EthRehearsal, "0x7a69"),      // 31337
+            (MakerChain::BaseSepolia, "0x14a34"),      // 84532
+            (MakerChain::ArbitrumSepolia, "0x66eee"),  // 421614
+        ] {
+            let cid = chain_id_hex.to_string();
+            let ts = fresh_ts.clone();
+            let bh = h100.clone();
+            let rpc = ScriptedRpc(move |method: &str, _params: &serde_json::Value| match method {
+                "eth_chainId" => Ok(serde_json::json!(cid)),
+                "eth_getBlockByNumber" => Ok(serde_json::json!({
+                    "number": "0x64",
+                    "hash": bh,
+                    "timestamp": ts,
+                })),
+                other => Err(RpcError::Remote {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            });
+
+            // 1. Missing native HTLC flag names `--eth-htlc-addr`.
+            let ch_native = poll_eth_chain_health_for_plan(
+                chain,
+                &rpc,
+                None,
+                EthHtlcCheckPlan {
+                    check_native: true,
+                    native_htlc_addr: None,
+                    check_erc20: false,
+                    erc20_htlc_addr: None,
+                },
+                NOW,
+                false,
+                &[],
+            );
+            assert!(ch_native.dual_rpc_ok, "{chain} native dual_rpc_ok: {:?}", ch_native.issues);
+            assert!(!ch_native.program_immutable_ok, "{chain} native must fail closed");
+            assert!(
+                ch_native.issues.iter().any(|i| i.contains("--eth-htlc-addr")),
+                "{chain} native missing --eth-htlc-addr diagnostic: {:?}",
+                ch_native.issues
+            );
+
+            // 2. Missing ERC-20 HTLC flag names `--eth-erc20-htlc-addr`.
+            let ch_erc20 = poll_eth_chain_health_for_plan(
+                chain,
+                &rpc,
+                None,
+                EthHtlcCheckPlan {
+                    check_native: false,
+                    native_htlc_addr: None,
+                    check_erc20: true,
+                    erc20_htlc_addr: None,
+                },
+                NOW,
+                false,
+                &[],
+            );
+            assert!(ch_erc20.dual_rpc_ok, "{chain} erc20 dual_rpc_ok: {:?}", ch_erc20.issues);
+            assert!(!ch_erc20.program_immutable_ok, "{chain} erc20 must fail closed");
+            assert!(
+                ch_erc20.issues.iter().any(|i| i.contains("--eth-erc20-htlc-addr")),
+                "{chain} erc20 missing --eth-erc20-htlc-addr diagnostic: {:?}",
+                ch_erc20.issues
+            );
+
+            // 3. Both missing names both flags.
+            let ch_both = poll_eth_chain_health_for_plan(
+                chain,
+                &rpc,
+                None,
+                EthHtlcCheckPlan {
+                    check_native: true,
+                    native_htlc_addr: None,
+                    check_erc20: true,
+                    erc20_htlc_addr: None,
+                },
+                NOW,
+                false,
+                &[],
+            );
+            assert!(!ch_both.program_immutable_ok);
+            assert!(ch_both.issues.iter().any(|i| i.contains("--eth-htlc-addr")));
+            assert!(ch_both.issues.iter().any(|i| i.contains("--eth-erc20-htlc-addr")));
+        }
+    }
+
+    #[test]
+    fn h1_live_l2_gas_oracles_op_stack_and_arbitrum_flow_into_pricing() {
+        use super::super::config::{MakerAsset, MakerConfig};
+        use super::super::pricing::{
+            compute_quote_ladder_detailed, LadderContext, PricePair, QuoteSide, ReferencePrices,
+            MAKER_L2_L1_DATA_FEE_FLOOR_WEI,
+        };
+        use crate::watch::{RpcError, ScriptedRpc};
+
+        // 0. Probe payload & ABI encoding invariants
+        let probe = representative_l2_probe_payload();
+        assert_eq!(probe.len(), 600);
+        assert!(probe.iter().all(|&b| b != 0), "L2 probe payload must have zero 0x00 bytes");
+        let op_cd = encode_op_get_l1_fee_calldata();
+        assert!(op_cd.starts_with("0x49948e0e00000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000258"));
+        assert_eq!(op_cd.len(), 1354);
+        let arb_cd = encode_arb_gas_estimate_l1_calldata();
+        assert!(arb_cd.starts_with("0x77d488a2000000000000000000000000a37960e5fc51a90ca397c5221bfb7422ebc77733000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000258"));
+        assert_eq!(arb_cd.len(), 1482);
+
+        let encode_u256 = |v: u128| format!("0x{:064x}", v);
+
+        // 1. OP-Stack BaseMainnet: dual-RPC getL1Fee takes max and applies 2x padding;
+        //    node1 reports 0.0002 ETH (2x = 0.0004 ETH), node2 reports 0.00045 ETH (2x = 0.0009 ETH = 900e12 wei > floor).
+        let op1 = ScriptedRpc(move |method: &str, params: &Value| match method {
+            "eth_gasPrice" => Ok(json!("0x989680")), // 0.01 gwei (10_000_000 wei)
+            "eth_call" => {
+                assert_eq!(params[0]["to"].as_str(), Some(OP_GAS_PRICE_ORACLE_ADDR));
+                assert!(params[0]["data"].as_str().unwrap().starts_with("0x49948e0e"));
+                assert_eq!(params[1].as_str(), Some("latest"));
+                Ok(json!(encode_u256(200_000_000_000_000)))
+            }
+            other => Err(RpcError::Remote { code: -32601, message: other.to_string() }),
+        });
+        let op2 = ScriptedRpc(move |method: &str, params: &Value| match method {
+            "eth_gasPrice" => Ok(json!("0x1312d00")), // 0.02 gwei (20_000_000 wei)
+            "eth_call" => {
+                assert_eq!(params[0]["to"].as_str(), Some(OP_GAS_PRICE_ORACLE_ADDR));
+                Ok(json!(encode_u256(450_000_000_000_000)))
+            }
+            other => Err(RpcError::Remote { code: -32601, message: other.to_string() }),
+        });
+        let base_quote = poll_eth_gas_price_for_chain(
+            MakerChain::BaseMainnet,
+            &op1,
+            Some(&op2),
+            NOW,
+            &[],
+        )
+        .expect("BaseMainnet live oracle must succeed");
+        assert_eq!(base_quote.gas_price_wei, 20_000_000);
+        assert_eq!(base_quote.l1_data_fee_wei, Some(900_000_000_000_000));
+
+        // 2. ArbitrumMainnet: NodeInterface gasEstimateL1Component;
+        //    gas_price = 1 gwei (1_000_000_000 wei) -> effective = 1.25 gwei (1_250_000_000 wei)
+        //    node1 gasEstimateForL1 = 400_000 -> ceil(400_000 * 1.25) = 500_000 -> 500_000 * 1.25 gwei = 625e12 wei
+        //    node2 gasEstimateForL1 = 600_001 -> ceil(600_001 * 1.25) = 750_002 -> 750_002 * 1.25 gwei = 937_502_500_000_000 wei (> floor)
+        let arb_resp = |g: u64| format!("0x{:064x}{:064x}{:064x}", g, 100_000_000u128, 10_000_000_000u128);
+        let arb1 = ScriptedRpc(move |method: &str, params: &Value| match method {
+            "eth_gasPrice" => Ok(json!("0x3b9aca00")), // 1 gwei
+            "eth_call" => {
+                assert_eq!(params[0]["to"].as_str(), Some(ARB_NODE_INTERFACE_ADDR));
+                assert!(params[0]["data"].as_str().unwrap().starts_with("0x77d488a2"));
+                assert_eq!(params[1].as_str(), Some("latest"));
+                Ok(json!(arb_resp(400_000)))
+            }
+            other => Err(RpcError::Remote { code: -32601, message: other.to_string() }),
+        });
+        let arb2 = ScriptedRpc(move |method: &str, _params: &Value| match method {
+            "eth_gasPrice" => Ok(json!("0x3b9aca00")), // 1 gwei
+            "eth_call" => Ok(json!(arb_resp(600_001))),
+            other => Err(RpcError::Remote { code: -32601, message: other.to_string() }),
+        });
+        let arb_quote = poll_eth_gas_price_for_chain(
+            MakerChain::ArbitrumMainnet,
+            &arb1,
+            Some(&arb2),
+            NOW,
+            &[],
+        )
+        .expect("ArbitrumMainnet live oracle must succeed");
+        assert_eq!(arb_quote.gas_price_wei, 1_000_000_000);
+        assert_eq!(arb_quote.l1_data_fee_wei, Some(937_502_500_000_000));
+
+        // 3. Flow both live quotes directly into compute_quote_ladder_detailed and verify exact gas_reserved_wei!
+        let prices = ReferencePrices {
+            observed_at: NOW - 5,
+            max_observed_at: NOW - 5,
+            venue: "safetrade".to_string(),
+            noid_usd: PricePair::new(100_000_000, 100_000_000).unwrap(),
+            eth_usd: Some(PricePair::new(300_000_000_000, 300_000_000_000).unwrap()),
+            sol_usd: None,
+            btc_usd: None,
+            usdt_usd: PricePair::usd_peg(),
+            usdc_usd: PricePair::usd_peg(),
+            usdt_usd_observed: true,
+            usdc_usd_observed: true,
+            usdt_quoted_without_usd_peg: false,
+        };
+        let run_ladder = |chain: MakerChain, asset: MakerAsset, gq| {
+            let mut cfg = MakerConfig::default_single_market(
+                chain,
+                asset,
+                "11".repeat(32),
+                "22".repeat(32),
+                None,
+                300_000,
+                2_880,
+                100_000_000_000,
+                20_000_000_000,
+                26_500,
+                1_000_000,
+                300_000 + 2_880 * 30,
+                26_500,
+                100_000_000_000,
+            )
+            .unwrap();
+            cfg.markets[0].buy_noid_enabled = true;
+            cfg.markets[0].sell_noid_enabled = true;
+            cfg.markets[0].skew_bps_per_10pct = 0;
+            cfg.markets[0].base_spread_bps = 50;
+            cfg.markets[0].tier_spread_step_bps = 0;
+            cfg.markets[0].tiers_usd_cents = vec![50_000]; // $500
+            cfg.validate().unwrap();
+            let ctx = LadderContext {
+                config: &cfg,
+                prices: &prices,
+                now_unix: NOW,
+                last_noid_mid_e8: None,
+                last_eth_mid_e8: None,
+                last_sol_mid_e8: None,
+                last_btc_mid_e8: None,
+                current_noid_inventory_micro: 100_000_000_000,
+                current_open_noid_micro: 0,
+                vault_remaining_budget_micronoid: 100_000_000_000,
+                vault_balance_micronoid: 101_000_000_000,
+                disabled_chains: &[],
+                disable_sell_noid: false,
+                eth_gas: Some(gq),
+                cost_terms: true,
+            };
+            compute_quote_ladder_detailed(&ctx).unwrap()
+        };
+
+        // BaseMainnet ETH SellNoid: 1_000_000 * 25_000_000 (1.25x of 0.02 gwei) + 900_000_000_000_000 = 925_000_000_000_000
+        let base_out = run_ladder(MakerChain::BaseMainnet, MakerAsset::Eth, base_quote);
+        let base_sell = base_out.quotes.iter().find(|q| q.side == QuoteSide::SellNoid).unwrap();
+        assert_eq!(base_sell.gas_reserved_wei.as_deref(), Some("925000000000000"));
+
+        // ArbitrumMainnet USDC BuyNoid: 3_750_000 * 1_250_000_000 + 937_502_500_000_000 = 5_625_002_500_000_000
+        let arb_out = run_ladder(MakerChain::ArbitrumMainnet, MakerAsset::Usdc, arb_quote);
+        let arb_buy = arb_out.quotes.iter().find(|q| q.side == QuoteSide::BuyNoid).unwrap();
+        assert_eq!(arb_buy.gas_reserved_wei.as_deref(), Some("5625002500000000"));
+
+        // 4. Mainnet fails CLOSED when L2 oracle RPC fails; Testnet fails SOFT to None (static floor).
+        let no_eth_call = ScriptedRpc(|method: &str, _| match method {
+            "eth_gasPrice" => Ok(json!("0x989680")),
+            other => Err(RpcError::Remote { code: -32601, message: format!("unimplemented {other}") }),
+        });
+        assert!(poll_eth_gas_price_for_chain(MakerChain::BaseMainnet, &no_eth_call, None, NOW, &[]).is_err());
+        assert!(poll_eth_gas_price_for_chain(MakerChain::ArbitrumMainnet, &no_eth_call, None, NOW, &[]).is_err());
+        let base_sep = poll_eth_gas_price_for_chain(MakerChain::BaseSepolia, &no_eth_call, None, NOW, &[])
+            .expect("BaseSepolia must fail soft to static floor when mock RPC lacks eth_call");
+        assert_eq!(base_sep.l1_data_fee_wei, None);
+        let arb_sep = poll_eth_gas_price_for_chain(MakerChain::ArbitrumSepolia, &no_eth_call, None, NOW, &[])
+            .expect("ArbitrumSepolia must fail soft to static floor when mock RPC lacks eth_call");
+        assert_eq!(arb_sep.l1_data_fee_wei, None);
+
+        // 5. Arbitrum excessive gasEstimateForL1 (> 5_000_000) fails closed even on testnet!
+        let arb_huge = ScriptedRpc(move |method: &str, _| match method {
+            "eth_gasPrice" => Ok(json!("0x3b9aca00")),
+            "eth_call" => Ok(json!(arb_resp(5_000_001))),
+            other => Err(RpcError::Remote { code: -32601, message: other.to_string() }),
+        });
+        let err = poll_eth_gas_price_for_chain(MakerChain::ArbitrumSepolia, &arb_huge, None, NOW, &[]).unwrap_err();
+        assert!(err.contains("exceeds safety cap"), "{err}");
+
+        // 6. Below-floor live OP-Stack value is clamped up to MAKER_L2_L1_DATA_FEE_FLOOR_WEI.
+        let op_low = ScriptedRpc(move |method: &str, _| match method {
+            "eth_gasPrice" => Ok(json!("0x989680")),
+            "eth_call" => Ok(json!(encode_u256(1_000_000_000_000))), // 2x = 2e12 < 250e12 floor
+            other => Err(RpcError::Remote { code: -32601, message: other.to_string() }),
+        });
+        let low_q = poll_eth_gas_price_for_chain(MakerChain::BaseMainnet, &op_low, None, NOW, &[]).unwrap();
+        assert_eq!(low_q.l1_data_fee_wei, Some(MAKER_L2_L1_DATA_FEE_FLOOR_WEI));
     }
 }

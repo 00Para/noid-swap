@@ -26,10 +26,11 @@ use swap_cli::maker::daemon::{
 use swap_cli::maker::pricing::{PricePair, QuoteSide, ReferencePrices};
 use swap_cli::maker::state::{MakerState, OpenMakerSwap};
 use swap_cli::mm_vault_cli::{
-    create_vault, fund_htlc_from_vault, fund_htlc_from_vault_checked, fund_htlc_from_vault_classified, fund_vault,
+    create_vault, fund_htlc_from_vault, fund_htlc_from_vault_checked,
+    fund_htlc_from_vault_classified, fund_htlc_from_vault_classified_with_preprove, fund_vault,
     fund_vault_checked, offline_vault_status, recover_vault, recover_vault_checked,
     run_mm_vault_cmd, sync_vault, sync_vault_checked, CreateVaultRequest, FundHtlcRequest,
-    FundVaultRequest, RecoverVaultRequest,
+    FundVaultRequest, PeriodResetPreproveConfig, RecoverVaultRequest,
 };
 use swap_cli::mm_vault_store::{
     read_successor_log, successor_log_path, MmVaultState, VaultTxKind, DEFAULT_MAX_EPOCH_WARN_BLOCKS, MAX_RETAINED_HISTORY,
@@ -842,6 +843,13 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
         Some("awaiting_fund_htlc_finality")
     );
     assert!(sync_17.busy_pending_tx);
+    assert_eq!(sync_17.confirmed_txid, None);
+    assert_eq!(sync_17.confirmed_payout_recipient, None);
+    assert_eq!(sync_17.confirmed_payout_micronoid, None);
+    let sync_17_json = serde_json::to_value(&sync_17).unwrap();
+    assert!(sync_17_json.get("confirmed_txid").is_none());
+    assert!(sync_17_json.get("confirmed_payout_recipient").is_none());
+    assert!(sync_17_json.get("confirmed_payout_micronoid").is_none());
     assert_eq!(sync_17.history_len, 0);
 
     // +18 blocks -> FINALIZED!
@@ -850,6 +858,16 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
     }
     let sync2 = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).expect("sync finalized");
     assert_eq!(sync2.reconciled_action.as_deref(), Some("confirmed_fund_htlc"));
+    assert_eq!(sync2.confirmed_txid.as_deref(), Some(pending1.txid.as_str()));
+    assert_eq!(
+        sync2.confirmed_payout_recipient.as_deref(),
+        Some(bundle1.contract_root.as_str())
+    );
+    assert_eq!(sync2.confirmed_payout_micronoid, Some(15_000_000));
+    let sync2_json = serde_json::to_value(&sync2).unwrap();
+    assert_eq!(sync2_json["confirmed_txid"], pending1.txid);
+    assert_eq!(sync2_json["confirmed_payout_recipient"], bundle1.contract_root);
+    assert_eq!(sync2_json["confirmed_payout_micronoid"], 15_000_000);
     assert!(!sync2.busy_pending_tx);
     assert_eq!(sync2.balance_micronoid, bal_after_1);
     assert_eq!(sync2.spent_in_period_micronoid, 15_000_000 + 12_000);
@@ -897,7 +915,7 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
     let sync_reset = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
     assert_eq!(sync_reset.remaining_budget_micronoid, BUDGET);
 
-    let (bundle2_path, _) = write_alice_bundle_at(
+    let (bundle2_path, bundle2) = write_alice_bundle_at(
         dir.path(),
         "alice2.bundle.json",
         &recovery_key.address(),
@@ -951,6 +969,14 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
     node_state.lock().unwrap().tip = tip_boundary + 5 + NOID_FINALITY_DEPTH;
     let sync3 = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
     assert_eq!(sync3.reconciled_action.as_deref(), Some("confirmed_fund_htlc"));
+    assert_eq!(sync3.confirmed_txid.as_deref(), Some(pending2.txid.as_str()));
+    assert_eq!(
+        sync3.confirmed_payout_recipient.as_deref(),
+        Some(bundle2.contract_root.as_str())
+    );
+    assert_eq!(sync3.confirmed_payout_micronoid, Some(18_000_000));
+    assert_eq!(sync3.cleared_pending_txid, None);
+    assert_eq!(sync3.cleared_pending_kind, None);
     assert_eq!(sync3.next_boundary_height, htlc2.call_height + PERIOD_BLOCKS);
     assert_eq!(sync3.spent_in_period_micronoid, 18_000_000 + 12_000);
     assert_eq!(sync3.history_len, 2);
@@ -1036,6 +1062,8 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
         sync_too_early_clear.busy_pending_tx,
         "must NOT clear pending_tx before effective_final_after_tip"
     );
+    assert_eq!(sync_too_early_clear.cleared_pending_txid, None);
+    assert_eq!(sync_too_early_clear.cleared_pending_kind, None);
 
     // At eff_final_3 -> safe to clear stale pending_tx!
     node_state.lock().unwrap().tip = eff_final_3;
@@ -1044,6 +1072,11 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
         sync_exp.reconciled_action.as_deref(),
         Some("cleared_expired_pending_tx")
     );
+    assert_eq!(
+        sync_exp.cleared_pending_txid.as_deref(),
+        Some(p3.txid.as_str())
+    );
+    assert_eq!(sync_exp.cleared_pending_kind.as_deref(), Some("fund_htlc"));
     assert!(!sync_exp.busy_pending_tx);
     assert_eq!(sync_exp.balance_micronoid, bal_after_2);
 
@@ -1066,12 +1099,21 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
         "expected exact remaining blocks, got: {early_err}"
     );
 
-    // Advance tip to recover_at -> sync detects recovery phase and recover succeeds!
+    // Advance tip to recover_at -> sync detects recovery phase and STILL surfaces crash-durable cleared_pending_txid while idle!
     node_state.lock().unwrap().tip = RECOVER_AT;
     let sync_rec_phase = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
     assert!(sync_rec_phase.in_recovery_phase);
     assert_eq!(sync_rec_phase.blocks_until_recover, 0);
     assert_eq!(sync_rec_phase.remaining_budget_micronoid, 0);
+    assert_eq!(
+        sync_rec_phase.cleared_pending_txid.as_deref(),
+        Some(p3.txid.as_str()),
+        "subsequent idle sync must keep surfacing crash-durable cleared_pending_txid"
+    );
+    assert_eq!(
+        sync_rec_phase.cleared_pending_kind.as_deref(),
+        Some("fund_htlc")
+    );
 
     let rec_rep = recover_vault(
         &RecoverVaultRequest {
@@ -1090,6 +1132,10 @@ fn full_lifecycle_create_fund_sync_htlc_retry_18conf_reorg_boundary_expired_and_
     assert_eq!(rec_rep.fee_micronoid, 5_800);
     assert_eq!(rec_rep.swept_micronoid, bal_after_2 - 5_800);
     assert_eq!(rec_rep.submit.as_ref().unwrap().verdict, "sent");
+    // Persisting a new pending_tx clears last_cleared_pending_*.
+    let state_with_rec = MmVaultState::load(&vault_path).unwrap();
+    assert_eq!(state_with_rec.last_cleared_pending_txid, None);
+    assert_eq!(state_with_rec.last_cleared_pending_kind, None);
 
     // C1 + C-7: Recover also requires canonical getTx + getBlockHash + 18-block finality before closed = true!
     {
@@ -1824,6 +1870,8 @@ fn audit_m2_multi_vault_shard_pool_heterogeneous_sizing_fixed_recipient_tip_edge
         price_result: Ok(prices),
         kill_switch_active: false,
         proof_pool_ready_count: Some(2),
+        // v0.8.0 P1-5: a fresh gas price (0.01 gwei); only live ticks read it
+        eth_gas: Some(swap_cli::maker::pricing::GasQuote { gas_price_wei: 10_000_000, observed_at: NOW_UNIX - 5, l1_data_fee_wei: None }),
     };
 
     // Even though template config.mm_vault.recover_at passed, active shards keep MakerEngine NOT halted!
@@ -3600,4 +3648,692 @@ fn track3b_low1_verify_successor_log_intact_hardens_open_symlink_hardlink_and_mo
     std::os::unix::fs::symlink(&target, &log_path).unwrap();
     let err = verify_successor_log_intact(&vault_path).unwrap_err();
     assert!(err.contains("symlink"), "{err}");
+}
+
+#[test]
+fn period_reset_preprove_waits_for_tip_plus_one_and_submits_at_exact_next_block() {
+    let dir = TempDir::new().unwrap();
+    let vault_path = dir.path().join("preprove-ok.mm-vault.json");
+    let spending_key = test_wallet_key(0xe1);
+    let recovery_key = test_wallet_key(0xe2);
+    let bob_addr = htlc_harness::addr(htlc_harness::seq_bytes(0xe3));
+
+    let created = create_vault(&default_create_req(
+        vault_path.clone(),
+        "preprove-ok",
+        &spending_key.address(),
+        &recovery_key.address(),
+    ))
+    .unwrap();
+
+    // Vault next_boundary_height = START_HEIGHT + PERIOD_BLOCKS = 301_000.
+    // Choose tip past boundary and safely away from 144-block epoch rotation:
+    // 301_010 -> next_block = 301_011 >= 301_000 -> preprove call_height = 301_013.
+    let tip = START_HEIGHT + PERIOD_BLOCKS + 10;
+    let node_state = Arc::new(Mutex::new(MockNodeState::new(tip)));
+    node_state.lock().unwrap().set_object_slot(
+        &created.initial_opening_hex,
+        &created.root_address,
+        81,
+        80_000_000,
+        501,
+    );
+    let rpc = make_rpc(Arc::clone(&node_state));
+    let submitter = RpcSubmitter(&rpc);
+    let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &submitter)];
+    sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+
+    let (bundle_path, _) = write_alice_bundle_at(
+        dir.path(),
+        "preprove-ok.bundle.json",
+        &recovery_key.address(),
+        &bob_addr,
+        10_000_000,
+        tip,
+        0xe4,
+    );
+
+    // read_height_and_anchor calls paranoid_blockCount twice (calls 1 & 2, returning `tip`).
+    // Post-prove wait loop polls calls 3 & 4 (still `tip`, observing pre-boundary), then on call 5 tip ticks to `tip + 2`.
+    {
+        let mut ns = node_state.lock().unwrap();
+        ns.block_count_calls = 0;
+        ns.bump_tip_on_block_count_call = Some(5);
+        ns.bump_tip_delta = 2;
+    }
+
+    let preprove = PeriodResetPreproveConfig {
+        poll_interval: Duration::from_millis(10),
+        max_wait: Duration::from_secs(5),
+    };
+    let rep = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_path, false),
+        Some(&spending_key),
+        &rpc,
+        None,
+        &nodes,
+        Some(preprove),
+    )
+    .expect("period-reset pre-prove must wait for tip + 2 and submit cleanly");
+
+    assert!(rep.ok);
+    assert_eq!(rep.status.as_deref(), Some("submitted"));
+    assert_eq!(rep.call_height, tip + 3);
+    assert_eq!(rep.anchor_height, params::epoch_anchor_height_for_child(tip + 3));
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("period-reset pre-prove")),
+        "{:?}",
+        rep.warnings
+    );
+
+    let (calls_made, submitted_hex) = {
+        let ns = node_state.lock().unwrap();
+        assert_eq!(ns.tip, tip + 2);
+        assert_eq!(ns.submitted_intents.len(), 1);
+        (ns.block_count_calls, ns.submitted_intents[0].clone())
+    };
+    assert!(calls_made >= 5, "expected wait polls before tip ticked, got {calls_made}");
+
+    // Verify submitted ObjectIntent validates ONLY at exact call_height = tip + 3 (= post_prove_tip + 1).
+    let raw_bytes = hex::decode(&submitted_hex).unwrap();
+    let decoded = ObjectIntent::from_bytes(&raw_bytes).unwrap();
+    let auth_bundle =
+        WalletAuthorizationBundle::from_bytes(&decoded.spend.authorization_bytes).unwrap();
+    let st = MmVaultState::load(&vault_path).unwrap();
+    let cur_opening = st.current_opening().unwrap();
+    verify_mm_vault_call(&decoded.spend.pages[0], &cur_opening, tip + 3, &auth_bundle)
+        .expect("proof must verify at exact call_height = tip + 3");
+    assert!(
+        verify_mm_vault_call(&decoded.spend.pages[0], &cur_opening, tip + 2, &auth_bundle).is_err(),
+        "period-reset proof must NOT verify at tip + 2"
+    );
+    assert!(
+        verify_mm_vault_call(&decoded.spend.pages[0], &cur_opening, tip + 4, &auth_bundle).is_err(),
+        "period-reset proof must NOT verify at tip + 4"
+    );
+
+    // Persisted vault state & pending_tx are 100% consistent.
+    assert_eq!(st.accounting.last_noid_tip, tip + 2);
+    let pending = st.pending_tx.as_ref().unwrap();
+    assert_eq!(pending.call_height, tip + 3);
+    assert_eq!(pending.effective_last_valid_height(&st), tip + 3);
+
+    // Confirm at call_height = tip + 3 and finalize after 18 blocks -> next_boundary advances!
+    let bal_after = 80_000_000 - pending.payout_micronoid - pending.fee_micronoid;
+    {
+        let mut ns = node_state.lock().unwrap();
+        ns.bump_tip_on_block_count_call = None;
+        ns.tip = tip + 3;
+        ns.clear_object_slots(&st.current_opening_hex);
+        ns.set_object_slot(
+            pending.expected_successor_opening_hex.as_deref().unwrap(),
+            pending.expected_successor_root.as_deref().unwrap(),
+            pending.expected_successor_slot.unwrap(),
+            bal_after,
+            502,
+        );
+        ns.confirm_tx(&pending.txid, tip + 3, None);
+    }
+    let obs = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        obs.reconciled_action.as_deref(),
+        Some("observed_fund_htlc_awaiting_finality")
+    );
+    node_state.lock().unwrap().tip = tip + 3 + NOID_FINALITY_DEPTH;
+    let fin = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+    assert_eq!(fin.reconciled_action.as_deref(), Some("confirmed_fund_htlc"));
+    assert_eq!(fin.next_boundary_height, (tip + 3) + PERIOD_BLOCKS);
+}
+
+#[test]
+fn period_reset_preprove_aborts_before_persist_on_two_block_jump_timeout_and_epoch_boundary() {
+    let dir = TempDir::new().unwrap();
+    let vault_path = dir.path().join("preprove-abort.mm-vault.json");
+    let spending_key = test_wallet_key(0xe5);
+    let recovery_key = test_wallet_key(0xe6);
+    let bob_addr = htlc_harness::addr(htlc_harness::seq_bytes(0xe7));
+
+    let created = create_vault(&default_create_req(
+        vault_path.clone(),
+        "preprove-abort",
+        &spending_key.address(),
+        &recovery_key.address(),
+    ))
+    .unwrap();
+
+    let tip = START_HEIGHT + PERIOD_BLOCKS + 10;
+    let node_state = Arc::new(Mutex::new(MockNodeState::new(tip)));
+    node_state.lock().unwrap().set_object_slot(
+        &created.initial_opening_hex,
+        &created.root_address,
+        82,
+        80_000_000,
+        510,
+    );
+    let rpc = make_rpc(Arc::clone(&node_state));
+    let submitter = RpcSubmitter(&rpc);
+    let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &submitter)];
+    sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+
+    let (bundle_path, _) = write_alice_bundle_at(
+        dir.path(),
+        "preprove-abort.bundle.json",
+        &recovery_key.address(),
+        &bob_addr,
+        10_000_000,
+        tip,
+        0xe8,
+    );
+
+    // 1a. Two blocks land during proving (`post_prove_tip = tip + 2 == call_height - 1` on poll #1,
+    //     so boundary age is unknown): must abort cleanly BEFORE persisting pending_tx or submitting!
+    {
+        let mut ns = node_state.lock().unwrap();
+        ns.block_count_calls = 0;
+        ns.bump_tip_on_block_count_call = Some(3);
+        ns.bump_tip_delta = 2;
+    }
+    let stale_boundary_err = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_path, false),
+        Some(&spending_key),
+        &rpc,
+        None,
+        &nodes,
+        Some(PeriodResetPreproveConfig {
+            poll_interval: Duration::from_millis(10),
+            max_wait: Duration::from_secs(5),
+        }),
+    )
+    .unwrap_err();
+    assert!(!stale_boundary_err.persisted_pending);
+    assert!(
+        stale_boundary_err.message.contains("already reached period-reset boundary during proving")
+            && stale_boundary_err.message.contains("aborted before persisting pending_tx"),
+        "{}",
+        stale_boundary_err.message
+    );
+    assert!(MmVaultState::load(&vault_path).unwrap().pending_tx.is_none());
+    assert!(node_state.lock().unwrap().submitted_intents.is_empty());
+
+    // 1b. Three blocks land during proving (`post_prove_tip = tip + 3`, so `next_block = tip + 4 > call_height = tip + 3`):
+    //     must abort cleanly BEFORE persisting pending_tx or submitting!
+    {
+        let mut ns = node_state.lock().unwrap();
+        ns.tip = tip;
+        ns.block_count_calls = 0;
+        ns.bump_tip_on_block_count_call = Some(3);
+        ns.bump_tip_delta = 3;
+    }
+    let jump_err = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_path, false),
+        Some(&spending_key),
+        &rpc,
+        None,
+        &nodes,
+        Some(PeriodResetPreproveConfig {
+            poll_interval: Duration::from_millis(10),
+            max_wait: Duration::from_secs(5),
+        }),
+    )
+    .unwrap_err();
+    assert!(!jump_err.persisted_pending);
+    assert!(
+        jump_err.message.contains("advanced past period-reset pre-prove target")
+            && jump_err.message.contains("aborted before persisting dead pending_tx"),
+        "{}",
+        jump_err.message
+    );
+    assert!(MmVaultState::load(&vault_path).unwrap().pending_tx.is_none());
+    assert!(node_state.lock().unwrap().submitted_intents.is_empty());
+
+    // 2. Bounded tip-wait timeout when tip never advances:
+    //    must abort cleanly BEFORE persisting pending_tx or submitting!
+    {
+        let mut ns = node_state.lock().unwrap();
+        ns.tip = tip;
+        ns.block_count_calls = 0;
+        ns.bump_tip_on_block_count_call = None;
+    }
+    let timeout_err = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_path, false),
+        Some(&spending_key),
+        &rpc,
+        None,
+        &nodes,
+        Some(PeriodResetPreproveConfig {
+            poll_interval: Duration::from_millis(10),
+            max_wait: Duration::from_millis(60),
+        }),
+    )
+    .unwrap_err();
+    assert!(!timeout_err.persisted_pending);
+    assert!(
+        timeout_err.message.contains("timed out")
+            && timeout_err.message.contains("aborted before persisting pending_tx"),
+        "{}",
+        timeout_err.message
+    );
+    assert!(MmVaultState::load(&vault_path).unwrap().pending_tx.is_none());
+    assert!(node_state.lock().unwrap().submitted_intents.is_empty());
+
+    // 3. Epoch-boundary block guard: when tip = 144 * k - 1 (301_103, since 301_104 = 2091 * 144),
+    //    call_height = 301_106 requires epoch anchor at height 301_104 > tip (not mined yet):
+    //    must refuse fail-closed BEFORE proving, persisting, or submitting!
+    let epoch_edge_tip = 2091 * params::B_EPOCH - 1;
+    assert_eq!(params::epoch_anchor_height_for_child(epoch_edge_tip + 3), epoch_edge_tip + 1);
+    {
+        let mut ns = node_state.lock().unwrap();
+        ns.tip = epoch_edge_tip;
+        ns.block_count_calls = 0;
+        ns.bump_tip_on_block_count_call = None;
+    }
+    let (bundle_edge_path, _) = write_alice_bundle_at(
+        dir.path(),
+        "preprove-edge.bundle.json",
+        &recovery_key.address(),
+        &bob_addr,
+        10_000_000,
+        epoch_edge_tip,
+        0xe9,
+    );
+    let edge_err = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_edge_path, false),
+        Some(&spending_key),
+        &rpc,
+        None,
+        &nodes,
+        Some(PeriodResetPreproveConfig {
+            poll_interval: Duration::from_millis(10),
+            max_wait: Duration::from_secs(5),
+        }),
+    )
+    .unwrap_err();
+    assert!(!edge_err.persisted_pending);
+    assert!(
+        edge_err.message.contains("epoch anchor for call_height")
+            && edge_err.message.contains("not mined yet"),
+        "{}",
+        edge_err.message
+    );
+    assert!(MmVaultState::load(&vault_path).unwrap().pending_tx.is_none());
+    assert!(node_state.lock().unwrap().submitted_intents.is_empty());
+}
+
+#[test]
+fn non_period_reset_uses_tip_plus_one_with_zero_wait_even_when_preprove_enabled() {
+    let dir = TempDir::new().unwrap();
+    let vault_path = dir.path().join("in-period-no-wait.mm-vault.json");
+    let spending_key = test_wallet_key(0xeb);
+    let recovery_key = test_wallet_key(0xec);
+    let bob_addr = htlc_harness::addr(htlc_harness::seq_bytes(0xed));
+
+    let created = create_vault(&default_create_req(
+        vault_path.clone(),
+        "in-period-0",
+        &spending_key.address(),
+        &recovery_key.address(),
+    ))
+    .unwrap();
+
+    // tip + 1 = 300_011 < next_boundary_height (301_000): normal in-period spend.
+    let tip = START_HEIGHT + 10;
+    let node_state = Arc::new(Mutex::new(MockNodeState::new(tip)));
+    node_state.lock().unwrap().set_object_slot(
+        &created.initial_opening_hex,
+        &created.root_address,
+        83,
+        80_000_000,
+        520,
+    );
+    let rpc = make_rpc(Arc::clone(&node_state));
+    let submitter = RpcSubmitter(&rpc);
+    let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &submitter)];
+    sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+
+    let (bundle_path, _) = write_alice_bundle_at(
+        dir.path(),
+        "in-period.bundle.json",
+        &recovery_key.address(),
+        &bob_addr,
+        10_000_000,
+        tip,
+        0xee,
+    );
+
+    // Static tip that never advances + default 90s preprove config: MUST NOT wait at all!
+    {
+        let mut ns = node_state.lock().unwrap();
+        ns.block_count_calls = 0;
+        ns.bump_tip_on_block_count_call = None;
+    }
+    let rep = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_path, false),
+        Some(&spending_key),
+        &rpc,
+        None,
+        &nodes,
+        Some(PeriodResetPreproveConfig::default()),
+    )
+    .expect("in-period spend must succeed immediately with zero wait");
+
+    assert!(rep.ok);
+    assert_eq!(rep.status.as_deref(), Some("submitted"));
+    assert_eq!(rep.call_height, tip + 1);
+    assert!(
+        !rep.warnings.iter().any(|w| w.contains("period-reset pre-prove")),
+        "{:?}",
+        rep.warnings
+    );
+
+    let ns = node_state.lock().unwrap();
+    // Exactly 3 blockCount calls: 2 in read_height_and_anchor + 1 single post-prove check (zero wait polls).
+    assert_eq!(ns.block_count_calls, 3);
+    assert_eq!(ns.submitted_intents.len(), 1);
+    let st = MmVaultState::load(&vault_path).unwrap();
+    assert_eq!(st.accounting.last_noid_tip, tip);
+    assert_eq!(st.pending_tx.as_ref().unwrap().call_height, tip + 1);
+}
+
+#[test]
+fn v080_m1_post_recover_remaining_utxo_drop_to_zero_or_dust_closes_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let spending_key = test_wallet_key(0xf5);
+    let recovery_key = test_wallet_key(0xf6);
+
+    // Helper: create a vault with two spendable UTXOs (50M + 2M) + optional 500 dust, finalize Recover #1
+    // so history contains Recover with closed == false, then drop slot 41 and verify sync closes cleanly.
+    for (label, leave_dust) in [("m1-zero", false), ("m1-dust", true)] {
+        let vault_path = dir.path().join(format!("{label}.mm-vault.json"));
+        let created = create_vault(&default_create_req(
+            vault_path.clone(),
+            label,
+            &spending_key.address(),
+            &recovery_key.address(),
+        ))
+        .unwrap();
+
+        let ns = Arc::new(Mutex::new(MockNodeState::new(RECOVER_AT)));
+        {
+            let mut s = ns.lock().unwrap();
+            s.set_object_slot(&created.initial_opening_hex, &created.root_address, 40, 50_000_000, 1);
+            s.add_object_slot(&created.initial_opening_hex, &created.root_address, 41, 2_000_000, 2);
+            if leave_dust {
+                s.add_object_slot(&created.initial_opening_hex, &created.root_address, 42, 500, 3);
+            }
+        }
+        let rpc = make_rpc(Arc::clone(&ns));
+        let sub = RpcSubmitter(&rpc);
+        let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &sub)];
+        sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+
+        let rec = recover_vault(
+            &RecoverVaultRequest {
+                vault_path: vault_path.clone(),
+                retry_pending: false,
+                dry_run: false,
+                lock_timeout: Duration::from_secs(5),
+            },
+            Some(&recovery_key),
+            &rpc,
+            &nodes,
+        )
+        .unwrap();
+        {
+            let mut s = ns.lock().unwrap();
+            s.tip = RECOVER_AT + 2;
+            s.set_object_slot(&created.initial_opening_hex, &created.root_address, 41, 2_000_000, 2);
+            if leave_dust {
+                s.add_object_slot(&created.initial_opening_hex, &created.root_address, 42, 500, 3);
+            }
+            s.confirm_tx(&rec.txid, RECOVER_AT + 2, None);
+        }
+        sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+        ns.lock().unwrap().tip = RECOVER_AT + 2 + NOID_FINALITY_DEPTH;
+        let after_rec = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            after_rec.reconciled_action.as_deref(),
+            Some("confirmed_recover_remaining_spendable")
+        );
+        assert!(!after_rec.closed);
+        assert_eq!(after_rec.balance_micronoid, 2_000_000);
+
+        // Now slot 41 disappears externally (leaving either 0 UTXOs or only 500 μNOID dust <= MIN_CLOSE_FEE).
+        {
+            let mut s = ns.lock().unwrap();
+            s.tip += 1;
+            if leave_dust {
+                s.set_object_slot(&created.initial_opening_hex, &created.root_address, 42, 500, 3);
+            } else {
+                s.clear_object_slots(&created.initial_opening_hex);
+            }
+        }
+
+        // Read-only status/sync AND write sync must both succeed and close cleanly instead of failing validate()!
+        let ro = sync_vault(&vault_path, &rpc, false, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{label} read-only sync bricked: {e}"));
+        assert!(ro.closed, "{label} read-only sync must report closed");
+        assert_eq!(ro.balance_micronoid, 0);
+
+        let wr = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{label} write sync bricked: {e}"));
+        assert!(wr.closed, "{label} write sync must close cleanly");
+        assert_eq!(wr.balance_micronoid, 0);
+        assert_eq!(wr.current_slot, None);
+        assert_eq!(
+            wr.reconciled_action.as_deref(),
+            Some(if leave_dust {
+                "closed_post_recover_dust_only"
+            } else {
+                "closed_post_recover_no_utxo"
+            })
+        );
+
+        let persisted = MmVaultState::load(&vault_path).unwrap();
+        assert!(persisted.closed);
+        assert_eq!(persisted.current_balance_micronoid, 0);
+        assert_eq!(persisted.accounting.vault_balance_micronoid, 0);
+        assert_eq!(persisted.current_slot, None);
+        persisted.validate().unwrap();
+    }
+}
+
+#[test]
+fn v080_m2_post_wait_and_post_prove_f5_divergence_aborts_before_persisting_pending_tx() {
+    let dir = TempDir::new().unwrap();
+    let spending_key = test_wallet_key(0xf7);
+    let recovery_key = test_wallet_key(0xf8);
+    let bob_addr = htlc_harness::addr(htlc_harness::seq_bytes(0xf9));
+
+    // --- Part A: Period-reset pre-prove wait loop ---
+    let vault_path = dir.path().join("m2-preprove.mm-vault.json");
+    let created = create_vault(&default_create_req(
+        vault_path.clone(),
+        "m2-preprove",
+        &spending_key.address(),
+        &recovery_key.address(),
+    ))
+    .unwrap();
+
+    let tip = START_HEIGHT + PERIOD_BLOCKS + 10;
+    let ns1 = Arc::new(Mutex::new(MockNodeState::new(tip)));
+    ns1.lock().unwrap().set_object_slot(
+        &created.initial_opening_hex,
+        &created.root_address,
+        90,
+        80_000_000,
+        600,
+    );
+    let ns2 = Arc::new(Mutex::new(MockNodeState::new(tip)));
+    ns2.lock().unwrap().set_object_slot(
+        &created.initial_opening_hex,
+        &created.root_address,
+        90,
+        80_000_000,
+        600,
+    );
+    let rpc1 = make_rpc(Arc::clone(&ns1));
+    let rpc2 = make_rpc(Arc::clone(&ns2));
+    let sub = RpcSubmitter(&rpc1);
+    let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &sub)];
+    sync_vault(&vault_path, &rpc1, true, Duration::from_secs(5)).unwrap();
+
+    let (bundle_path, _) = write_alice_bundle_at(
+        dir.path(),
+        "m2-preprove.bundle.json",
+        &recovery_key.address(),
+        &bob_addr,
+        10_000_000,
+        tip,
+        0xfa,
+    );
+
+    // Case A1: Primary advances to `tip + 2` (call_height - 1) on a minority fork whose hash at `tip + 2`
+    // disagrees with secondary `rpc2`. Pre-prove F5 at `tip` succeeds; post-wait F5 MUST fail closed!
+    {
+        let mut s1 = ns1.lock().unwrap();
+        s1.tip = tip;
+        s1.block_count_calls = 0;
+        // Calls 1 & 2 = read_height_and_anchor, call 3 = pre-boundary poll, call 4 = advances to tip + 2
+        s1.bump_tip_on_block_count_call = Some(4);
+        s1.bump_tip_delta = 2;
+        s1.block_hashes.insert(tip + 2, hex::encode([0x11_u8; 32]));
+    }
+    {
+        let mut s2 = ns2.lock().unwrap();
+        s2.tip = tip;
+        s2.block_count_calls = 0;
+        // Call 1 = pre-prove F5 at tip (agrees), call 2 = post-wait F5 at tip + 2 (divergent hash!)
+        s2.bump_tip_on_block_count_call = Some(2);
+        s2.bump_tip_delta = 2;
+        s2.block_hashes.insert(tip + 2, hex::encode([0x22_u8; 32]));
+    }
+    let fork_err = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_path, false),
+        Some(&spending_key),
+        &rpc1,
+        Some(&rpc2),
+        &nodes,
+        Some(PeriodResetPreproveConfig {
+            poll_interval: Duration::from_millis(5),
+            max_wait: Duration::from_secs(5),
+        }),
+    )
+    .unwrap_err();
+    assert!(!fork_err.persisted_pending, "must abort before persisting pending_tx");
+    assert!(
+        fork_err.message.contains("post-wait") && fork_err.message.contains("aborted before persisting pending_tx"),
+        "unexpected error: {}",
+        fork_err.message
+    );
+    assert!(MmVaultState::load(&vault_path).unwrap().pending_tx.is_none());
+    assert!(ns1.lock().unwrap().submitted_intents.is_empty());
+
+    // Case A2: Secondary `rpc2` advances to `tip + 3` so `tip2 + 1 > call_height (tip + 3)`
+    // (still within skew <= 2 of primary's `tip + 2`). Post-wait F5 MUST reject!
+    {
+        let mut s1 = ns1.lock().unwrap();
+        s1.tip = tip;
+        s1.block_count_calls = 0;
+        s1.bump_tip_on_block_count_call = Some(4);
+        s1.bump_tip_delta = 2;
+        s1.block_hashes.clear();
+    }
+    {
+        let mut s2 = ns2.lock().unwrap();
+        s2.tip = tip;
+        s2.block_count_calls = 0;
+        s2.bump_tip_on_block_count_call = Some(2);
+        s2.bump_tip_delta = 3; // tip2 = tip + 3 => tip2 + 1 > call_height (tip + 3)
+        s2.block_hashes.clear();
+    }
+    let past_err = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault_path, &bundle_path, false),
+        Some(&spending_key),
+        &rpc1,
+        Some(&rpc2),
+        &nodes,
+        Some(PeriodResetPreproveConfig {
+            poll_interval: Duration::from_millis(5),
+            max_wait: Duration::from_secs(5),
+        }),
+    )
+    .unwrap_err();
+    assert!(!past_err.persisted_pending);
+    assert!(
+        past_err.message.contains("already past period-reset pre-prove call_height")
+            && past_err.message.contains("aborted before persisting pending_tx"),
+        "unexpected error: {}",
+        past_err.message
+    );
+    assert!(MmVaultState::load(&vault_path).unwrap().pending_tx.is_none());
+    assert!(ns1.lock().unwrap().submitted_intents.is_empty());
+
+    // --- Part B: Non-preprove branch post-prove F5 divergence ---
+    let vault2_path = dir.path().join("m2-nonpreprove.mm-vault.json");
+    let created2 = create_vault(&default_create_req(
+        vault2_path.clone(),
+        "m2-nonpreprove",
+        &spending_key.address(),
+        &recovery_key.address(),
+    ))
+    .unwrap();
+    let tip_in = START_HEIGHT + 10;
+    let ns3 = Arc::new(Mutex::new(MockNodeState::new(tip_in)));
+    ns3.lock().unwrap().set_object_slot(
+        &created2.initial_opening_hex,
+        &created2.root_address,
+        91,
+        80_000_000,
+        601,
+    );
+    let ns4 = Arc::new(Mutex::new(MockNodeState::new(tip_in)));
+    ns4.lock().unwrap().set_object_slot(
+        &created2.initial_opening_hex,
+        &created2.root_address,
+        91,
+        80_000_000,
+        601,
+    );
+    let rpc3 = make_rpc(Arc::clone(&ns3));
+    let rpc4 = make_rpc(Arc::clone(&ns4));
+    let sub3 = RpcSubmitter(&rpc3);
+    let nodes3: [(&str, &dyn IntentSubmitter); 1] = [("mock", &sub3)];
+    sync_vault(&vault2_path, &rpc3, true, Duration::from_secs(5)).unwrap();
+
+    let (bundle2_path, _) = write_alice_bundle_at(
+        dir.path(),
+        "m2-nonpreprove.bundle.json",
+        &recovery_key.address(),
+        &bob_addr,
+        10_000_000,
+        tip_in,
+        0xfb,
+    );
+
+    // Secondary `rpc4` agrees pre-prove (call 1), then skews by +3 blocks post-prove (call 2) -> fail closed!
+    {
+        let mut s4 = ns4.lock().unwrap();
+        s4.block_count_calls = 0;
+        s4.bump_tip_on_block_count_call = Some(2);
+        s4.bump_tip_delta = 3;
+    }
+    let non_pre_err = fund_htlc_from_vault_classified_with_preprove(
+        &n_wave_fund_req(&vault2_path, &bundle2_path, false),
+        Some(&spending_key),
+        &rpc3,
+        Some(&rpc4),
+        &nodes3,
+        None,
+    )
+    .unwrap_err();
+    assert!(!non_pre_err.persisted_pending);
+    assert!(
+        non_pre_err.message.contains("post-prove")
+            && non_pre_err.message.contains("tip skew")
+            && non_pre_err.message.contains("aborted before persisting pending_tx"),
+        "unexpected error: {}",
+        non_pre_err.message
+    );
+    assert!(MmVaultState::load(&vault2_path).unwrap().pending_tx.is_none());
+    assert!(ns3.lock().unwrap().submitted_intents.is_empty());
 }

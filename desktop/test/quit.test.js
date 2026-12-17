@@ -279,3 +279,52 @@ test("BSC 18-dec ERC-20 quit guard formats 10 USDT cleanly (never 10000000000000
   assert.match(electron.dialog.boxes[0].detail, /You sell BNB: 0\.5 BNB in the contract/);
   assert.doesNotMatch(electron.dialog.boxes[0].detail, /You sell ETH|10000000000000/);
 });
+
+test("audit H5: quit confirmation formats active BTC swaps (Alice and Bob) and blocks quit while active", async () => {
+  const { formatBtc } = require("../lib/quit");
+  assert.equal(formatBtc("15000000"), "0.15");
+  assert.equal(formatBtc("100000000"), "1");
+  assert.equal(formatBtc("1"), "0.00000001");
+  assert.equal(formatBtc("not-a-num"), null);
+
+  const btcBob = {
+    swap_id: "btc:bob-swap-1",
+    chain: "bitcoin",
+    profile: "btc-signet",
+    role: "bob",
+    asset: "BTC",
+    phase: "btc_locked",
+    active: true,
+    in_contract: true,
+    coins: { noid_micronoid: null, asset: "BTC", btc_sats: "15000000" },
+    until_unix: null,
+    until_text: "about 14:20",
+    needs_you: false,
+  };
+  const btcAlice = {
+    swap_id: "btc:alice-swap-1",
+    chain: "bitcoin",
+    profile: "btc-signet",
+    role: "alice",
+    asset: "BTC",
+    phase: "noid_funded",
+    active: true,
+    in_contract: true,
+    coins: { noid_micronoid: "5000000", asset: "BTC", btc_sats: null },
+    until_unix: null,
+    until_text: "about 15:45",
+    needs_you: false,
+  };
+  assert.equal(lineFor(btcBob), "You sell BTC: 0.15 BTC in the contract until about 14:20");
+  assert.equal(lineFor(btcAlice), "You sell NOID: 5 NOID in the contract until about 15:45");
+
+  const electron = createFakeElectron({ messageBoxAnswers: [0] });
+  const g = createQuitGuard({ electron, getList: () => [btcBob, btcAlice] });
+  g.install();
+  electron.app.quit();
+  await tick();
+  assert.equal(electron.dialog.boxes.length, 1);
+  assert.equal(electron.dialog.boxes[0].message, "2 swaps are still running.");
+  assert.match(electron.dialog.boxes[0].detail, /You sell BTC: 0\.15 BTC in the contract until about 14:20/);
+  assert.match(electron.dialog.boxes[0].detail, /You sell NOID: 5 NOID in the contract until about 15:45/);
+});

@@ -132,10 +132,12 @@ function updateAnswerWords(r) {
 
 const LAZY = {
   datadirs: () => require("./datadirs"),
+  stallwatch: () => require("./stallwatch"),
   winacl: () => require("./winacl"),
   vault: () => require("./vault"),
   migrate: () => require("./migrate"),
   programsettings: () => require("../../ui/app/lib/programsettings"),
+  makercontrol: () => require("./makercontrol"),
   server: () => require("../../ui/app/server"),
 };
 
@@ -572,6 +574,109 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       readClipboard: electron.clipboard && typeof electron.clipboard.readText === "function" ? () => electron.clipboard.readText() : undefined,
     });
 
+    // v0.8.0 P1 "Provide Liquidity" (Ethereum L1 sell-noid): owned here, in main. Never in the self-test, which starts no engine.
+    if (!cmd.selfTest) {
+      let settingsSnap = null;
+      const makerSettings = () => {
+        if (settingsSnap) return settingsSnap;
+        const l = programsettings.loadSafe(dataDir);
+        return l && l.settings ? l.settings : programsettings.defaults();
+      };
+      const withMakerSettings = (fn) => {
+        if (settingsSnap) return fn();
+        const l = programsettings.loadSafe(dataDir);
+        settingsSnap = l && l.settings ? l.settings : programsettings.defaults();
+        try {
+          return fn();
+        } finally {
+          settingsSnap = null;
+        }
+      };
+      const makerWindow = () => (windowCtl && !windowCtl.isDestroyed() ? windowCtl.window : null);
+      program.maker = mod("makercontrol").createMakerControl({
+        dataDir,
+        tools: program.tools,
+        vault,
+        execPath: proc.execPath,
+        hostScript: path.join(rootDir, "ui", "app", "lib", "maker-host.js"),
+        // a new halt of the engine: one fixed-text OS alert (notify.js rate-limits it)
+        alert: (kind) => notifier.notify(kind),
+        platform,
+        withSettings: withMakerSettings,
+        rpcPost: deps.post || httpPost,
+        revealFile: electron.shell && typeof electron.shell.showItemInFolder === "function" ? (p) => electron.shell.showItemInFolder(p) : undefined,
+        chooseRecoveryWallet: async () => {
+          const home = nodeos.homedir();
+          const noidData = path.join(home, ".parano1d", "data");
+          const defaultPath = nodefs.existsSync(noidData) ? noidData : home;
+          const parent = makerWindow();
+          const opts = {
+            title: "Select your Parano1d cold recovery wallet file",
+            defaultPath,
+            properties: ["openFile"],
+          };
+          const r = await (parent ? dialog.showOpenDialog(parent, opts) : dialog.showOpenDialog(opts));
+          if (!r || r.canceled || !Array.isArray(r.filePaths) || !r.filePaths[0]) return null;
+          return r.filePaths[0];
+        },
+        askColdWalletPass: secretUi ? () => secretUi.askText({ kind: "cold-wallet" }) : undefined,
+        dialog: {
+          // the confirmation is the main process's own dialog: the page cannot answer it
+          confirm: async (o) => {
+            const options = { type: "question", buttons: [o.confirmLabel || "Confirm", "Cancel"], defaultId: 1, cancelId: 1, title: o.title, message: o.message, detail: o.detail, noLink: true };
+            const parent = makerWindow();
+            const r = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
+            return r.response === 0;
+          },
+        },
+        // Soak decision D3: Provide Liquidity always checks the chain against two Parano1d nodes. With only a local node set, the No1d public
+        // node is the second opinion (the panel says so once: it sees this computer's IP address and what is asked).
+        noid: () => {
+          const e = programsettings.effectiveNoid(makerSettings());
+          if (!e) return { primary: null, secondary: null, remote: true, autoSecond: false };
+          const primary = e.noid_rpc || null;
+          let secondary = e.noid_rpc2 || null;
+          let autoSecond = false;
+          if (primary && !secondary && e.remote !== true) {
+            const preset = require("../../ui/app/lib/noidremote").PUBLIC_PRESET;
+            secondary = primary.replace(/\/+$/, "") === preset.first ? preset.second : preset.first;
+            autoSecond = true;
+          }
+          // remote exactly as swap-cli decides it (any endpoint off this machine, the automatic second one included): the 2,000 NOID and
+          // one-swap caps it then enforces are the ones the panel shows
+          const { noidUrlRemote } = require("./makercontrol");
+          const remote = e.remote === true || [primary, secondary].some((u) => u && noidUrlRemote(u));
+          return { primary, secondary, remote, autoSecond };
+        },
+        // the network's own nodes (eth.<profile>), never another network's (makercontrol.makerEthNodes)
+        ethRpc: (network) => mod("makercontrol").makerEthNodes(makerSettings().eth, network, programsettings),
+        // soak decision D6: no relays set means the three the Offers board itself reads and posts to
+        relays: () => {
+          const b = makerSettings().board;
+          const set = b && Array.isArray(b.relays) ? b.relays.filter((u) => typeof u === "string" && u.startsWith("wss://")) : [];
+          return set.length ? set : require("../../ui/app/lib/offerpost").RELAYS.slice();
+        },
+        updateStatus: updateChecker ? () => updateChecker.status() : undefined,
+        // the vault's first period starts at the Parano1d tip the program last saw (the settings check refuses while it is unknown)
+        noidTip: () => {
+          try {
+            const ns = typeof program.nodeStatus === "function" ? program.nodeStatus() : null;
+            return ns && ns.noid && Number.isSafeInteger(ns.noid.tip) ? ns.noid.tip : null;
+          } catch {
+            return null;
+          }
+        },
+        makeDirs: (d) => {
+          if (platform === "win32") {
+            mod("winacl").makeOwnerOnlyDir(d); // throws when it cannot be done or checked
+          } else {
+            fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+            fs.chmodSync(d, 0o700);
+          }
+        },
+      });
+    }
+
     t("server");
     server = await mod("server").startProgramServer(program);
     if (!server || server.scheme !== scheme.SCHEME || typeof server.handler !== "function" || typeof server.mark !== "function") {
@@ -584,7 +689,23 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
     }
     let adapter;
     try {
+      // the stall recorder (logs/stalls.log): every console request is timed, and a blocked main process names the one in flight
+      const stalls = cmd.selfTest ? null : mod("stallwatch").createStallWatch({ dataDir });
+      program.stallLog = stalls ? stalls.file : null;
+      program.stalls = stalls;
       const wrappedHandler = (req, res) => {
+        if (stalls && res && typeof res.end === "function") {
+          const done = stalls.request(req && req.method, req && req.url);
+          const end = res.end;
+          res.end = function (...a) {
+            try {
+              done();
+            } catch {
+              /* timing only */
+            }
+            return end.apply(this, a);
+          };
+        }
         let reqProfile = null;
         if (req && req.method === "GET" && typeof req.url === "string" && req.url.startsWith("/api/program?")) {
           try {
@@ -622,6 +743,19 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       shouldHide: () => !stopping && stakeList.some((s) => s && s.active === true),
       onHiddenToTray: () => notifier.trayNotice(),
     });
+    // the page reports its own long tasks as "[stall] ..." console lines (operator.js); they go to the same log
+    try {
+      const wc = windowCtl.webContents;
+      if (program.stalls && wc && typeof wc.on === "function") {
+        wc.on("console-message", (...args) => {
+          const first = args[0];
+          const msg = first && typeof first === "object" && typeof first.message === "string" ? first.message : args[2];
+          if (typeof msg === "string" && msg.startsWith("[stall] ")) program.stalls.pageLine(msg);
+        });
+      }
+    } catch {
+      /* the recorder is a diagnostic only */
+    }
 
     if (cmd.selfTest) {
       await selftest.runSelfTest({
@@ -673,6 +807,19 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
     };
     windowCtl.window.on("session-end", onSystemShutdown);
     if (electron.powerMonitor && typeof electron.powerMonitor.on === "function") electron.powerMonitor.on("shutdown", onSystemShutdown);
+    if (program.maker) {
+      // I7: sleep, a locked screen or battery power withdraw the offers at once; waking is recovery-first
+      program.maker.attachPower(electron.powerMonitor);
+      const unsafeTimer = setInterval(() => program.maker.checkUnsafe(), 60000);
+      if (typeof unsafeTimer.unref === "function") unsafeTimer.unref();
+      program.maker.checkUnsafe();
+      // after a quit or crash: active maker swaps are watched again at once, recovery-only (no new offers until "Go live" is confirmed)
+      try {
+        program.maker.resumeOnLaunch();
+      } catch {
+        /* the panel shows the engine as stopped */
+      }
+    }
     buildApplicationMenu({
       electron,
       isPackaged,
@@ -700,7 +847,11 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
           app.exit(0);
         }
       };
-      Promise.race([Promise.resolve().then(() => server.stop()), new Promise((r) => setTimeout(r, 8000).unref())]).then(done, done);
+      const stopAll = async () => {
+        if (program.maker) await program.maker.stop();
+        await server.stop();
+      };
+      Promise.race([Promise.resolve().then(stopAll), new Promise((r) => setTimeout(r, 8000).unref())]).then(done, done);
     });
 
     t("crash");

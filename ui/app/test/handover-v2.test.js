@@ -3631,3 +3631,59 @@ test("25. [Track 3B Audit LOW-3] isProductionNetwork derives strictly from CHAIN
   assert.equal(HV2.isProductionNetwork("__proto__", "mainnet"), false);
   assert.equal(HV2.isProductionNetwork("eth", "constructor"), false);
 });
+
+test("v0.8.0 L2 maker: Base and Arbitrum orders pass the production gate on their own pins; no pin, no unlisted asset, no other L2", () => {
+  for (const [chain, asset] of [["base", "ETH"], ["base", "USDC"], ["arbitrum", "ETH"], ["arbitrum", "USDC"], ["arbitrum", "USDT"]]) {
+    const net = ob.CHAIN_SPECS[chain].networks.mainnet;
+    const noOptIn = HV2.validateProductionGate({ chain, network: "mainnet", asset }, {});
+    assert.equal(noOptIn.code, "PRODUCTION_OPT_IN_REQUIRED", `${chain}/${asset}`);
+    const r = HV2.validateProductionGate({ chain, network: "mainnet", asset }, { allowProduction: true });
+    assert.equal(r.ok, true, `${chain}/${asset}: ${r.why}`);
+    assert.equal(r.pinnedContract, asset === "ETH" ? net.pinnedContract : net.pinnedErc20Contract);
+    // the Ethereum mainnet contract is not Base's or Arbitrum's: a rogue contract is refused by the chain's own pin
+    const rogue = HV2.validateProductionGate({ chain, network: "mainnet", asset, contract: "0x3333333333333333333333333333333333333333" }, { allowProduction: true });
+    assert.equal(rogue.code, "CONTRACT_MISMATCH");
+  }
+  assert.equal(HV2.validateProductionGate({ chain: "base", network: "mainnet", asset: "USDT" }, { allowProduction: true }).code, "UNSUPPORTED_ASSET");
+  // the L2 test networks have no pinned contract in this build: refused, never mapped to another network's
+  for (const chain of ["base", "arbitrum"]) assert.equal(HV2.validateProductionGate({ chain, network: "sepolia", asset: "ETH" }, {}).code, "UNPINNED_CONTRACT");
+  assert.equal(HV2.validateProductionGate({ chain: "optimism", network: "mainnet", asset: "ETH" }, { allowProduction: true }).code, "UNSUPPORTED_CHAIN");
+});
+
+test("v0.8.0 L2: a taker's Base bundle must name Base's chain id (8453), never Ethereum's or another L2's", () => {
+  const makerPub = N.getPublicKey(N.generateSecretKey());
+  const takerPub = N.getPublicKey(N.generateSecretKey());
+  const order = { d: ORDER_D, side: "sell-noid", chain: "base", network: "mainnet", asset: "USDC", noid_micro: "10000000", quote_units: "2500000", maker_noid: ALICE_NOID_PAYOUT, maker_quote_addr: ETH_ALICE_PAYOUT };
+  const net = ob.CHAIN_SPECS.base.networks.mainnet;
+  // the EVM bundle shape is the same on every EVM chain: build it as Ethereum's, then name the chain id under test
+  const valid = buildBundleFor({ ...order, chain: "eth" }, {
+    hCreate: 1010,
+    fillNoidMicro: "10000000",
+    lockedQuoteUnits: "2500000",
+    bobNoid: BOB_NOID_ADDR,
+    bobCounterAddr: ETH_BOB_SWAP.address,
+    pinnedContract: net.pinnedErc20Contract,
+    tokenAddress: net.assets.USDC.tokenAddress,
+  }).obj;
+  const answer = (chainId) => {
+    const swap = HV2.newSwapId();
+    const bob = new HV2.HandoverV2({ maker: false, allowProduction: true, order: { ...order, pubkey: makerPub }, ourKey: takerPub, own: { bobNoid: BOB_NOID_ADDR }, hcLeadMax: 50, minTakePowBits: 16, swapId: swap });
+    bob.fact("nothing_funded", true, NOW);
+    bob.start(NOW);
+    bob.receive({
+      from: makerPub,
+      content: HV2.serializeMessageV2({ swap, taker: takerPub, seq: 1, type: "accept", body: { locked_quote_units: order.quote_units, valid_until_ts: NOW + 120, maker_noid: order.maker_noid, maker_counter_addr: order.maker_quote_addr } }),
+      at: NOW + 1,
+    });
+    const wOut = bob.helperResult("wallet_setup_bob", { bob_counter_addr: ETH_BOB_SWAP.address }, NOW + 2);
+    const sAct = wOut.actions.find((a) => a.action === "sign_message");
+    bob.helperResult("sign_message", { purpose: "addresses", signature: signEthEip191(sAct.args.text, ETH_BOB_SWAP.priv) }, NOW + 3);
+    const clone = JSON.parse(JSON.stringify(valid));
+    clone.params.eth.chain_id = chainId;
+    const text = JSON.stringify(clone);
+    return bob.receive({ from: makerPub, content: HV2.serializeMessageV2({ swap, taker: takerPub, seq: 2, type: "bundle", body: { bundle: text, digest: sha256Hex(text) } }), at: NOW + 4 });
+  };
+  const ok = answer(8453);
+  assert.equal((ok.send || []).some((m) => m.type === "refused"), false, JSON.stringify(ok.send));
+  for (const id of [1, 11155111, 84532, 42161]) assert.equal(answer(id).send[0].type, "refused", `chain id ${id} on Base`);
+});

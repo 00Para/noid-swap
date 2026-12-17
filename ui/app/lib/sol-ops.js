@@ -191,6 +191,18 @@ const ENV_PASSPHRASE_RE = /\bSWAP_PASSPHRASE\s*=\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^
 const PROGRAM_DATA_RE = /Program data:\s*\S+/gi;
 const KEYPAIR_ARRAY_RE = /\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]/g;
 const HEX_SECRET_RE = /\b(?:0x)?[0-9a-fA-F]{64,}\b/g;
+const LOCAL_OS_PATH_SEG =
+  "(?:Application Support|No1d Swap|Program Files \\(x86\\)|Program Files|[^\\s\"'<>:),;\\\\/]+(?: (?=[^\\s\"'<>:),;\\\\/]+[\\\\/])[^\\s\"'<>:),;\\\\/]+)*)";
+const LOCAL_OS_PATH_BODY = `${LOCAL_OS_PATH_SEG}(?:[\\\\/]${LOCAL_OS_PATH_SEG})*[\\\\/]?`;
+const LOCAL_OS_PATH_RE = new RegExp(
+  `(?:\\/(?:Users|home|tmp|var|private|opt|etc|Applications|Library|Volumes)\\/${LOCAL_OS_PATH_BODY}|(?<![A-Za-z0-9_])[A-Za-z]:[\\\\/]${LOCAL_OS_PATH_BODY}|\\\\\\\\[A-Za-z0-9._-]+\\\\${LOCAL_OS_PATH_BODY})`,
+  "g"
+);
+
+function scrubOsPaths(text) {
+  if (typeof text !== "string" || !text) return typeof text === "string" ? text : String(text ?? "");
+  return text.replace(LOCAL_OS_PATH_RE, "[redacted-path]");
+}
 
 /**
  * Strip `https://user:pass@host` credentials, non-root URL paths, query secrets (`?api-key=`,
@@ -259,6 +271,7 @@ function scrubUrlCreds(text, opts = {}) {
   out = out.replace(PROGRAM_DATA_RE, "Program data: <redacted>");
   out = out.replace(LABELED_SECRET_KV_RE, '$1"<redacted>"');
   out = out.replace(KEYPAIR_ARRAY_RE, "[<redacted-key-bytes>]");
+  out = scrubOsPaths(out);
 
   const allow = opts.allowHex instanceof Set ? opts.allowHex : null;
   out = out.replace(HEX_SECRET_RE, (match) => {
@@ -1292,6 +1305,19 @@ function readSolSwapPublic(filePath, opts = {}) {
   return redacted;
 }
 
+const SOL_SWAP_CACHE_MAX = MAX_SOL_SWAPS * 2;
+const solSwapParseCaches = new WeakMap();
+
+function getSolSwapParseCache(fsMod) {
+  if (!fsMod || (typeof fsMod !== "object" && typeof fsMod !== "function")) return null;
+  let m = solSwapParseCaches.get(fsMod);
+  if (!m) {
+    m = new Map();
+    solSwapParseCaches.set(fsMod, m);
+  }
+  return m;
+}
+
 /**
  * Scan `solDir` (non-recursive, skipping symlinks) for `*.sol.json` swap files.
  * @param {string} solDir
@@ -1302,6 +1328,7 @@ function listSolSwaps(solDir, config = {}) {
   const fsMod = (config && config.fs) || fs;
   const realDir = assertPlainDirectory(solDir, "solDir", fsMod);
   const entries = fsMod.readdirSync(realDir).sort();
+  const parseCache = getSolSwapParseCache(fsMod);
   const swaps = [];
   let scanned = 0;
   for (const name of entries) {
@@ -1329,14 +1356,33 @@ function listSolSwaps(solDir, config = {}) {
     if (!realTarget.startsWith(realDir + path.sep) || path.dirname(realTarget) !== realDir) {
       continue;
     }
+    const cacheable = parseCache && Number.isFinite(st.mtimeMs) && Number.isFinite(st.size);
+    const cacheKey = cacheable ? `${st.mtimeMs}|${st.ctimeMs ?? ""}|${st.size}|${st.ino ?? ""}` : null;
+    if (cacheable) {
+      const hit = parseCache.get(realTarget);
+      if (hit && hit.key === cacheKey) {
+        swaps.push(structuredClone(hit.entry));
+        continue;
+      }
+    }
     try {
-      swaps.push(readSolSwapPublic(realTarget, { fs: fsMod }));
+      const summary = readSolSwapPublic(realTarget, { fs: fsMod });
+      if (cacheable) {
+        if (parseCache.size >= SOL_SWAP_CACHE_MAX) parseCache.delete(parseCache.keys().next().value);
+        parseCache.set(realTarget, { key: cacheKey, entry: structuredClone(summary) });
+      }
+      swaps.push(summary);
     } catch (e) {
-      swaps.push({
+      const errEntry = {
         id: name.slice(0, -".sol.json".length),
         file: name,
         error: scrubUrlCreds((e && e.message) || "Unreadable swap file"),
-      });
+      };
+      if (cacheable) {
+        if (parseCache.size >= SOL_SWAP_CACHE_MAX) parseCache.delete(parseCache.keys().next().value);
+        parseCache.set(realTarget, { key: cacheKey, entry: structuredClone(errEntry) });
+      }
+      swaps.push(errEntry);
     }
   }
   swaps.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || String(a.id).localeCompare(String(b.id)));
@@ -5322,6 +5368,7 @@ module.exports = {
   // Containment, sanitization & decimals
   containSolSwapPath,
   scrubUrlCreds,
+  scrubOsPaths,
   stripControlChars,
   readSolSwapPublic,
   readSolBundle,

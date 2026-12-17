@@ -28,7 +28,7 @@ async function newPair(makerRole = "alice", shared = makeShared(), o = {}) {
   const bob = makeConsole("bob", shared, o.bob);
   const maker = makerRole === "alice" ? alice : bob;
   const taker = makerRole === "alice" ? bob : alice;
-  maker.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+  await maker.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
   await until(() => taker.host.offers().length === 1, 3000, "the offer on the board");
   taker.host.takeOffer(taker.host.offers()[0].id);
   return { shared, alice, bob, cs: [alice, bob] };
@@ -104,7 +104,7 @@ test("no value of a message reaches env.local.sh unvalidated: a quote, a newline
   const shared = makeShared();
   const alice = makeConsole("alice", shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     const envPath = path.join(alice.f.run, "env.local.sh");
     const evil = [
       "o1x'; touch /tmp/pwned #",
@@ -143,7 +143,7 @@ test("a message with a shell-quoting address never reaches env.local.sh: the mac
   const alice = makeConsole("alice", shared);
   const raw = rawTaker(alice, shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     await raw.take();
     await drive([alice], () => alice.host.m.phase === "await_addresses", { what: "the accept" });
     raw.send(2, "bob_addresses", { bob_noid: "o1x'; touch pwned #", bob_sender: ADDR.bobEth, sig: "0x" + "11".repeat(65) });
@@ -196,7 +196,7 @@ function rawTaker(alice, shared) {
 async function aliceAtBundleSent(shared) {
   const alice = makeConsole("alice", shared);
   const raw = rawTaker(alice, shared);
-  alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+  await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
   await raw.take();
   await drive([alice], () => alice.host.m.phase === "await_addresses", { what: "the accept" });
   await raw.addresses();
@@ -249,7 +249,7 @@ test("a bob_addresses with a wrong signature is refused before any file is made:
   const alice = makeConsole("alice", shared);
   const raw = rawTaker(alice, shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     await raw.take();
     await drive([alice], () => alice.host.m.phase === "await_addresses", { what: "the accept" });
     await raw.addresses({ sig: "0x" + "22".repeat(65) });
@@ -271,7 +271,7 @@ test("a helper that does not confirm the signature (valid false, a wrong text ha
     const alice = makeConsole("alice", shared, { hooks: { "board-verify.sh": hook } });
     const raw = rawTaker(alice, shared);
     try {
-      alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+      await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
       await raw.take();
       await drive([alice], () => alice.host.m.phase === "await_addresses", { what: "the accept" });
       await raw.addresses();
@@ -325,7 +325,7 @@ test("the bundle file is written ONCE: a second, different bundle never overwrit
   const shared = makeShared();
   const bob = makeConsole("bob", shared, { noHost: false });
   try {
-    bob.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await bob.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     bob.host.writeBundleFile("{\"a\":1}");
     bob.host.writeBundleFile("{\"a\":1}"); // the same text again is fine (a restart)
     assert.throws(() => bob.host.writeBundleFile("{\"a\":2}"), BoardStop);
@@ -426,7 +426,7 @@ test("a restart of the maker while its offer is open: the offer and its key are 
   let alice = makeConsole("alice", shared);
   const bob = makeConsole("bob", shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     const pubkey = alice.host.hs.offer.pubkey;
     alice = restart(alice, shared); // at once: the first publish did not get through
     assert.equal(alice.host.hs.offer.pubkey, pubkey, "the same offer key");
@@ -556,19 +556,19 @@ test("one open offer or take per app; an offer outside the policy is not made; a
   const shared = makeShared();
   const a = makeConsole("alice", shared);
   try {
-    assert.throws(() => a.host.postOffer({ noid_micro: "4999999", wei: OFFER_WEI }), /not acceptable/, "below the minimum");
-    assert.throws(() => a.host.postOffer({ noid_micro: "20000001", wei: OFFER_WEI }), /not acceptable/, "over the cap");
-    assert.throws(() => a.host.postOffer({ noid_micro: OFFER_NOID, wei: "20000000000000000" }), /not acceptable/, "over the cap in wei");
+    await assert.rejects(() => a.host.postOffer({ noid_micro: "4999999", wei: OFFER_WEI }), /not acceptable/, "below the minimum");
+    await assert.rejects(() => a.host.postOffer({ noid_micro: "20000001", wei: OFFER_WEI }), /not acceptable/, "over the cap");
+    await assert.rejects(() => a.host.postOffer({ noid_micro: OFFER_NOID, wei: "20000000000000000" }), /not acceptable/, "over the cap in wei");
     assert.equal(a.host.hs, null, "nothing was posted by a refused call");
-    a.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
-    assert.throws(() => a.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI }), /already carries a swap/);
+    await a.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await assert.rejects(() => a.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI }), /already carries a swap/);
     assert.throws(() => a.host.takeOffer("aa".repeat(32)), /already carries a swap/);
   } finally {
     cleanup(a);
   }
   const pub = makeConsole("alice", shared, { invite: false });
   try {
-    assert.throws(() => pub.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI }), /private until the outside review/);
+    await assert.rejects(() => pub.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI }), /private until the outside review/);
   } finally {
     cleanup(pub);
   }
@@ -578,7 +578,7 @@ test("one open offer or take per app; an offer outside the policy is not made; a
     const { BoardHost } = require("../lib/board/host");
     const h = new BoardHost({ actions: used.runner, autopilot: used.ap, role: "alice", settings: used.settings, deps: { now: () => used.clock.ms, WebSocket: shared.net.WebSocket, fetchInfo: shared.net.fetchInfo } });
     h.start();
-    assert.throws(() => h.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI }), /already has an env.local.sh|already has settings/);
+    await assert.rejects(() => h.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI }), /already has an env.local.sh|already has settings/);
     h.stop();
   } finally {
     cleanup(used);
@@ -590,7 +590,7 @@ test("a take without the invite proof is declined on a private board; an offer i
   const alice = makeConsole("alice", shared);
   const raw = rawTaker(alice, shared);
   try {
-    alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     await raw.send(1, "take", { offer: raw.offer.id });
     await new Promise((r) => setTimeout(r, 80));
     for (let i = 0; i < 5; i++) alice.pass();
@@ -604,7 +604,7 @@ test("a take without the invite proof is declined on a private board; an offer i
   const bob = makeConsole("bob", shared);
   const alice2 = makeConsole("alice", shared);
   try {
-    alice2.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+    await alice2.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
     await until(() => bob.host.offers().length >= 1, 3000, "the offer");
     assert.equal(alice2.host.offers().length, 0, "an Alice does not see sell-noid offers to take: she takes buy-noid offers");
   } finally {

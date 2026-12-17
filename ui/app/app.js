@@ -235,7 +235,39 @@
     const action = section("Next step (engine)", "panel-action", actionBody);
 
     // Gates: the few the console can read from public state.
-    const gateRow = (st, name, sentence, numbers) => el("li", { class: `gate gate-${st}` }, dot(st === "pass" ? "ok" : st === "closing" ? "warn" : st === "unknown" ? "attn" : "dim"), el("b", { text: name }), el("span", { class: "muted", text: " — " + sentence }), numbers ? el("span", { class: "mono small", text: " " + numbers }) : null);
+    const gateRow = (st, name, sentence, numbers) => el("li", { class: `gate gate-${st}` }, dot(st === "pass" ? "ok" : st === "closing" ? "warn" : st === "unknown" ? "attn" : st === "fail" ? "danger" : "dim"), el("b", { text: name }), el("span", { class: "muted", text: " — " + sentence }), numbers ? el("span", { class: "mono small", text: " " + numbers }) : null);
+    const i5GateRow = () => {
+      const raw = s?.i5 ?? en?.i5 ?? t?.i5 ?? null;
+      const mapSt = (v) => {
+        const k = String(v).trim().toLowerCase();
+        if (k === "pass" || k === "ok" || k === "clear") return "pass";
+        if (k === "closing" || k === "warn" || k === "warning") return "closing";
+        if (k === "passed") return "passed";
+        if (k === "fail" || k === "failed" || k === "blocked" || k === "straddles" || k === "error") return "fail";
+        return "unknown";
+      };
+      let st = "unknown";
+      let detail = null;
+      let boundary = null;
+      if (raw === true) st = "pass";
+      else if (raw === false) st = "fail";
+      else if (typeof raw === "string") st = mapSt(raw);
+      else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        if (typeof raw.state === "string") st = mapSt(raw.state);
+        else if (typeof raw.status === "string") st = mapSt(raw.status);
+        else if (typeof raw.ok === "boolean") st = raw.ok ? "pass" : "fail";
+        if (typeof raw.detail === "string" && raw.detail.trim()) detail = raw.detail.trim();
+        else if (typeof raw.reason === "string" && raw.reason.trim()) detail = raw.reason.trim();
+        else if (typeof raw.message === "string" && raw.message.trim()) detail = raw.message.trim();
+        const b = raw.boundary !== undefined ? raw.boundary : raw.activation_height;
+        if (typeof b === "number" && Number.isFinite(b)) boundary = b;
+      }
+      const parts = [];
+      if (typeof t.h_create === "number") parts.push(`window ${n(t.h_create)} … ${n(t.deadline_height)}`);
+      if (typeof boundary === "number") parts.push(`boundary ${n(boundary)}`);
+      if (detail) parts.push(detail);
+      return gateRow(st, "Activation (I5)", "No swap may straddle an authorization upgrade boundary.", parts.join(" · "));
+    };
     const gates = section(
       "Safety gates (as far as public state shows)",
       "",
@@ -246,7 +278,7 @@
         gateRow(typeof tm.blocks_to_lock_by !== "number" ? "unknown" : tm.blocks_to_lock_by < 0 ? "passed" : tm.blocks_to_lock_by < 60 ? "closing" : "pass", "Lock-by", "Bob must lock before this height to have time to claim.", typeof t.lock_by_height === "number" ? `${n(t.lock_by_height)} (${typeof tm.blocks_to_lock_by === "number" ? (tm.blocks_to_lock_by >= 0 ? n(tm.blocks_to_lock_by) + " blocks left" : "passed") : "?"})` : ""),
         gateRow(typeof tm.seconds_to_reveal_cutoff !== "number" ? "unknown" : tm.t_reveal_relevant === false ? "passed" : tm.seconds_to_reveal_cutoff <= 0 ? "passed" : tm.seconds_to_reveal_cutoff < 1800 ? "closing" : "pass", "Reveal cutoff (I2)", "Alice must reveal at least 30 min before Bob's refund opens, so her ETH claim is final first.", typeof tm.reveal_cutoff === "number" ? `${hms(tm.reveal_cutoff)} (${tm.t_reveal_relevant === false ? "lock closed" : tm.seconds_to_reveal_cutoff > 0 ? dur(tm.seconds_to_reveal_cutoff) + " left" : "passed"})` : ""),
         gateRow(typeof t.max_fee_micronoid === "number" && typeof nd.fee_estimate_1_1 === "number" ? (t.max_fee_micronoid >= 3 * nd.fee_estimate_1_1 ? "pass" : "closing") : "unknown", "Fee cap (T5)", "The contract's call fee limit must cover three times today's fee estimate.", typeof nd.fee_estimate_1_1 === "number" ? `max_fee ${n(t.max_fee_micronoid)} vs 3 × ${n(nd.fee_estimate_1_1)}` : ""),
-        gateRow(typeof t.h_create === "number" && typeof t.deadline_height === "number" ? (t.h_create >= 279388 && !(t.h_create <= 279370 && t.deadline_height + 242 >= 279370) ? "pass" : "passed") : "unknown", "Activation (I5)", "No swap may straddle height 279,370.", typeof t.h_create === "number" ? `window ${n(t.h_create)} … ${n(t.deadline_height)}` : "")
+        i5GateRow()
       )
     );
 

@@ -107,7 +107,14 @@ test("the terminal form and the board keep the test table: no production there; 
 test("program settings: defaults carry the two mainnet endpoints; an old settings.json without eth.production loads with them; the board stays off mainnet", () => {
   const d = ps.defaults();
   assert.equal(d.eth.production.rpc, "https://ethereum-rpc.publicnode.com");
-  assert.equal(d.eth.production.rpc2, "https://rpc.mevblocker.io");
+  assert.equal(d.eth.production.rpc2, "https://mainnet.gateway.tenderly.co");
+  // legacy rpc.mevblocker.io default auto-migrates to mainnet.gateway.tenderly.co without touching custom RPCs
+  const legacy = structuredClone(d);
+  legacy.eth.production = { rpc: "https://ethereum-rpc.publicnode.com", rpc2: "https://rpc.mevblocker.io" };
+  assert.equal(ps.parseValid(JSON.stringify(legacy)).eth.production.rpc2, "https://mainnet.gateway.tenderly.co");
+  const custom = structuredClone(d);
+  custom.eth.production = { rpc: "https://my-eth.example", rpc2: "https://rpc.mevblocker.io" };
+  assert.equal(ps.parseValid(JSON.stringify(custom)).eth.production.rpc2, "https://rpc.mevblocker.io");
   const old = ps.defaults();
   delete old.eth.production;
   const dir = tmp();

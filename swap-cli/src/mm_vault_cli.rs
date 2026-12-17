@@ -357,6 +357,16 @@ pub struct VaultStatusReport {
     pub pending_payout_micronoid: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconciled_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_payout_recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_payout_micronoid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_pending_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_pending_kind: Option<String>,
     pub history_len: usize,
     pub warnings: Vec<String>,
 }
@@ -374,6 +384,34 @@ pub struct FundHtlcRequest {
     pub dry_run: bool,
     pub preflight_opts: PreflightOptions,
     pub lock_timeout: Duration,
+}
+
+/// Default poll interval while waiting for `tip` to reach `call_height - 1` after a period-reset pre-prove.
+pub const DEFAULT_PERIOD_RESET_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default maximum bounded wait after a period-reset pre-prove before aborting cleanly without persisting `pending_tx`.
+pub const DEFAULT_PERIOD_RESET_MAX_WAIT: Duration = Duration::from_secs(120);
+
+/// Configuration for live RPC period-reset pre-proving (`call_height = tip + 3` + bounded tip wait).
+///
+/// On Parano1d, `period_budget_wallet` commits `State1_new = call_height + period_blocks` whenever
+/// `call_height >= next_boundary_height`, so a period-resetting call is valid ONLY at exact block
+/// `call_height`. Because GKR proving takes ~18-25s (~1 block on live Parano1d), live RPC callers
+/// pre-prove for `tip + 3`, observe the chain still below `call_height - 1` after proving, and wait
+/// for `tip` to tick to `tip + 2` (`call_height - 1`) before persisting and submitting at T+0.5s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodResetPreproveConfig {
+    pub poll_interval: Duration,
+    pub max_wait: Duration,
+}
+
+impl Default for PeriodResetPreproveConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: DEFAULT_PERIOD_RESET_POLL_INTERVAL,
+            max_wait: DEFAULT_PERIOD_RESET_MAX_WAIT,
+        }
+    }
 }
 
 /// Result of `fund_htlc_from_vault`.
@@ -892,6 +930,33 @@ fn validate_rpc_tip(tip: u64, last_noid_tip: u64, warnings: &mut Vec<String>) ->
     Ok(())
 }
 
+/// Refuse resubmitting stored `pending_tx` bytes when the consensus owner-authorization version
+/// at `next_block` (`tip + 1`) differs from the version active at `pending.call_height`.
+pub fn check_pending_retry_auth_version(
+    pending: &PendingVaultSend,
+    next_block: u64,
+) -> Res<()> {
+    check_pending_retry_auth_version_with(pending, next_block, params::auth_version_at)
+}
+
+/// Testable variant of [`check_pending_retry_auth_version`] accepting a custom height-to-version
+/// mapping so tests can verify stale-version retry refusal across arbitrary future boundaries.
+pub fn check_pending_retry_auth_version_with(
+    pending: &PendingVaultSend,
+    next_block: u64,
+    version_at: impl Fn(u64) -> noid_tx::OwnerAuthorizationVersion,
+) -> Res<()> {
+    let built_v = version_at(pending.call_height);
+    let next_v = version_at(next_block);
+    if next_v != built_v {
+        return Err(format!(
+            "pending {:?} tx {} cannot be retried across owner-authorization version change: built at call_height={} ({built_v:?}), but next block {next_block} requires {next_v:?}; wait for finality and run `mm-vault sync`",
+            pending.kind, pending.txid, pending.call_height
+        ));
+    }
+    Ok(())
+}
+
 /// Parsed and verified HTLC target extracted from an `alice.bundle.json` (ETH, SOL, or BTC).
 struct VerifiedAliceBundle {
     opening: ObjectOpening,
@@ -903,6 +968,32 @@ struct VerifiedAliceBundle {
 fn load_and_verify_alice_bundle(
     path: &Path,
     allow_unchecked_bundle: bool,
+) -> Res<VerifiedAliceBundle> {
+    load_and_verify_alice_bundle_with_boundaries(
+        path,
+        allow_unchecked_bundle,
+        params::AUTH_BOUNDARIES,
+    )
+}
+
+/// Public verification hook for `mm-vault fund-htlc` Alice bundle checking against an explicit
+/// owner-authorization boundary list (`(I5)` creation gate).
+pub fn verify_alice_bundle_for_vault_with_boundaries(
+    path: &Path,
+    allow_unchecked_bundle: bool,
+    boundaries: &[u64],
+) -> Res<()> {
+    load_and_verify_alice_bundle_with_boundaries(path, allow_unchecked_bundle, boundaries)
+        .map(|_| ())
+}
+
+/// Testable helper verifying an Alice HTLC bundle for `mm-vault fund-htlc` and enforcing
+/// `(I5)` creation gating against `boundaries` so the vault never funds a new swap spanning
+/// a scheduled owner-authorization version boundary.
+fn load_and_verify_alice_bundle_with_boundaries(
+    path: &Path,
+    allow_unchecked_bundle: bool,
+    boundaries: &[u64],
 ) -> Res<VerifiedAliceBundle> {
     let raw = read_regular_file_bounded(path, MAX_BUNDLE_FILE_BYTES)?;
     let text = std::str::from_utf8(&raw)
@@ -919,6 +1010,16 @@ fn load_and_verify_alice_bundle(
         public
             .check()
             .map_err(|e| format!("{}: invalid ETH alice bundle: {e}", path.display()))?;
+        public
+            .params
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(
+                public.params.h_create,
+                public.params.deadline_height,
+                boundaries,
+            )
+            .map_err(|e| format!("{}: ETH alice bundle refused by (I5) gate: {e}", path.display()))?;
         let opening = public
             .opening()
             .map_err(|e| format!("{}: invalid ETH opening: {e}", path.display()))?;
@@ -934,6 +1035,11 @@ fn load_and_verify_alice_bundle(
         public
             .validate()
             .map_err(|e| format!("{}: invalid BTC alice bundle: {e}", path.display()))?;
+        public
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(public.h_create, public.deadline_height, boundaries)
+            .map_err(|e| format!("{}: BTC alice bundle refused by (I5) gate: {e}", path.display()))?;
         let opening = public
             .opening()
             .map_err(|e| format!("{}: invalid BTC opening: {e}", path.display()))?;
@@ -951,6 +1057,12 @@ fn load_and_verify_alice_bundle(
         public
             .verify_terms()
             .map_err(|e| format!("{}: invalid SOL alice bundle: {e}", path.display()))?;
+        public
+            .sol
+            .profile
+            .gates()
+            .check_i5_create_with_boundaries(public.h_create, public.deadline_height, boundaries)
+            .map_err(|e| format!("{}: SOL alice bundle refused by (I5) gate: {e}", path.display()))?;
         let opening = public
             .opening()
             .map_err(|e| format!("{}: invalid SOL opening: {e}", path.display()))?;
@@ -1507,6 +1619,11 @@ pub fn sync_vault_checked(
     let tip2 = run_preflight_and_f5(rpc, rpc2, preflight_opts, tip, "sync", &mut warnings)?;
 
     let mut reconciled_action: Option<String> = None;
+    let mut confirmed_txid: Option<String> = None;
+    let mut confirmed_payout_recipient: Option<String> = None;
+    let mut confirmed_payout_micronoid: Option<u64> = None;
+    let mut cleared_pending_txid: Option<String> = None;
+    let mut cleared_pending_kind: Option<String> = None;
     let pending_before = state.pending_tx.clone();
 
     if let Some(mut pending) = state.pending_tx.clone() {
@@ -1714,7 +1831,12 @@ pub fn sync_vault_checked(
                                 state.accounting.spent_in_period_micronoid = spent_in_period;
                                 state.accounting.vault_balance_micronoid =
                                     succ_inst.amount_micronoid;
+                                confirmed_txid = Some(pending.txid.clone());
+                                confirmed_payout_recipient = Some(pending.payout_recipient.clone());
+                                confirmed_payout_micronoid = Some(pending.payout_micronoid);
                                 state.pending_tx = None;
+                                state.last_cleared_pending_txid = None;
+                                state.last_cleared_pending_kind = None;
                                 reconciled_action = Some("confirmed_fund_htlc".to_string());
                             } else {
                                 let first_sighting = pending.observed_inclusion_height.is_none();
@@ -1779,11 +1901,16 @@ pub fn sync_vault_checked(
                             "reorg detected before 18-block finality: original vault UTXO reappeared; reset observed_confirmed_tip and retained pending_tx".to_string(),
                         );
                     }
-                    if tip >= final_after_expiry {
+                    let eff_tip = tip2.map_or(tip, |t2| tip.min(t2));
+                    if eff_tip >= final_after_expiry {
+                        cleared_pending_txid = Some(pending.txid.clone());
+                        cleared_pending_kind = Some("fund_htlc".to_string());
+                        state.last_cleared_pending_txid = Some(pending.txid.clone());
+                        state.last_cleared_pending_kind = Some("fund_htlc".to_string());
                         state.pending_tx = None;
                         reconciled_action = Some("cleared_expired_pending_tx".to_string());
                         warnings.push(format!(
-                            "pending fund_htlc {} expired and reached finality (tip {tip} >= {final_after_expiry}) with original UTXO still unspent; cleared stale pending_tx",
+                            "pending fund_htlc {} expired and reached finality (effective tip {eff_tip} >= {final_after_expiry}) with original UTXO still unspent; cleared stale pending_tx",
                             pending.txid
                         ));
                     } else {
@@ -1875,6 +2002,8 @@ pub fn sync_vault_checked(
                                 successor_opening_hex: None,
                             })?;
                             state.pending_tx = None;
+                            state.last_cleared_pending_txid = None;
+                            state.last_cleared_pending_kind = None;
 
                             // H-1: Inspect any remaining UTXOs at `current_root_address` without deadlocking on dust or pagination truncation.
                             let remaining_res = query_verified_object_instances(
@@ -1982,11 +2111,16 @@ pub fn sync_vault_checked(
                             "reorg detected before 18-block finality: vault UTXO reappeared during recovery; reset observed_confirmed_tip".to_string(),
                         );
                     }
-                    if tip >= final_after_expiry {
+                    let eff_tip = tip2.map_or(tip, |t2| tip.min(t2));
+                    if eff_tip >= final_after_expiry {
+                        cleared_pending_txid = Some(pending.txid.clone());
+                        cleared_pending_kind = Some("recover".to_string());
+                        state.last_cleared_pending_txid = Some(pending.txid.clone());
+                        state.last_cleared_pending_kind = Some("recover".to_string());
                         state.pending_tx = None;
                         reconciled_action = Some("cleared_expired_pending_tx".to_string());
                         warnings.push(format!(
-                            "pending recover {} expired and reached finality (tip {tip} >= {final_after_expiry}) with original UTXO still unspent; cleared stale pending_tx",
+                            "pending recover {} expired and reached finality (effective tip {eff_tip} >= {final_after_expiry}) with original UTXO still unspent; cleared stale pending_tx",
                             pending.txid
                         ));
                     } else {
@@ -1997,6 +2131,10 @@ pub fn sync_vault_checked(
             }
         }
     } else if !state.closed {
+        let has_recover_in_history = state
+            .history
+            .iter()
+            .any(|r| r.kind == VaultTxKind::Recover);
         // H-1: If `state.current_slot` is None (first sync before balance is observed), seed `tracked_slot`
         // from `.vault-fund.json`'s `output_slot` so a dust flood on `initial_root_address` cannot brick first sync!
         let mut tracked_current_slot = state.current_slot.and_then(|s| u32::try_from(s).ok());
@@ -2028,26 +2166,53 @@ pub fn sync_vault_checked(
                     "current vault UTXO",
                 )?;
             }
-            let changed = state.current_slot != Some(u64::from(inst.slot_index))
-                || state.current_creation_id != Some(inst.creation_id)
-                || state.current_balance_micronoid != inst.amount_micronoid;
-            state.current_slot = Some(u64::from(inst.slot_index));
-            state.current_creation_id = Some(inst.creation_id);
-            state.current_balance_micronoid = inst.amount_micronoid;
-            state.accounting.vault_balance_micronoid = inst.amount_micronoid;
-            if changed {
-                reconciled_action = Some("synced_live_balance".to_string());
+            if has_recover_in_history && inst.amount_micronoid <= MIN_CLOSE_FEE {
+                if let (Some(second), Some(prev_slot)) = (
+                    rpc2,
+                    state.current_slot.and_then(|s| u32::try_from(s).ok()),
+                ) {
+                    if prev_slot != inst.slot_index {
+                        cross_check_object_slot_f5(
+                            second,
+                            &state.current_opening_hex,
+                            prev_slot,
+                            None,
+                            "missing vault UTXO",
+                        )?;
+                    }
+                }
+                warnings.push(format!(
+                    "post-recovery vault root {} has only unspendable dust remaining ({} μNOID <= MIN_CLOSE_FEE {MIN_CLOSE_FEE}); closing vault",
+                    state.current_root_address, inst.amount_micronoid
+                ));
+                state.current_slot = None;
+                state.current_creation_id = None;
+                state.current_balance_micronoid = 0;
+                state.accounting.vault_balance_micronoid = 0;
+                state.closed = true;
+                reconciled_action = Some("closed_post_recover_dust_only".to_string());
+            } else {
+                let changed = state.current_slot != Some(u64::from(inst.slot_index))
+                    || state.current_creation_id != Some(inst.creation_id)
+                    || state.current_balance_micronoid != inst.amount_micronoid;
+                state.current_slot = Some(u64::from(inst.slot_index));
+                state.current_creation_id = Some(inst.creation_id);
+                state.current_balance_micronoid = inst.amount_micronoid;
+                state.accounting.vault_balance_micronoid = inst.amount_micronoid;
+                if changed {
+                    reconciled_action = Some("synced_live_balance".to_string());
+                }
+                // Archive any `.vault-fund.json` record once live funding is observed on chain (M1).
+                if write && state.current_balance_micronoid > 0 {
+                    let init_bytes = state
+                        .initial_opening()?
+                        .to_bytes()
+                        .map_err(|e| format!("serialize initial opening: {e}"))?;
+                    let vault_digest = sha256(&init_bytes);
+                    let _ = try_archive_vault_fund_record(vault_path, &vault_digest)?;
+                }
             }
-            // Archive any `.vault-fund.json` record once live funding is observed on chain (M1).
-            if write && state.current_balance_micronoid > 0 {
-                let init_bytes = state
-                    .initial_opening()?
-                    .to_bytes()
-                    .map_err(|e| format!("serialize initial opening: {e}"))?;
-                let vault_digest = sha256(&init_bytes);
-                let _ = try_archive_vault_fund_record(vault_path, &vault_digest)?;
-            }
-        } else if state.current_balance_micronoid > 0 {
+        } else if state.current_balance_micronoid > 0 || has_recover_in_history {
             if let (Some(second), Some(slot)) = (
                 rpc2,
                 state.current_slot.and_then(|s| u32::try_from(s).ok()),
@@ -2068,7 +2233,12 @@ pub fn sync_vault_checked(
             state.current_creation_id = None;
             state.current_balance_micronoid = 0;
             state.accounting.vault_balance_micronoid = 0;
-            reconciled_action = Some("balance_cleared_unspent_missing".to_string());
+            if has_recover_in_history {
+                state.closed = true;
+                reconciled_action = Some("closed_post_recover_no_utxo".to_string());
+            } else {
+                reconciled_action = Some("balance_cleared_unspent_missing".to_string());
+            }
         }
     }
 
@@ -2107,6 +2277,11 @@ pub fn sync_vault_checked(
         true,
         write,
         reconciled_action,
+        confirmed_txid,
+        confirmed_payout_recipient,
+        confirmed_payout_micronoid,
+        cleared_pending_txid,
+        cleared_pending_kind,
         warnings,
     )
 }
@@ -2115,9 +2290,23 @@ pub fn sync_vault_checked(
 pub fn offline_vault_status(vault_path: &Path) -> Res<VaultStatusReport> {
     let state = MmVaultState::load(vault_path)?;
     let tip = state.accounting.last_noid_tip;
-    build_status_report(&state, vault_path, tip, false, false, None, Vec::new())
+    build_status_report(
+        &state,
+        vault_path,
+        tip,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_status_report(
     state: &MmVaultState,
     vault_path: &Path,
@@ -2125,6 +2314,11 @@ fn build_status_report(
     synced_live: bool,
     persisted: bool,
     reconciled_action: Option<String>,
+    confirmed_txid: Option<String>,
+    confirmed_payout_recipient: Option<String>,
+    confirmed_payout_micronoid: Option<u64>,
+    cleared_pending_txid: Option<String>,
+    cleared_pending_kind: Option<String>,
     mut warnings: Vec<String>,
 ) -> Res<VaultStatusReport> {
     let mm_params = state.params.validate()?;
@@ -2149,6 +2343,15 @@ fn build_status_report(
     if let Some(w) = state.boundary_straddle_warning(tip) {
         warnings.push(w);
     }
+
+    let (cleared_pending_txid, cleared_pending_kind) = match (cleared_pending_txid, cleared_pending_kind) {
+        (Some(txid), Some(kind)) => (Some(txid), Some(kind)),
+        _ if state.pending_tx.is_none() && state.last_cleared_pending_txid.is_some() => (
+            state.last_cleared_pending_txid.clone(),
+            state.last_cleared_pending_kind.clone(),
+        ),
+        _ => (None, None),
+    };
 
     Ok(VaultStatusReport {
         ok: true,
@@ -2191,6 +2394,11 @@ fn build_status_report(
             .map(|p| p.payout_recipient.clone()),
         pending_payout_micronoid: state.pending_tx.as_ref().map(|p| p.payout_micronoid),
         reconciled_action,
+        confirmed_txid,
+        confirmed_payout_recipient,
+        confirmed_payout_micronoid,
+        cleared_pending_txid,
+        cleared_pending_kind,
         history_len: state.history.len(),
         warnings,
     })
@@ -2236,7 +2444,7 @@ pub fn fund_htlc_from_vault_checked(
     nodes: &[(&str, &dyn IntentSubmitter)],
 ) -> Res<FundHtlcReport> {
     let mut persisted = false;
-    fund_htlc_core(req, spending_key, rpc, rpc2, nodes, &mut persisted)
+    fund_htlc_core(req, spending_key, rpc, rpc2, nodes, None, &mut persisted)
 }
 
 /// Like [`fund_htlc_from_vault_checked`], but a failure says whether `pending_tx` had already been persisted (N-3).
@@ -2247,8 +2455,21 @@ pub fn fund_htlc_from_vault_classified(
     rpc2: Option<&dyn JsonRpc>,
     nodes: &[(&str, &dyn IntentSubmitter)],
 ) -> Result<FundHtlcReport, FundHtlcFailure> {
+    fund_htlc_from_vault_classified_with_preprove(req, spending_key, rpc, rpc2, nodes, None)
+}
+
+/// Like [`fund_htlc_from_vault_classified`], with optional live-RPC period-reset pre-proving
+/// (`call_height = tip + 2` + bounded wait for `tip -> tip + 1` before persisting and submitting).
+pub fn fund_htlc_from_vault_classified_with_preprove(
+    req: &FundHtlcRequest,
+    spending_key: Option<&WalletKey>,
+    rpc: &dyn JsonRpc,
+    rpc2: Option<&dyn JsonRpc>,
+    nodes: &[(&str, &dyn IntentSubmitter)],
+    preprove: Option<PeriodResetPreproveConfig>,
+) -> Result<FundHtlcReport, FundHtlcFailure> {
     let mut persisted = false;
-    fund_htlc_core(req, spending_key, rpc, rpc2, nodes, &mut persisted)
+    fund_htlc_core(req, spending_key, rpc, rpc2, nodes, preprove, &mut persisted)
         .map_err(|message| FundHtlcFailure { message, persisted_pending: persisted })
 }
 
@@ -2258,6 +2479,7 @@ fn fund_htlc_core(
     rpc: &dyn JsonRpc,
     rpc2: Option<&dyn JsonRpc>,
     nodes: &[(&str, &dyn IntentSubmitter)],
+    preprove: Option<PeriodResetPreproveConfig>,
     persisted: &mut bool,
 ) -> Res<FundHtlcReport> {
     if !req.dry_run && nodes.is_empty() {
@@ -2370,6 +2592,7 @@ fn fund_htlc_core(
             check_second_node_f5(rpc, second, &req.preflight_opts, tip)?;
         }
         let next_block = tip.saturating_add(1);
+        check_pending_retry_auth_version(pending, next_block)?;
         let eff_last = pending.effective_last_valid_height(&state);
         if next_block >= mm_params.recover_at {
             return Err(format!(
@@ -2528,10 +2751,55 @@ fn fund_htlc_core(
 
     // 6. Read height & epoch anchor and enforce active window [start_height, recover_at), T6 rotation guard (H-6),
     //    F5 second-node consensus (C-8), and HTLC deadline/lock_by (H4).
-    let (tip, call_height, epoch_anchor) = read_height_and_anchor(&reads)?;
+    let (tip, next_block, epoch_anchor) = read_height_and_anchor(&reads)?;
     validate_rpc_tip(tip, state.accounting.last_noid_tip, &mut warnings)?;
+
+    // Live-RPC period-reset pre-prove: when `tip + 1 >= next_boundary_height` (period reset commits
+    // `State1_new = call_height + period_blocks`, valid ONLY at exact `call_height`), pre-prove for
+    // `call_height = tip + 3`, confirm the chain is still below `call_height - 1` post-prove, and wait
+    // for `tip` to tick to `tip + 2` so the tx enters the mempool at T+0.5s of block `call_height`.
+    let period_reset_preprove = if !req.dry_run { preprove } else { None }
+        .filter(|_| next_block >= state.accounting.next_boundary_height);
+    let call_height = if period_reset_preprove.is_some() {
+        let preprove_height = tip
+            .checked_add(3)
+            .ok_or_else(|| "pre-prove call_height overflows u64".to_string())?;
+        if preprove_height >= MAX_VALID_NOID_TIP {
+            return Err(format!(
+                "pre-prove call_height {preprove_height} is out of range (>= {MAX_VALID_NOID_TIP}); refusing to prevent height saturation"
+            ));
+        }
+        let anchor_h = params::epoch_anchor_height_for_child(preprove_height);
+        if anchor_h > tip {
+            return Err(format!(
+                "period-reset pre-prove: epoch anchor for call_height={preprove_height} requires block {anchor_h} which is not mined yet (current tip={tip}); wait for epoch boundary block before proving"
+            ));
+        }
+        let next_anchor_h = params::epoch_anchor_height_for_child(next_block);
+        if anchor_h != next_anchor_h {
+            return Err(format!(
+                "period-reset pre-prove: epoch anchor height {anchor_h} for call_height={preprove_height} differs from current next-block anchor height {next_anchor_h} (tip={tip}); wait for epoch boundary block before proving"
+            ));
+        }
+        if params::auth_version_at(next_block) != params::auth_version_at(preprove_height) {
+            return Err(format!(
+                "period-reset pre-prove: owner-authorization version changes between next block {next_block} and pre-prove call_height={preprove_height}; wait for boundary activation before proving"
+            ));
+        }
+        preprove_height
+    } else {
+        next_block
+    };
+    let effective_submit_tip = call_height.saturating_sub(1);
+
     if let Some(second) = rpc2 {
         let tip2 = check_second_node_f5(rpc, second, &req.preflight_opts, tip)?;
+        if period_reset_preprove.is_some() && tip2.saturating_add(1) > call_height {
+            return Err(format!(
+                "F5 second node next block ({}) is already past period-reset pre-prove call_height ({call_height}); retry once primary catches up",
+                tip2.saturating_add(1)
+            ));
+        }
         if tip2 > verified_bundle.lock_by_height {
             return Err(format!(
                 "F5 second node tip ({tip2}) exceeds HTLC lock_by_height ({}): refusing late HTLC funding",
@@ -2564,17 +2832,25 @@ fn fund_htlc_core(
             verified_bundle.opening.deadline
         ));
     }
-    if tip > verified_bundle.lock_by_height {
+    if tip > verified_bundle.lock_by_height || effective_submit_tip > verified_bundle.lock_by_height {
         return Err(format!(
-            "HTLC lock_by_height {} has passed (tip={tip} > lock_by_height): refusing late HTLC funding",
+            "HTLC lock_by_height {} has passed (tip={tip}, submit_tip={effective_submit_tip} > lock_by_height): refusing late HTLC funding",
             verified_bundle.lock_by_height
         ));
     }
-    // H-6: T6 epoch-rotation guard before starting a multi-second GKR proof.
+    // H-6: T6 epoch-rotation guard & H-guard before starting a multi-second GKR proof.
     let until_rotation = params::blocks_until_rotation(call_height);
     if until_rotation <= params::ROTATION_GUARD_BLOCKS {
         return Err(format!(
             "T6 epoch rotation guard: only {until_rotation} block(s) remaining in current 144-block epoch at call_height={call_height} (requires > {}); wait for epoch rotation before proving",
+            params::ROTATION_GUARD_BLOCKS
+        ));
+    }
+    if let params::RotationGuard::WaitForBoundary { blocks } =
+        params::auth_boundary_guard(call_height)
+    {
+        return Err(format!(
+            "H-guard: owner-authorization version boundary activates in {blocks} block(s) at call_height={call_height} (requires > {}); wait for boundary activation before proving",
             params::ROTATION_GUARD_BLOCKS
         ));
     }
@@ -2745,10 +3021,117 @@ fn fund_htlc_core(
 
     // H1 + H-6: Re-read tip AFTER proving and BEFORE persisting pending_tx so a block tick during proving
     // never persists a dead pending_tx OR funds an HTLC past `lock_by_height` / `deadline`!
-    let post_prove_tip = reads
-        .tip()
-        .map_err(|e| format!("post-prove paranoid_blockCount: {e}"))?;
-    validate_rpc_tip(post_prove_tip, tip.max(state.accounting.last_noid_tip), &mut warnings)?;
+    // When live period-reset pre-prove (`call_height = tip + 3`) is active, confirm we observe the
+    // chain still below `call_height - 1` and wait cleanly in a bounded loop until `tip` ticks to
+    // `call_height - 1` so the tx enters the mempool at the very start of `call_height`.
+    let post_prove_tip = if let Some(cfg) = period_reset_preprove {
+        let wait_start = std::time::Instant::now();
+        let poll = if cfg.poll_interval.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            cfg.poll_interval
+        };
+        let mut highest_seen_tip = tip.max(state.accounting.last_noid_tip);
+        let mut observed_pre_boundary = false;
+        loop {
+            let candidate_tip = reads
+                .tip()
+                .map_err(|e| format!("post-prove paranoid_blockCount: {e}"))?;
+            validate_rpc_tip(candidate_tip, highest_seen_tip, &mut warnings)?;
+            highest_seen_tip = highest_seen_tip.max(candidate_tip);
+
+            let candidate_next = candidate_tip.saturating_add(1);
+            if candidate_next == call_height {
+                if !observed_pre_boundary {
+                    return Err(format!(
+                        "chain already reached period-reset boundary during proving (post-prove tip={candidate_tip}, next block={candidate_next} == call_height={call_height}): boundary age unknown, aborted before persisting pending_tx"
+                    ));
+                }
+                let post_anchor = reads
+                    .epoch_anchor()
+                    .map_err(|e| format!("post-prove paranoid_getEpochAnchor: {e}"))?;
+                if post_anchor != epoch_anchor {
+                    return Err(format!(
+                        "epoch anchor changed during period-reset pre-prove wait (post-prove tip={candidate_tip}, call_height={call_height}): aborted before persisting dead pending_tx"
+                    ));
+                }
+                if let Some(second) = rpc2 {
+                    let tip2 = check_second_node_f5(rpc, second, &req.preflight_opts, candidate_tip)
+                        .map_err(|e| format!("post-wait {e}: aborted before persisting pending_tx"))?;
+                    if tip2.saturating_add(1) > call_height {
+                        return Err(format!(
+                            "post-wait F5 second node next block ({}) is already past period-reset pre-prove call_height ({call_height}): aborted before persisting pending_tx",
+                            tip2.saturating_add(1)
+                        ));
+                    }
+                    if tip2 > verified_bundle.lock_by_height {
+                        return Err(format!(
+                            "post-wait F5 second node tip ({tip2}) exceeds HTLC lock_by_height ({}): aborted before persisting pending_tx",
+                            verified_bundle.lock_by_height
+                        ));
+                    }
+                    if tip2.saturating_add(1) >= verified_bundle.opening.deadline {
+                        return Err(format!(
+                            "post-wait F5 second node next block ({}) >= HTLC deadline ({}): aborted before persisting pending_tx",
+                            tip2.saturating_add(1),
+                            verified_bundle.opening.deadline
+                        ));
+                    }
+                }
+                warnings.push(format!(
+                    "period-reset pre-prove: proved for call_height={call_height} (from tip {tip}) and synced fresh boundary at tip {candidate_tip} before submit"
+                ));
+                break candidate_tip;
+            }
+            if candidate_next > call_height {
+                return Err(format!(
+                    "chain advanced past period-reset pre-prove target during proving (post-prove tip={candidate_tip}, next block={candidate_next} > call_height={call_height}): aborted before persisting dead pending_tx"
+                ));
+            }
+            observed_pre_boundary = true;
+            let elapsed = wait_start.elapsed();
+            if elapsed >= cfg.max_wait {
+                return Err(format!(
+                    "period-reset pre-prove timed out after {}s waiting for tip {tip} to advance to {} (call_height={call_height}): aborted before persisting pending_tx",
+                    elapsed.as_secs(),
+                    call_height.saturating_sub(1),
+                ));
+            }
+            let remaining = cfg.max_wait.saturating_sub(elapsed);
+            std::thread::sleep(poll.min(remaining));
+        }
+    } else {
+        let post_tip = reads
+            .tip()
+            .map_err(|e| format!("post-prove paranoid_blockCount: {e}"))?;
+        validate_rpc_tip(post_tip, tip.max(state.accounting.last_noid_tip), &mut warnings)?;
+        if let Some(second) = rpc2 {
+            let tip2 = check_second_node_f5(rpc, second, &req.preflight_opts, post_tip)
+                .map_err(|e| format!("post-prove {e}: aborted before persisting pending_tx"))?;
+            let eff_last = pending.effective_last_valid_height(&state);
+            if tip2.saturating_add(1) > eff_last || tip2.saturating_add(1) >= mm_params.recover_at {
+                return Err(format!(
+                    "post-prove F5 second node advanced during proving (tip2={tip2}, next block={} > effective_last_valid_height={eff_last} or >= recover_at={}): aborted before persisting dead pending_tx",
+                    tip2.saturating_add(1),
+                    mm_params.recover_at
+                ));
+            }
+            if tip2 > verified_bundle.lock_by_height {
+                return Err(format!(
+                    "post-prove F5 second node tip ({tip2}) exceeds HTLC lock_by_height ({}): aborted before persisting pending_tx",
+                    verified_bundle.lock_by_height
+                ));
+            }
+            if tip2.saturating_add(1) >= verified_bundle.opening.deadline {
+                return Err(format!(
+                    "post-prove F5 second node next block ({}) >= HTLC deadline ({}): aborted before persisting pending_tx",
+                    tip2.saturating_add(1),
+                    verified_bundle.opening.deadline
+                ));
+            }
+        }
+        post_tip
+    };
     let eff_last = pending.effective_last_valid_height(&state);
     if post_prove_tip.saturating_add(1) > eff_last
         || post_prove_tip.saturating_add(1) >= mm_params.recover_at
@@ -2803,6 +3186,8 @@ fn fund_htlc_core(
         state.accounting.vault_balance_micronoid = live.amount_micronoid;
         state.accounting.last_noid_tip = state.accounting.last_noid_tip.max(latest_tip);
         state.pending_tx = Some(pending.clone());
+        state.last_cleared_pending_txid = None;
+        state.last_cleared_pending_kind = None;
         if let Some(w) = state.save_with_warning(&req.vault_path)? {
             warnings.push(w);
         }
@@ -2945,8 +3330,9 @@ pub fn recover_vault_checked(
                 mm_params.recover_at
             ));
         }
-        // H1: exact next-block window check (`tip + 1 > effective_last_valid_height`).
+        // H1: exact next-block window check (`tip + 1 > effective_last_valid_height`) + auth-version check.
         let next_block = tip.saturating_add(1);
+        check_pending_retry_auth_version(pending, next_block)?;
         let eff_last = pending.effective_last_valid_height(&state);
         if next_block > eff_last {
             return Err(format!(
@@ -3004,6 +3390,14 @@ pub fn recover_vault_checked(
     if until_rotation <= params::ROTATION_GUARD_BLOCKS {
         return Err(format!(
             "T6 epoch rotation guard: only {until_rotation} block(s) remaining in current 144-block epoch at call_height={call_height} (requires > {}); wait for epoch rotation before proving recovery",
+            params::ROTATION_GUARD_BLOCKS
+        ));
+    }
+    if let params::RotationGuard::WaitForBoundary { blocks } =
+        params::auth_boundary_guard(call_height)
+    {
+        return Err(format!(
+            "H-guard: owner-authorization version boundary activates in {blocks} block(s) at call_height={call_height} (requires > {}); wait for boundary activation before proving recovery",
             params::ROTATION_GUARD_BLOCKS
         ));
     }
@@ -3158,6 +3552,8 @@ pub fn recover_vault_checked(
         state.accounting.vault_balance_micronoid = live.amount_micronoid;
         state.accounting.last_noid_tip = state.accounting.last_noid_tip.max(latest_tip);
         state.pending_tx = Some(pending.clone());
+        state.last_cleared_pending_txid = None;
+        state.last_cleared_pending_kind = None;
         if let Some(w) = state.save_with_warning(&req.vault_path)? {
             warnings.push(w);
         }
@@ -3330,8 +3726,30 @@ fn parse_lock_timeout(flags: &HashMap<String, Vec<String>>) -> Res<Duration> {
 fn read_passphrase(flags: &HashMap<String, Vec<String>>) -> Res<Passphrase> {
     let p_env = opt_flag(flags, "passphrase-env");
     let p_file = opt_flag(flags, "passphrase-file");
-    if p_env.is_some() && p_file.is_some() {
-        return Err("give at most one of --passphrase-env or --passphrase-file".to_string());
+    let p_stdin = flags.contains_key("passphrase-stdin");
+    if [p_env.is_some(), p_file.is_some(), p_stdin].iter().filter(|b| **b).count() > 1 {
+        return Err("give at most one of --passphrase-env, --passphrase-file or --passphrase-stdin".to_string());
+    }
+    // [v0.8.0 E7] The in-app maker pipes the vault passphrase on stdin: never argv, never the environment.
+    if p_stdin {
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            return Err("--passphrase-stdin reads a pipe only; stdin is a terminal".to_string());
+        }
+        let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(128));
+        std::io::stdin()
+            .take(MAX_PASSPHRASE_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("--passphrase-stdin: {e}"))?;
+        if buf.len() > MAX_PASSPHRASE_FILE_BYTES {
+            return Err(format!("--passphrase-stdin: more than {MAX_PASSPHRASE_FILE_BYTES} bytes; refusing"));
+        }
+        let text = std::str::from_utf8(&buf).map_err(|_| "--passphrase-stdin: not valid UTF-8".to_string())?;
+        let first = text.split_once('\n').map_or(text, |(a, _)| a).trim_end_matches('\r');
+        if first.is_empty() {
+            return Err("--passphrase-stdin: empty passphrase".to_string());
+        }
+        return Ok(Passphrase::new(first));
     }
     if let Some(path_str) = p_file {
         let buf = read_secret_file_0600(Path::new(path_str), MAX_PASSPHRASE_FILE_BYTES)?;
@@ -3459,6 +3877,7 @@ struct OpenedRpcSources {
     primary: Box<dyn JsonRpc>,
     secondary: Option<Box<dyn JsonRpc>>,
     submitters: Vec<(String, Box<dyn IntentSubmitter>)>,
+    is_live_rpc: bool,
 }
 
 fn open_json_rpc(net: &NetOpts, url: &str) -> Res<Box<dyn JsonRpc>> {
@@ -3553,14 +3972,23 @@ fn open_rpc_source(
     };
 
     let mut submitters: Vec<(String, Box<dyn IntentSubmitter>)> = Vec::new();
-    if let Some(extra) = flags.get("submit-rpc") {
-        for url in extra {
-            let rpc = open_json_rpc(net, url)?;
+    let mut seen_submit_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_submit_url = |url: &str| -> Res<()> {
+        let rpc = open_json_rpc(net, url)?;
+        let key = normalize_endpoint(url)
+            .map(|e| e.origin)
+            .unwrap_or_else(|| url.trim().to_ascii_lowercase());
+        if seen_submit_keys.insert(key) {
             submitters.push((redact_url(url), Box::new(RpcSubmitter(rpc))));
         }
+        Ok(())
+    };
+    if let Some(extra) = flags.get("submit-rpc") {
+        for extra_url in extra {
+            push_submit_url(extra_url)?;
+        }
     } else if let Some(url) = noid_rpc {
-        let rpc = open_json_rpc(net, url)?;
-        submitters.push((redact_url(url), Box::new(RpcSubmitter(rpc))));
+        push_submit_url(url)?;
     } else if let Some(path) = noid_fixture {
         let rpc = FixtureRpc::from_file(Path::new(path))
             .map_err(|e| format!("--noid-fixture: {e}"))?;
@@ -3570,6 +3998,7 @@ fn open_rpc_source(
         primary,
         secondary,
         submitters,
+        is_live_rpc: noid_rpc.is_some(),
     })
 }
 
@@ -3677,6 +4106,7 @@ fn cmd_fund(args: &[String]) -> Res<()> {
         ],
         &["submit-rpc"],
         &[
+            "passphrase-stdin",
             "single-node-ok",
             "require-dual-node",
             "allow-zero-peers",
@@ -3913,9 +4343,12 @@ fn cmd_fund_htlc(args: &[String]) -> Res<()> {
             "transport",
             "curl-path",
             "rpc-timeout",
+            "reservation-ledger",
+            "reservation",
         ],
         &["submit-rpc"],
         &[
+            "passphrase-stdin",
             "single-node-ok",
             "require-dual-node",
             "allow-hot-htlc-refund",
@@ -3958,6 +4391,42 @@ fn cmd_fund_htlc(args: &[String]) -> Res<()> {
             );
         }
 
+        // [v0.8.0 E3 / I2, I3, I9] The maker reservation re-check, right before NOID leaves the vault. Remote Parano1d mode (any non-loopback
+        // --noid-rpc) requires a reservation; a reservation needs the exact amount so it can be held against what was reserved.
+        if !retry_pending {
+            let remote = crate::maker::remote::remote_mode(&[opt_flag(&flags, "noid-rpc"), opt_flag(&flags, "noid-rpc-2")]);
+            match (opt_flag(&flags, "reservation-ledger"), opt_flag(&flags, "reservation")) {
+                (Some(lpath), Some(id)) => {
+                    let amount = amount_override.ok_or_else(|| {
+                        "--reservation needs --amount-micronoid so the amount is checked against the reservation".to_string()
+                    })?;
+                    let now = crate::parano1d_ext::system_now_unix();
+                    crate::maker::ledger::with_locked(
+                        Path::new(lpath),
+                        parse_lock_timeout(&flags)?,
+                        None,
+                        false,
+                        |l| {
+                            let r = l.recheck(id, Some(amount), None, remote, now)?;
+                            if r.side != crate::maker::pricing::QuoteSide::SellNoid {
+                                return Err(format!("reservation {id} is not a sell-noid reservation"));
+                            }
+                            Ok(())
+                        },
+                    )
+                    .map_err(|e| format!("reservation re-check refused fund-htlc: {e}"))?;
+                }
+                (None, None) if remote => {
+                    return Err(
+                        "remote Parano1d mode: fund-htlc needs --reservation-ledger FILE --reservation ID (a maker reservation) before NOID leaves the vault"
+                            .to_string(),
+                    );
+                }
+                (None, None) => {}
+                _ => return Err("give --reservation-ledger and --reservation together".to_string()),
+            }
+        }
+
         let spending_key = match opt_flag(&flags, "spending-wallet") {
             Some(wpath) => {
                 let pass = read_passphrase(&flags)?;
@@ -3998,12 +4467,13 @@ fn cmd_fund_htlc(args: &[String]) -> Res<()> {
             lock_timeout: parse_lock_timeout(&flags)?,
         };
 
-        let mut report = match fund_htlc_from_vault_classified(
+        let mut report = match fund_htlc_from_vault_classified_with_preprove(
             &req,
             spending_key.as_ref(),
             sources.primary.as_ref(),
             sources.secondary.as_deref(),
             &refs,
+            sources.is_live_rpc.then(PeriodResetPreproveConfig::default),
         ) {
             Ok(r) => r,
             // N-3: with `--json-refusals` a failure that happened strictly BEFORE `pending_tx` was persisted (nothing changed,
@@ -4060,6 +4530,7 @@ fn cmd_recover(args: &[String]) -> Res<()> {
         ],
         &["submit-rpc"],
         &[
+            "passphrase-stdin",
             "single-node-ok",
             "require-dual-node",
             "allow-zero-peers",
@@ -4131,4 +4602,684 @@ fn cmd_recover(args: &[String]) -> Res<()> {
         Ok(())
     })();
     res.map_err(|e| scrub_sensitive_urls(&e, &url_refs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watch::{RpcError, ScriptedRpc};
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+
+    #[derive(Clone, Default)]
+    struct MiniNode {
+        tip: u64,
+        /// opening_hex -> (slot_index, value, creation_id)
+        slots: HashMap<String, (u32, u64, u64)>,
+        /// txid -> (height, block_hash)
+        txs: HashMap<String, (u64, String)>,
+    }
+
+    fn mini_rpc(
+        state: Arc<Mutex<MiniNode>>,
+    ) -> ScriptedRpc<impl Fn(&str, &Value) -> Result<Value, RpcError>> {
+        ScriptedRpc(move |method: &str, params: &Value| {
+            let st = state.lock().unwrap();
+            let now = system_now_unix();
+            match method {
+                "paranoid_blockCount" => Ok(json!(st.tip)),
+                "paranoid_getPeerCount" => Ok(json!(4)),
+                "paranoid_getNodeStatus" => Ok(json!({
+                    "synced": true,
+                    "sync_stage": "synced",
+                    "testnet": false,
+                    "mining": false,
+                    "mining_ready": false,
+                    "isolated_mining": false,
+                    "p2p_healthy": true,
+                    "p2p_connected_peers": 4,
+                    "p2p_dispatchable_peers": 4,
+                })),
+                "paranoid_getChainInfo" => Ok(json!({
+                    "height": st.tip,
+                    "best_hash": format!("{:064x}", st.tip),
+                    "active_slot_count": 100_000,
+                    "log_slots": 24,
+                })),
+                "paranoid_getContractProtocol" => Ok(json!({
+                    "tip_height": st.tip,
+                    "activation_height": 100_000,
+                    "active_at_next_block": true,
+                    "runtime_available": true,
+                    "next_block_time_seconds": 30,
+                    "abi_version": 3,
+                    "instructions": 16,
+                    "persistent_registers": 2,
+                    "classes": [{
+                        "class": "standard",
+                        "pages": 8,
+                        "live_inputs": 64,
+                        "contract_calls": 4
+                    }],
+                })),
+                "paranoid_getBlockHeader" => {
+                    let h = params.as_array().and_then(|a| a.first()).and_then(Value::as_u64).unwrap_or(st.tip);
+                    Ok(json!({
+                        "height": h,
+                        "timestamp": now,
+                        "hash": format!("{:064x}", h),
+                    }))
+                }
+                "paranoid_getBlockHash" => {
+                    let h = params.as_array().and_then(|a| a.first()).and_then(Value::as_u64).unwrap_or(st.tip);
+                    Ok(json!(format!("{:064x}", h)))
+                }
+                "paranoid_getObjectStatus" => {
+                    let opening = params.as_array().and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
+                    let req_slot = params.as_array().and_then(|a| a.get(1)).and_then(Value::as_u64).unwrap_or(0) as u32;
+                    if let Some(&(slot, value, cid)) = st.slots.get(opening) {
+                        if slot == req_slot {
+                            return Ok(json!({
+                                "matches_opening": true,
+                                "tip_height": st.tip,
+                                "slot": {
+                                    "slot_index": slot,
+                                    "value": value,
+                                    "creation_id": cid,
+                                    "empty": false,
+                                }
+                            }));
+                        }
+                    }
+                    Ok(json!({ "matches_opening": false, "tip_height": st.tip, "slot": null }))
+                }
+                "paranoid_getObjectInstances" => {
+                    let opening = params.as_array().and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
+                    let instances = match st.slots.get(opening) {
+                        Some(&(slot, value, cid)) => vec![json!({
+                            "slot_index": slot,
+                            "creation_id": cid,
+                            "value": value,
+                        })],
+                        None => vec![],
+                    };
+                    Ok(json!({ "tip_height": st.tip, "instances": instances }))
+                }
+                "paranoid_getTx" => {
+                    let txid = params.as_array().and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
+                    match st.txs.get(&txid.to_ascii_lowercase()) {
+                        Some((h, bh)) => Ok(json!({
+                            "tx_hash": txid.to_ascii_lowercase(),
+                            "height": h,
+                            "block_hash": bh,
+                        })),
+                        None => Ok(Value::Null),
+                    }
+                }
+                "paranoid_estimateFeeDetailed" => {
+                    let n_in = params.get(0).and_then(Value::as_u64).unwrap_or(1);
+                    let n_out = params.get(1).and_then(Value::as_u64).unwrap_or(1);
+                    let fee = if n_in == 1 && n_out == 2 { 12_000u64 } else { 5_800u64 };
+                    Ok(json!({
+                        "fee_micronoid": fee,
+                        "n_inputs": n_in,
+                        "n_outputs": n_out,
+                        "breakdown": { "required_total": fee, "relay_floor": fee },
+                    }))
+                }
+                "paranoid_getMempoolStats" => Ok(json!({
+                    "size": 0,
+                    "capacity": 4096,
+                    "fee_floor": 5_800,
+                })),
+                other => Err(RpcError::Transport(format!("unexpected RPC method {other}"))),
+            }
+        })
+    }
+
+    #[test]
+    fn cleared_pending_fields_emitted_only_on_cleared_expired_pending_tx() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("vault.mm-vault.json");
+        let spend_key = WalletKey::from_secret(crate::secret::Secret::from_bytes([0x11u8; 32]));
+        let recov_key = WalletKey::from_secret(crate::secret::Secret::from_bytes([0x22u8; 32]));
+        let htlc_dest = WalletKey::from_secret(crate::secret::Secret::from_bytes([0x33u8; 32])).address();
+
+        let start_height = 300_000u64;
+        let period_blocks = 1_000u64;
+        let recover_at = start_height + 5_000;
+        let cfg = MmVaultConfig {
+            spending_key_hex: spend_key.address().to_bech32(),
+            recovery_key_hex: recov_key.address().to_bech32(),
+            payout_recipient_hex: None,
+            start_height,
+            period_blocks,
+            budget_micronoid: 50_000_000,
+            max_payout_micronoid: 20_000_000,
+            max_fee_micronoid: SAFE_OCCUPANCY_MAX_FEE_MICRONOID,
+            min_retained_micronoid: 1_000_000,
+            recover_at,
+            expected_claim_fee_micronoid: SAFE_OCCUPANCY_MAX_FEE_MICRONOID,
+        };
+        let mut st = MmVaultState::new("unit-vault".to_string(), cfg).unwrap();
+        let init_opening = st.current_opening().unwrap();
+        let init_bal = 100_000_000u64;
+        let init_slot = 10u32;
+        let init_cid = 100u64;
+        st.current_slot = Some(u64::from(init_slot));
+        st.current_creation_id = Some(init_cid);
+        st.current_balance_micronoid = init_bal;
+        st.accounting.vault_balance_micronoid = init_bal;
+        st.accounting.last_noid_tip = start_height + 5;
+
+        // 1. Prove a continuing fund_htlc spend and attach it as pending_tx.
+        let call_h = start_height + 6;
+        let anchor_h = params::epoch_anchor_height_for_child(call_h);
+        let payout = 10_000_000u64;
+        let fee = 12_000u64;
+        let succ_slot = 20u32;
+        let payout_slot = 21u32;
+        let epoch_anchor = [0x42u8; 32];
+        let input = TxInput {
+            slot_index: init_slot,
+            creation_id: init_cid,
+            amount: init_bal,
+        };
+        let mut spend_secret = spend_key.spend_secret();
+        let proven = prove_continuing_spend(
+            &init_opening,
+            input,
+            succ_slot,
+            payout_slot,
+            htlc_dest,
+            payout,
+            fee,
+            epoch_anchor,
+            call_h,
+            &mut *spend_secret,
+            0,
+        )
+        .unwrap();
+        drop(spend_secret);
+        let intent_bytes = encode_intent(&init_opening, &proven.page, &proven.bundle).unwrap();
+        let txid1 = hex::encode(
+            noid_tx::hash_paged_spend(std::slice::from_ref(&proven.page))
+                .unwrap()
+                .0,
+        );
+        let succ_bytes = proven.successor.to_bytes().unwrap();
+        let succ_hex = hex::encode(&succ_bytes);
+        let succ_root = proven.successor.root().to_bech32();
+
+        st.pending_tx = Some(PendingVaultSend {
+            txid: txid1.clone(),
+            kind: VaultTxKind::FundHtlc,
+            intent_hex: hex::encode(&intent_bytes),
+            epoch_anchor: hex::encode(epoch_anchor),
+            call_height: call_h,
+            anchor_height: anchor_h,
+            input_slot: Some(init_slot),
+            input_creation_id: Some(init_cid),
+            input_amount_micronoid: Some(init_bal),
+            payout_recipient: htlc_dest.to_bech32(),
+            payout_micronoid: payout,
+            fee_micronoid: fee,
+            expected_successor_opening_hex: Some(succ_hex),
+            expected_successor_root: Some(succ_root),
+            expected_successor_slot: Some(succ_slot),
+            observed_confirmed_tip: None,
+            observed_inclusion_height: None,
+            observed_block_hash: None,
+            observed_successor_creation_id: None,
+        });
+        let eff_final = st.pending_tx.as_ref().unwrap().effective_final_after_tip(&st);
+        st.save_new(&vault_path).unwrap();
+
+        let node = Arc::new(Mutex::new(MiniNode {
+            tip: eff_final - 1,
+            slots: HashMap::from([(
+                st.current_opening_hex.clone(),
+                (init_slot, init_bal, init_cid),
+            )]),
+            txs: HashMap::new(),
+        }));
+        let rpc = mini_rpc(Arc::clone(&node));
+
+        // 1a. pending_in_flight -> cleared_pending_* MUST be None and omitted from JSON.
+        let rep_in_flight = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+        assert_eq!(rep_in_flight.reconciled_action.as_deref(), Some("pending_in_flight"));
+        assert_eq!(rep_in_flight.cleared_pending_txid, None);
+        assert_eq!(rep_in_flight.cleared_pending_kind, None);
+        let json_in_flight = serde_json::to_value(&rep_in_flight).unwrap();
+        assert!(json_in_flight.get("cleared_pending_txid").is_none());
+        assert!(json_in_flight.get("cleared_pending_kind").is_none());
+
+        // 1b. cleared_expired_pending_tx (FundHtlc) -> cleared_pending_* MUST be populated!
+        node.lock().unwrap().tip = eff_final;
+        let rep_cleared = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            rep_cleared.reconciled_action.as_deref(),
+            Some("cleared_expired_pending_tx")
+        );
+        assert_eq!(rep_cleared.cleared_pending_txid.as_deref(), Some(txid1.as_str()));
+        assert_eq!(rep_cleared.cleared_pending_kind.as_deref(), Some("fund_htlc"));
+        let json_cleared = serde_json::to_value(&rep_cleared).unwrap();
+        assert_eq!(json_cleared["cleared_pending_txid"], txid1);
+        assert_eq!(json_cleared["cleared_pending_kind"], "fund_htlc");
+
+        // 2. confirmed_fund_htlc -> cleared_pending_* MUST be None!
+        let mut st2 = MmVaultState::load(&vault_path).unwrap();
+        let call2 = eff_final + 1;
+        let anchor2 = params::epoch_anchor_height_for_child(call2);
+        let epoch_anchor2 = [0x43u8; 32];
+        let mut spend_secret2 = spend_key.spend_secret();
+        let proven2 = prove_continuing_spend(
+            &init_opening,
+            input,
+            succ_slot,
+            payout_slot,
+            htlc_dest,
+            payout,
+            fee,
+            epoch_anchor2,
+            call2,
+            &mut *spend_secret2,
+            0,
+        )
+        .unwrap();
+        drop(spend_secret2);
+        let intent2_bytes = encode_intent(&init_opening, &proven2.page, &proven2.bundle).unwrap();
+        let txid2 = hex::encode(
+            noid_tx::hash_paged_spend(std::slice::from_ref(&proven2.page))
+                .unwrap()
+                .0,
+        );
+        let succ2_hex = hex::encode(proven2.successor.to_bytes().unwrap());
+        let succ2_root = proven2.successor.root().to_bech32();
+        let succ2_bal = init_bal - payout - fee;
+        st2.pending_tx = Some(PendingVaultSend {
+            txid: txid2.clone(),
+            kind: VaultTxKind::FundHtlc,
+            intent_hex: hex::encode(&intent2_bytes),
+            epoch_anchor: hex::encode(epoch_anchor2),
+            call_height: call2,
+            anchor_height: anchor2,
+            input_slot: Some(init_slot),
+            input_creation_id: Some(init_cid),
+            input_amount_micronoid: Some(init_bal),
+            payout_recipient: htlc_dest.to_bech32(),
+            payout_micronoid: payout,
+            fee_micronoid: fee,
+            expected_successor_opening_hex: Some(succ2_hex.clone()),
+            expected_successor_root: Some(succ2_root),
+            expected_successor_slot: Some(succ_slot),
+            observed_confirmed_tip: None,
+            observed_inclusion_height: None,
+            observed_block_hash: None,
+            observed_successor_creation_id: None,
+        });
+        st2.save(&vault_path).unwrap();
+        {
+            let mut ns = node.lock().unwrap();
+            ns.tip = call2 + params::NOID_FINALITY_DEPTH;
+            ns.slots.remove(&st2.current_opening_hex);
+            ns.slots.insert(succ2_hex, (succ_slot, succ2_bal, 200));
+            ns.txs.insert(txid2.clone(), (call2, format!("{:064x}", call2)));
+        }
+        let rep_conf = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+        assert_eq!(rep_conf.reconciled_action.as_deref(), Some("confirmed_fund_htlc"));
+        assert_eq!(rep_conf.confirmed_txid.as_deref(), Some(txid2.as_str()));
+        assert_eq!(
+            rep_conf.confirmed_payout_recipient.as_deref(),
+            Some(htlc_dest.to_bech32().as_str())
+        );
+        assert_eq!(rep_conf.confirmed_payout_micronoid, Some(payout));
+        assert_eq!(rep_conf.cleared_pending_txid, None);
+        assert_eq!(rep_conf.cleared_pending_kind, None);
+        let json_conf = serde_json::to_value(&rep_conf).unwrap();
+        assert_eq!(json_conf["confirmed_txid"], txid2);
+        assert_eq!(json_conf["confirmed_payout_recipient"], htlc_dest.to_bech32());
+        assert_eq!(json_conf["confirmed_payout_micronoid"], payout);
+
+        // 3. cleared_expired_pending_tx (Recover) -> cleared_pending_kind == "recover"!
+        let mut st3 = MmVaultState::load(&vault_path).unwrap();
+        let cur_open3 = st3.current_opening().unwrap();
+        let rec_call = recover_at + 1;
+        let rec_anchor = params::epoch_anchor_height_for_child(rec_call);
+        let rec_epoch = [0x44u8; 32];
+        let rec_fee = 5_800u64;
+        let rec_input = TxInput {
+            slot_index: succ_slot,
+            creation_id: 200,
+            amount: succ2_bal,
+        };
+        let mut rec_secret = recov_key.spend_secret();
+        let rec_proven = prove_recovery_close(
+            &cur_open3,
+            rec_input,
+            30u32,
+            rec_fee,
+            rec_epoch,
+            rec_call,
+            &mut *rec_secret,
+        )
+        .unwrap();
+        drop(rec_secret);
+        let rec_intent_bytes =
+            encode_intent(&cur_open3, &rec_proven.page, &rec_proven.bundle).unwrap();
+        let rec_txid = hex::encode(
+            noid_tx::hash_paged_spend(std::slice::from_ref(&rec_proven.page))
+                .unwrap()
+                .0,
+        );
+        st3.pending_tx = Some(PendingVaultSend {
+            txid: rec_txid.clone(),
+            kind: VaultTxKind::Recover,
+            intent_hex: hex::encode(&rec_intent_bytes),
+            epoch_anchor: hex::encode(rec_epoch),
+            call_height: rec_call,
+            anchor_height: rec_anchor,
+            input_slot: Some(succ_slot),
+            input_creation_id: Some(200),
+            input_amount_micronoid: Some(succ2_bal),
+            payout_recipient: recov_key.address().to_bech32(),
+            payout_micronoid: rec_proven.swept_amount,
+            fee_micronoid: rec_fee,
+            expected_successor_opening_hex: None,
+            expected_successor_root: None,
+            expected_successor_slot: None,
+            observed_confirmed_tip: None,
+            observed_inclusion_height: None,
+            observed_block_hash: None,
+            observed_successor_creation_id: None,
+        });
+        let rec_eff_final = st3.pending_tx.as_ref().unwrap().effective_final_after_tip(&st3);
+        st3.save(&vault_path).unwrap();
+        node.lock().unwrap().tip = rec_eff_final;
+        let rep_rec_cleared = sync_vault(&vault_path, &rpc, true, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            rep_rec_cleared.reconciled_action.as_deref(),
+            Some("cleared_expired_pending_tx")
+        );
+        assert_eq!(
+            rep_rec_cleared.cleared_pending_txid.as_deref(),
+            Some(rec_txid.as_str())
+        );
+        assert_eq!(
+            rep_rec_cleared.cleared_pending_kind.as_deref(),
+            Some("recover")
+        );
+    }
+
+    #[test]
+    fn open_rpc_source_submit_rpcs_override_primary_and_dedup() {
+        let mut flags: HashMap<String, Vec<String>> = HashMap::new();
+        flags.insert("noid-rpc".into(), vec!["http://127.0.0.1:9601".into()]);
+        flags.insert("noid-rpc-2".into(), vec!["http://127.0.0.1:9602".into()]);
+        flags.insert(
+            "submit-rpc".into(),
+            vec![
+                "http://127.0.0.1:9602".into(),
+                "http://127.0.0.1:9601".into(),
+                "http://127.0.0.1:9602/".into(),
+            ],
+        );
+        let net = NetOpts {
+            allow_plain_http: false,
+            use_curl: false,
+            curl_path: None,
+            timeout: Duration::from_secs(5),
+        };
+        let sources = open_rpc_source(&flags, &net).unwrap();
+        assert!(sources.is_live_rpc);
+        assert_eq!(sources.submitters.len(), 2);
+        assert!(sources.submitters[0].0.contains("9602"));
+        assert!(sources.submitters[1].0.contains("9601"));
+
+        // Explicit single --submit-rpc overrides --noid-rpc cleanly (required by W4-2).
+        flags.insert("submit-rpc".into(), vec!["http://127.0.0.1:9609".into()]);
+        let only_extra = open_rpc_source(&flags, &net).unwrap();
+        assert_eq!(only_extra.submitters.len(), 1);
+        assert!(only_extra.submitters[0].0.contains("9609"));
+    }
+
+    #[test]
+    fn dual_node_expiry_requires_both_nodes_finality_and_cleared_pending_survives_restart() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("dual-expiry.mm-vault.json");
+        let spend_key = WalletKey::from_secret(crate::secret::Secret::from_bytes([0x15u8; 32]));
+        let recov_key = WalletKey::from_secret(crate::secret::Secret::from_bytes([0x25u8; 32]));
+        let htlc_dest = WalletKey::from_secret(crate::secret::Secret::from_bytes([0x35u8; 32])).address();
+
+        let start_height = 300_000u64;
+        let period_blocks = 1_000u64;
+        let recover_at = start_height + 5_000;
+        let cfg = MmVaultConfig {
+            spending_key_hex: spend_key.address().to_bech32(),
+            recovery_key_hex: recov_key.address().to_bech32(),
+            payout_recipient_hex: None,
+            start_height,
+            period_blocks,
+            budget_micronoid: 50_000_000,
+            max_payout_micronoid: 20_000_000,
+            max_fee_micronoid: SAFE_OCCUPANCY_MAX_FEE_MICRONOID,
+            min_retained_micronoid: 1_000_000,
+            recover_at,
+            expected_claim_fee_micronoid: SAFE_OCCUPANCY_MAX_FEE_MICRONOID,
+        };
+        let mut st = MmVaultState::new("dual-expiry-vault".to_string(), cfg).unwrap();
+        let init_opening = st.current_opening().unwrap();
+        let init_bal = 100_000_000u64;
+        let init_slot = 10u32;
+        let init_cid = 100u64;
+        st.current_slot = Some(u64::from(init_slot));
+        st.current_creation_id = Some(init_cid);
+        st.current_balance_micronoid = init_bal;
+        st.accounting.vault_balance_micronoid = init_bal;
+        st.accounting.last_noid_tip = start_height + 5;
+
+        // 1. FundHtlc pending_tx: primary reaches eff_final while secondary is 1 block behind -> MUST NOT clear!
+        let call_h = start_height + 6;
+        let anchor_h = params::epoch_anchor_height_for_child(call_h);
+        let payout = 10_000_000u64;
+        let fee = 12_000u64;
+        let succ_slot = 20u32;
+        let payout_slot = 21u32;
+        let epoch_anchor = [0x51u8; 32];
+        let input = TxInput {
+            slot_index: init_slot,
+            creation_id: init_cid,
+            amount: init_bal,
+        };
+        let mut spend_secret = spend_key.spend_secret();
+        let proven = prove_continuing_spend(
+            &init_opening,
+            input,
+            succ_slot,
+            payout_slot,
+            htlc_dest,
+            payout,
+            fee,
+            epoch_anchor,
+            call_h,
+            &mut *spend_secret,
+            0,
+        )
+        .unwrap();
+        drop(spend_secret);
+        let intent_bytes = encode_intent(&init_opening, &proven.page, &proven.bundle).unwrap();
+        let txid1 = hex::encode(
+            noid_tx::hash_paged_spend(std::slice::from_ref(&proven.page))
+                .unwrap()
+                .0,
+        );
+        st.pending_tx = Some(PendingVaultSend {
+            txid: txid1.clone(),
+            kind: VaultTxKind::FundHtlc,
+            intent_hex: hex::encode(&intent_bytes),
+            epoch_anchor: hex::encode(epoch_anchor),
+            call_height: call_h,
+            anchor_height: anchor_h,
+            input_slot: Some(init_slot),
+            input_creation_id: Some(init_cid),
+            input_amount_micronoid: Some(init_bal),
+            payout_recipient: htlc_dest.to_bech32(),
+            payout_micronoid: payout,
+            fee_micronoid: fee,
+            expected_successor_opening_hex: Some(hex::encode(proven.successor.to_bytes().unwrap())),
+            expected_successor_root: Some(proven.successor.root().to_bech32()),
+            expected_successor_slot: Some(succ_slot),
+            observed_confirmed_tip: None,
+            observed_inclusion_height: None,
+            observed_block_hash: None,
+            observed_successor_creation_id: None,
+        });
+        let eff_final = st.pending_tx.as_ref().unwrap().effective_final_after_tip(&st);
+        st.save_new(&vault_path).unwrap();
+
+        let slots = HashMap::from([(st.current_opening_hex.clone(), (init_slot, init_bal, init_cid))]);
+        let node1 = Arc::new(Mutex::new(MiniNode {
+            tip: eff_final,
+            slots: slots.clone(),
+            txs: HashMap::new(),
+        }));
+        let node2 = Arc::new(Mutex::new(MiniNode {
+            tip: eff_final - 1,
+            slots: slots.clone(),
+            txs: HashMap::new(),
+        }));
+        let rpc1 = mini_rpc(Arc::clone(&node1));
+        let rpc2 = mini_rpc(Arc::clone(&node2));
+        let preflight = PreflightOptions::default();
+
+        // Primary >= eff_final, secondary == eff_final - 1 -> eff_tip = eff_final - 1 -> stays pending_in_flight!
+        let rep_lag = sync_vault_checked(
+            &vault_path,
+            &rpc1,
+            Some(&rpc2),
+            &preflight,
+            true,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(rep_lag.reconciled_action.as_deref(), Some("pending_in_flight"));
+        assert!(rep_lag.busy_pending_tx);
+        assert_eq!(rep_lag.cleared_pending_txid, None);
+        assert_eq!(rep_lag.cleared_pending_kind, None);
+
+        // Secondary catches up to eff_final -> eff_tip == eff_final -> clears pending_tx & persists last_cleared_pending_*!
+        node2.lock().unwrap().tip = eff_final;
+        let rep_cleared = sync_vault_checked(
+            &vault_path,
+            &rpc1,
+            Some(&rpc2),
+            &preflight,
+            true,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(rep_cleared.reconciled_action.as_deref(), Some("cleared_expired_pending_tx"));
+        assert!(!rep_cleared.busy_pending_tx);
+        assert_eq!(rep_cleared.cleared_pending_txid.as_deref(), Some(txid1.as_str()));
+        assert_eq!(rep_cleared.cleared_pending_kind.as_deref(), Some("fund_htlc"));
+
+        // Crash-durable: subsequent sync after restart STILL surfaces cleared_pending_txid while vault stays idle!
+        let reloaded = MmVaultState::load(&vault_path).unwrap();
+        assert_eq!(reloaded.last_cleared_pending_txid.as_deref(), Some(txid1.as_str()));
+        assert_eq!(reloaded.last_cleared_pending_kind.as_deref(), Some("fund_htlc"));
+        let rep_after_restart = sync_vault_checked(
+            &vault_path,
+            &rpc1,
+            Some(&rpc2),
+            &preflight,
+            true,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!rep_after_restart.busy_pending_tx);
+        assert_eq!(rep_after_restart.reconciled_action, None);
+        assert_eq!(rep_after_restart.cleared_pending_txid.as_deref(), Some(txid1.as_str()));
+        assert_eq!(rep_after_restart.cleared_pending_kind.as_deref(), Some("fund_htlc"));
+
+        // 2. Recover pending_tx: primary >= rec_eff_final while secondary == rec_eff_final - 1 -> MUST NOT clear!
+        let mut st_rec = MmVaultState::load(&vault_path).unwrap();
+        let rec_call = recover_at + 1;
+        let rec_anchor = params::epoch_anchor_height_for_child(rec_call);
+        let rec_epoch = [0x52u8; 32];
+        let rec_fee = 5_800u64;
+        let mut rec_secret = recov_key.spend_secret();
+        let rec_proven = prove_recovery_close(
+            &init_opening,
+            input,
+            30u32,
+            rec_fee,
+            rec_epoch,
+            rec_call,
+            &mut *rec_secret,
+        )
+        .unwrap();
+        drop(rec_secret);
+        let rec_intent_bytes =
+            encode_intent(&init_opening, &rec_proven.page, &rec_proven.bundle).unwrap();
+        let rec_txid = hex::encode(
+            noid_tx::hash_paged_spend(std::slice::from_ref(&rec_proven.page))
+                .unwrap()
+                .0,
+        );
+        st_rec.pending_tx = Some(PendingVaultSend {
+            txid: rec_txid.clone(),
+            kind: VaultTxKind::Recover,
+            intent_hex: hex::encode(&rec_intent_bytes),
+            epoch_anchor: hex::encode(rec_epoch),
+            call_height: rec_call,
+            anchor_height: rec_anchor,
+            input_slot: Some(init_slot),
+            input_creation_id: Some(init_cid),
+            input_amount_micronoid: Some(init_bal),
+            payout_recipient: recov_key.address().to_bech32(),
+            payout_micronoid: rec_proven.swept_amount,
+            fee_micronoid: rec_fee,
+            expected_successor_opening_hex: None,
+            expected_successor_root: None,
+            expected_successor_slot: None,
+            observed_confirmed_tip: None,
+            observed_inclusion_height: None,
+            observed_block_hash: None,
+            observed_successor_creation_id: None,
+        });
+        st_rec.last_cleared_pending_txid = None;
+        st_rec.last_cleared_pending_kind = None;
+        let rec_eff_final = st_rec.pending_tx.as_ref().unwrap().effective_final_after_tip(&st_rec);
+        st_rec.save(&vault_path).unwrap();
+
+        node1.lock().unwrap().tip = rec_eff_final;
+        node2.lock().unwrap().tip = rec_eff_final - 1;
+        let rep_rec_lag = sync_vault_checked(
+            &vault_path,
+            &rpc1,
+            Some(&rpc2),
+            &preflight,
+            true,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(rep_rec_lag.reconciled_action.as_deref(), Some("pending_in_flight"));
+        assert!(rep_rec_lag.busy_pending_tx);
+        assert_eq!(rep_rec_lag.cleared_pending_txid, None);
+
+        node2.lock().unwrap().tip = rec_eff_final;
+        let rep_rec_cleared = sync_vault_checked(
+            &vault_path,
+            &rpc1,
+            Some(&rpc2),
+            &preflight,
+            true,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(rep_rec_cleared.reconciled_action.as_deref(), Some("cleared_expired_pending_tx"));
+        assert!(!rep_rec_cleared.busy_pending_tx);
+        assert_eq!(rep_rec_cleared.cleared_pending_txid.as_deref(), Some(rec_txid.as_str()));
+        assert_eq!(rep_rec_cleared.cleared_pending_kind.as_deref(), Some("recover"));
+    }
 }

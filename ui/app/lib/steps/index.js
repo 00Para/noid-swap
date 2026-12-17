@@ -9,6 +9,7 @@ const { tick } = require("./tick");
 const { createWatch } = require("./watch");
 const { walletStatus } = require("./walletstatus");
 const { boardDigest, boardVerify, boardBalance } = require("./boardread");
+const { takerSign } = require("./takersign");
 
 module.exports = {
   common,
@@ -18,6 +19,7 @@ module.exports = {
   boardDigest,
   boardVerify,
   boardBalance,
+  takerSign,
   ...require("./setupsteps"),
   ...require("./spendsteps"),
 };

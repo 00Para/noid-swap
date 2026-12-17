@@ -1,0 +1,25 @@
+{
+  "note": "v0.8.0 P0 E3 (I2/I3): the remote Parano1d per-swap caps, base units as decimal strings. ui/app/lib/noidremote.js REMOTE_ASSETS and swap-cli/src/maker/remote.rs REMOTE_CAPS must both match this table exactly (maker-remote-caps.test.js and remote.rs tests). An asset or decimal precision not listed here has cap 0.",
+  "known": [
+    { "asset": "NOID", "decimals": 6, "cap": "2000000000" },
+    { "asset": "ETH", "decimals": 18, "cap": "100000000000000000" },
+    { "asset": "POL", "decimals": 18, "cap": "500000000000000000000" },
+    { "asset": "BNB", "decimals": 18, "cap": "400000000000000000" },
+    { "asset": "SOL", "decimals": 9, "cap": "1500000000" },
+    { "asset": "BTC", "decimals": 8, "cap": "500000" },
+    { "asset": "USDC", "decimals": 6, "cap": "250000000" },
+    { "asset": "USDC", "decimals": 18, "cap": "250000000000000000000" },
+    { "asset": "USDT", "decimals": 6, "cap": "250000000" },
+    { "asset": "USDT", "decimals": 18, "cap": "250000000000000000000" }
+  ],
+  "unknown": [
+    { "asset": "NOID", "decimals": 18 },
+    { "asset": "ETH", "decimals": 6 },
+    { "asset": "SOL", "decimals": 18 },
+    { "asset": "BTC", "decimals": 18 },
+    { "asset": "USDC", "decimals": 8 },
+    { "asset": "DAI", "decimals": 18 },
+    { "asset": "WETH", "decimals": 18 },
+    { "asset": "", "decimals": 6 }
+  ]
+}

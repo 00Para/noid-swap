@@ -34,7 +34,7 @@ const crypto = require("node:crypto");
 const { KINDS, isHex64, tagsNamed } = require("./note");
 const { RelayPool } = require("./relay");
 const giftwrap = require("./giftwrap");
-const { Handover, parseMessage, signingText, SIG_RE, SOL_SIG_RE, solAddressProblem, MAX_BUNDLE_CHARS } = require("./handover");
+const { Handover, parseMessage, signingText, DEFAULT_LIMITS, SIG_RE, SOL_SIG_RE, solAddressProblem, MAX_BUNDLE_CHARS } = require("./handover");
 const { KeyStore } = require("./keys");
 const { readHandover, writeHandover } = require("./handoverfile");
 const orderbook = require("../orderbook");
@@ -501,6 +501,7 @@ class OrderbookHandoverManager {
       bundle_path: null,
       bundle_written_for: null,
       check: null,
+      join_matched: null,
       outbox: freshStart || !entry.state ? [] : entry.state.outbox.filter((o) => !o.published),
       stopped: null,
       finished: false,
@@ -529,7 +530,13 @@ class OrderbookHandoverManager {
       }
       entry.sub = null;
     }
-    if (entry.machine && !entry.machine.stopped && !entry.state.finished && entry.machine.phase !== "open") {
+    if (
+      entry.machine &&
+      !entry.machine.stopped &&
+      !entry.state.finished &&
+      entry.machine.phase !== "open" &&
+      !(entry.state.lease && entry.state.lease.committed === true)
+    ) {
       this.guarded(entry, () => {
         const out = entry.machine.cancel(code, this.nowS());
         this.applyMachineOut(entry, out);
@@ -1032,11 +1039,16 @@ class OrderbookHandoverManager {
     }
 
     // Maker bounded lease auto-release: if stopped BEFORE `checked` AND nothing was funded,
-    // flush any pending cancel/refused message and reset the offer back to `"open"` for the next taker!
+    // flush any pending cancel/refused message and reset the offer back to `"open"` for the next taker —
+    // UNLESS the swap folder was already consumed by `join` (bob/bob.swap.json exists / eth-key.json deleted),
+    // in which case reopening would trap every later taker; close and unregister instead (P1-2).
     let willReleaseMakerLease = false;
     if (out.stopped && entry.kind === "maker" && !entry.unregistered) {
       const lease = entry.state.lease;
-      const canRelease = Boolean(lease && !lease.committed && out.stopped.nothingFunded === true);
+      const folderConsumed =
+        (entry.chainFamily === "evm" && fs.existsSync(path.join(entry.dir, "bob", "bob.swap.json"))) ||
+        (typeof entry.callbacks.isFolderConsumed === "function" && entry.callbacks.isFolderConsumed(entry.offerCtx) === true);
+      const canRelease = Boolean(lease && !lease.committed && out.stopped.nothingFunded === true && !folderConsumed);
       if (canRelease) {
         willReleaseMakerLease = true;
         const releasedTaker = lease.taker;
@@ -1044,6 +1056,23 @@ class OrderbookHandoverManager {
         this.defer(entry, () => {
           if (entry.unregistered) return;
           this.releaseMakerLease(entry, releasedTaker, releaseReason);
+        });
+      } else if (folderConsumed && lease && !lease.committed) {
+        const stopReason = out.stopped.reason;
+        this.defer(entry, () => {
+          if (entry.unregistered) return;
+          entry.unregistered = true;
+          entry.attemptGen++;
+          this.closeEntrySub(entry);
+          this.makers.delete(entry.offerId);
+          this.byPub.delete(entry.ourPub);
+          if (typeof entry.callbacks.onOfferConsumed === "function") {
+            try {
+              entry.callbacks.onOfferConsumed(entry.offerCtx, { reason: stopReason });
+            } catch {
+              /* observer error must not break handover */
+            }
+          }
         });
       }
     }
@@ -1298,6 +1327,33 @@ class OrderbookHandoverManager {
           if (entry.unregistered || entry.attemptGen !== gen || entry.machine.stopped) return;
           this.guarded(entry, () => {
             this.applyMachineOut(entry, entry.machine.helperResult("join_bob", res || { failed: true }, this.nowS()));
+            // Only after Handover verifies Bob's join digest matches Alice's bundle digest and enters `await_ready`:
+            // (P1-1) extend maker lease to the full depositWindowS so Bob can approve + deposit on mainnet without timing out at 10m;
+            // (P2-2) record join_matched and notify host to write Bob's line-match.json.
+            if (entry.machine.phase === "await_ready" && !entry.machine.stopped) {
+              const matchedSnap = entry.machine.snapshot();
+              const matchedDigest = matchedSnap.bundle ? matchedSnap.bundle.digest : null;
+              if (entry.state.lease && entry.state.lease.active && !entry.state.lease.committed) {
+                const depositWindowS = (entry.limits && entry.limits.depositWindowS) || DEFAULT_LIMITS.depositWindowS;
+                entry.state.lease.expiresAtMs = Math.max(entry.state.lease.expiresAtMs, this.now() + depositWindowS * 1000);
+              }
+              if (typeof matchedDigest === "string" && isHex64(matchedDigest)) {
+                const joinMatch = {
+                  offerId: entry.offerId,
+                  d: entry.d,
+                  takeKey: matchedSnap.takeKey,
+                  digest: matchedDigest,
+                  checkLine: matchedDigest.slice(0, CHECK_LINE_LEN),
+                  at: this.nowS(),
+                };
+                entry.state.join_matched = joinMatch;
+                this.defer(entry, () => {
+                  if (typeof entry.callbacks.onJoinMatched === "function") {
+                    entry.callbacks.onJoinMatched(entry.offerCtx, joinMatch);
+                  }
+                });
+              }
+            }
           });
           // Trigger immediate readiness check if `isReady` callback was supplied
           if (entry.machine.phase === "await_ready" && typeof entry.callbacks.isReady === "function") {

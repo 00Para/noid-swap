@@ -148,6 +148,8 @@ fn healthy_tick_inputs(chain: MakerChain, tip: u64) -> MakerTickInputs {
         price_result: Ok(sample_prices(NOW_UNIX - 10)),
         kill_switch_active: false,
         proof_pool_ready_count: Some(4),
+        // v0.8.0 P1-5: live Ethereum quoting needs a fresh gas price (1 gwei)
+        eth_gas: chain.is_eth().then_some(swap_cli::maker::pricing::GasQuote { gas_price_wei: 1_000_000_000, observed_at: NOW_UNIX - 5, l1_data_fee_wei: None }),
     }
 }
 
@@ -595,6 +597,8 @@ fn price_circuit_breakers_stale_future_spread_jump_and_depeg() {
             vault_balance_micronoid: 11_000_000_000,
             disabled_chains: &[],
             disable_sell_noid: false,
+            eth_gas: None,
+            cost_terms: false,
         };
         compute_quote_ladder(&ctx)
     };
@@ -659,6 +663,8 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         vault_balance_micronoid: 20_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let quotes = compute_quote_ladder(&ctx_neutral).unwrap();
     let buys: Vec<_> = quotes.iter().filter(|q| q.side == QuoteSide::BuyNoid).collect();
@@ -744,6 +750,8 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let sol_out = compute_quote_ladder_detailed(&sol_ctx).unwrap();
     assert!(sol_out.quotes.is_empty());
@@ -767,6 +775,8 @@ fn quote_ladder_exact_rounding_skew_vault_caps_and_sol_rent_floor() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let sol_quotes = compute_quote_ladder(&sol_ctx_ok).unwrap();
     assert!(!sol_quotes.is_empty());
@@ -1436,6 +1446,8 @@ fn audit_medium3_safetrade_future_secondary_ticker_and_cross_ticker_skew() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let errs = validate_price_breakers(&ctx).unwrap_err();
     assert!(
@@ -1513,6 +1525,8 @@ fn audit_medium5_usdt_conversion_stablecoin_spread_and_live_peg_observability() 
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let errs = validate_price_breakers(&ctx).unwrap_err();
     assert!(
@@ -1576,6 +1590,8 @@ fn audit_medium6_inverted_and_zero_price_pair_rejected() {
         vault_balance_micronoid: 11_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let errs = validate_price_breakers(&ctx).unwrap_err();
     assert!(errs.iter().any(|e| e.contains("inverted")), "{errs:?}");
@@ -1653,6 +1669,8 @@ fn audit_medium9_eth_usdt_usdc_profile_quote_caps() {
         vault_balance_micronoid: 101_000_000_000,
         disabled_chains: &[],
         disable_sell_noid: false,
+        eth_gas: None,
+        cost_terms: false,
     };
     let quotes = compute_quote_ladder(&ctx).unwrap();
     assert!(!quotes.is_empty());
@@ -2651,6 +2669,7 @@ fn stage3a_live_dual_rpc_end_to_end_noid_eth_sol_prices_and_quotes_out() {
         let ts = format!("0x{:x}", now.saturating_sub(15));
         MockHttpServer::spawn_rpc(move |method, params| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")), // 11155111 Sepolia
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => {
                 let tag = params.get(0).and_then(Value::as_str).unwrap_or("");
                 match tag {
@@ -2811,6 +2830,7 @@ fn stage3a_eth_watcher_fail_closed_single_node_wrong_chain_fork_stale_and_bad_by
                         null_finalized: bool| {
         ScriptedRpc(move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!(chain_hex)),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => {
                 let tag = params.get(0).and_then(Value::as_str).unwrap_or("");
                 match tag {
@@ -3444,6 +3464,7 @@ fn sample_quote_level(chain: MakerChain, asset: MakerAsset, idx: usize) -> Quote
         quote_units: 100_000_000_000_000_000,
         clamped: false,
         expires_at: NOW_UNIX + 300,
+        gas_reserved_wei: None,
     }
 }
 
@@ -3638,6 +3659,7 @@ fn stage3_audit_high4_live_dual_rpc_non_mainnet_and_failing_second_rpc() {
         let ts = format!("0x{:x}", NOW_UNIX - 20);
         move |method: &str, _params: &Value| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -3720,6 +3742,7 @@ fn stage3_audit_high4_live_dual_rpc_non_mainnet_and_failing_second_rpc() {
         let ts = format!("0x{:x}", now.saturating_sub(15));
         move |method, _| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -3845,6 +3868,7 @@ fn stage3_audit_high5_eth_mainnet_sepolia_pins_and_eth_live_immutability() {
         let seen = Arc::clone(&seen_main_addrs);
         move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!("0x1")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -3919,6 +3943,7 @@ fn stage3_audit_high5_eth_mainnet_sepolia_pins_and_eth_live_immutability() {
         let seen = Arc::clone(&seen_sep_addrs);
         move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -4393,6 +4418,7 @@ fn stage3_v030_erc20_dual_rpc_and_multitick_live_run_soak() {
         let fresh_ts = fresh_ts.clone();
         ScriptedRpc(move |method: &str, params: &Value| match method {
             "eth_chainId" => Ok(json!(chain_hex)),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => Ok(json!({
                 "number": "0x64",
                 "hash": h_100,
@@ -4715,6 +4741,7 @@ fn stage3_v030_erc20_dual_rpc_and_multitick_live_run_soak() {
         let h101 = format!("0x{}", "dd".repeat(32));
         MockHttpServer::spawn_rpc(move |method, params| match method {
             "eth_chainId" => Ok(json!("0xaa36a7")),
+            "eth_gasPrice" => Ok(json!("0x989680")), // v0.8.0 P1-5 gas oracle: 0.01 gwei
             "eth_getBlockByNumber" => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -6489,4 +6516,219 @@ fn audit_medium2_and_low2_btc_dry_run_health_enforcement_and_required_block_id()
         err_mid.contains("missing string `id`"),
         "expected missing string `id` error: {err_mid}"
     );
+}
+
+/// v0.8.0 P1 deadline slack: `maker take-check` answers on stdout with exit 0, accept or refuse; Solana by its own profile, Bitcoin refused. Each Ethereum
+/// profile is judged by its own slack (mainnet 1,800 s / 60 blocks; the test networks smaller), and no flag overrides it.
+#[test]
+fn take_check_judges_each_profile_by_its_own_slack_and_refuses_other_chains() {
+    let tip = (htlc_harness::V2_1_ACTIVATION_HEIGHT + 100_000).to_string();
+    let now = NOW_UNIX.to_string();
+    let (ok, out, err) = run_cli(&["maker", "take-check", "--chain", "eth-mainnet", "--noid-tip", &tip, "--now", &now]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["ok"], true, "{out}");
+    assert_eq!(v["window"]["reveal_cutoff_s"], 7_540);
+    assert_eq!(v["policy"]["deadline_slack_s"], 1_800);
+    assert_eq!(v["policy"]["lock_by_slack_blocks"], 60);
+
+    assert_eq!(v["profile"], "production");
+
+    for (chain, profile, slack_s, slack_blocks, cutoff_s) in
+        [("eth-sepolia", "sepolia", 30, 10, 3_400), ("eth-rehearsal", "rehearsal", 300, 10, 1_360)]
+    {
+        let (ok, out, err) = run_cli(&["maker", "take-check", "--chain", chain, "--noid-tip", &tip, "--now", &now]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["ok"], true, "{out}");
+        assert_eq!(v["profile"], profile);
+        assert_eq!(v["policy"]["deadline_slack_s"], slack_s);
+        assert_eq!(v["policy"]["lock_by_slack_blocks"], slack_blocks);
+        assert_eq!(v["window"]["reveal_cutoff_s"], cutoff_s);
+    }
+
+    // no override: any slack flag is a usage error, on mainnet as on the test networks
+    for chain in ["eth-mainnet", "eth-sepolia"] {
+        for extra in [
+            ["--deadline-slack-s", "0"],
+            ["--lock-by-slack-blocks", "0"],
+            ["--slack-profile", "sepolia"],
+            ["--policy", "testnet"],
+        ] {
+            let mut a = vec!["maker", "take-check", "--chain", chain, "--noid-tip", &tip, "--now", &now];
+            a.extend(extra);
+            let (ok, out, _) = run_cli(&a);
+            assert!(!ok, "{chain} {extra:?} must be refused: {out}");
+            assert!(out.trim().is_empty(), "no answer on a refused override: {out}");
+        }
+    }
+
+    // Solana is judged by its own profile's slack since the L2/Solana maker; Bitcoin is still refused
+    let (ok, out, err) = run_cli(&["maker", "take-check", "--chain", "sol-mainnet", "--noid-tip", &tip, "--now", &now]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["ok"], true, "{out}");
+    assert_eq!(v["chain"], "sol-mainnet");
+    assert_eq!(v["profile"], "sol-mainnet");
+
+    for chain in ["btc-mainnet", "btc-signet"] {
+        let (ok, out, _) = run_cli(&["maker", "take-check", "--chain", chain, "--noid-tip", &tip]);
+        assert!(ok);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["ok"], false, "{chain}");
+        assert_eq!(v["code"], "unsupported_chain");
+    }
+    let (ok, _, _) = run_cli(&["maker", "take-check", "--chain", "eth-base", "--noid-tip", &tip]);
+    assert!(!ok, "an unknown chain name is a usage error");
+    let (ok, _, _) = run_cli(&["maker", "take-check", "--chain", "eth-mainnet"]);
+    assert!(!ok, "--noid-tip is required");
+}
+
+/// Audit H-1: `maker reserve` and `maker ledger --check` decide remote mode from the Parano1d URLs alone. A URL a naive host splitter reads
+/// as loopback (`https://evil.com\@127.0.0.1`, `http://[::1]evil.com`, userinfo) must count as remote, so the reservation gets the remote
+/// policy (sell-noid only, one swap, the remote caps) and is recorded `remote: true`.
+#[test]
+fn reserve_and_ledger_check_treat_parser_differential_urls_as_remote() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("maker-config.json");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&sample_config(MakerChain::EthSepolia, MakerAsset::Eth)).unwrap()).unwrap();
+    let cfg = cfg_path.to_str().unwrap().to_string();
+    let now = NOW_UNIX.to_string();
+    let reserve = |ledger: &str, id: &str, side: &str, url: &str| {
+        run_cli(&[
+            "maker", "reserve", "--config", &cfg, "--ledger", ledger, "--id", id, "--side", side, "--chain", "eth-sepolia", "--asset", "eth",
+            "--noid-micro", "1000000", "--quote-units", "1000000000000", "--noid-rpc", url, "--now", &now,
+        ])
+    };
+    let bypasses = [
+        "https://evil.com\\@127.0.0.1",
+        "http://[::1]evil.com",
+        "http://[::1]evil.com:9999",
+        "http://user:pw@127.0.0.1:9999",
+        "http://127.0.0.1:9999#x",
+    ];
+    for (i, url) in bypasses.iter().enumerate() {
+        let ledger = dir.path().join(format!("ledger-{i}.json"));
+        let ledger = ledger.to_str().unwrap();
+        // remote mode quotes sell-noid only: a buy-noid reservation is refused
+        let (ok, out, err) = reserve(ledger, "buy-1", "buy-noid", url);
+        assert!(!ok, "{url}: a buy-noid reservation must be refused in remote mode: {out}");
+        assert!(err.contains("remote"), "{url}: {err}");
+        // a sell-noid one is accepted and recorded as remote
+        let (ok, out, err) = reserve(ledger, "sell-1", "sell-noid", url);
+        assert!(ok, "{url}: {err}");
+        let (ok, out2, err) = run_cli(&["maker", "ledger", "--ledger", ledger, "--check", "sell-1", "--noid-rpc", url, "--now", &now]);
+        assert!(ok, "{url}: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out2).expect("json");
+        assert_eq!(v["remote"], true, "{url}: {out2}");
+        assert_eq!(v["reservations"][0]["remote"], true, "{url}: {out} {out2}");
+        // and a second open swap is refused (one at a time remotely)
+        let (ok, _, err) = reserve(ledger, "sell-2", "sell-noid", url);
+        assert!(!ok, "{url}: a second remote swap must be refused");
+        assert!(err.contains("remote"), "{url}: {err}");
+    }
+    // a real loopback endpoint stays local: both sides may reserve
+    let ledger = dir.path().join("ledger-local.json");
+    let ledger = ledger.to_str().unwrap();
+    let (ok, _, err) = reserve(ledger, "buy-1", "buy-noid", "http://127.0.0.1:9999");
+    assert!(ok, "{err}");
+    let (ok, out, err) = run_cli(&["maker", "ledger", "--ledger", ledger, "--noid-rpc", "http://[::1]:9999", "--now", &now]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["remote"], false, "{out}");
+}
+
+/// Re-audit H1: Verify live maker engine ticks emit exact `gas_reserved_wei` aligned with
+/// `eth/scripts/live.js` & `evm-chains.js` (`ARBITRUM_SWEEP_GAS_CAP = 2_000_000`) and the
+/// conservative `0.000025 ETH` (`25_000_000_000_000` wei) L2 L1-data fee floor.
+#[test]
+fn v080_h1_arbitrum_and_base_gas_reserves_match_live_js_caps() {
+    use swap_cli::maker::pricing::{
+        maker_eth_gas_units_per_swap, maker_eth_l1_data_fee_floor_wei, GasQuote,
+        MAKER_L2_L1_DATA_FEE_FLOOR_WEI,
+    };
+
+    assert_eq!(MAKER_L2_L1_DATA_FEE_FLOOR_WEI, 25_000_000_000_000);
+    assert_eq!(maker_eth_l1_data_fee_floor_wei(MakerChain::ArbitrumMainnet), 25_000_000_000_000);
+    assert_eq!(maker_eth_l1_data_fee_floor_wei(MakerChain::BaseMainnet), 25_000_000_000_000);
+    assert_eq!(maker_eth_l1_data_fee_floor_wei(MakerChain::EthMainnet), 0);
+    assert_eq!(
+        maker_eth_gas_units_per_swap(MakerChain::ArbitrumMainnet, MakerAsset::Usdc, QuoteSide::SellNoid),
+        3_550_000
+    );
+    assert_eq!(
+        maker_eth_gas_units_per_swap(MakerChain::ArbitrumMainnet, MakerAsset::Usdc, QuoteSide::BuyNoid),
+        3_750_000
+    );
+
+    // Run live MakerEngine ticks at 0.1 gwei (100_000_000 wei) across EthMainnet, BaseMainnet, ArbitrumMainnet:
+    // - EthMainnet enforces the 1 gwei L1 floor (`effective_gas_price = 1_000_000_000 wei`).
+    // - BaseMainnet / ArbitrumMainnet apply 1.25x headroom (`effective_gas_price = 125_000_000 wei`) + L1 data fee floor (250e12 wei).
+    let gas_01_gwei = GasQuote {
+        gas_price_wei: 100_000_000, // 0.1 gwei
+        observed_at: NOW_UNIX - 5,
+        l1_data_fee_wei: None,
+    };
+    let cases = [
+        // (chain, asset, sell_reserved_wei, buy_reserved_wei)
+        // EthMainnet (1 gwei L1 floor, no L1 data floor):
+        //   ETH:  1_000_000 * 1 gwei = 1_000e12;   900_000 * 1 gwei = 900e12
+        //   USDC: 1_850_000 * 1 gwei = 1_850e12; 2_050_000 * 1 gwei = 2_050e12
+        (MakerChain::EthMainnet, MakerAsset::Eth, "1000000000000000", "900000000000000"),
+        (MakerChain::EthMainnet, MakerAsset::Usdc, "1850000000000000", "2050000000000000"),
+        // BaseMainnet (0.125 gwei effective + 25e12 wei L1 data floor):
+        //   ETH:  125e12 + 25e12 = 150e12;      112.5e12 + 25e12 = 137.5e12
+        //   USDC: 231.25e12 + 25e12 = 256.25e12; 256.25e12 + 25e12 = 281.25e12
+        (MakerChain::BaseMainnet, MakerAsset::Eth, "150000000000000", "137500000000000"),
+        (MakerChain::BaseMainnet, MakerAsset::Usdc, "256250000000000", "281250000000000"),
+        // ArbitrumMainnet (2M Arbitrum sweep cap, 3.75M ERC-20 BuyNoid, 0.125 gwei effective + 25e12 wei L1 data floor):
+        //   ETH:  2_650_000 * 0.125 gwei + 25e12 = 356.25e12;  2_550_000 * 0.125 gwei + 25e12 = 343.75e12
+        //   USDC: 3_550_000 * 0.125 gwei + 25e12 = 468.75e12;  3_750_000 * 0.125 gwei + 25e12 = 493.75e12
+        (MakerChain::ArbitrumMainnet, MakerAsset::Eth, "356250000000000", "343750000000000"),
+        (MakerChain::ArbitrumMainnet, MakerAsset::Usdc, "468750000000000", "493750000000000"),
+    ];
+
+    for (chain, asset, expected_sell_wei, expected_buy_wei) in cases {
+        let mut cfg = sample_config(chain, asset);
+        cfg.mode = MakerMode::Live;
+        cfg.markets[0].buy_noid_enabled = true;
+        cfg.markets[0].sell_noid_enabled = true;
+        cfg.markets[0].tiers_usd_cents = vec![10_000]; // $100 tier
+        let mm_params = cfg.validate().unwrap();
+        let mut state = MakerState::new(&mm_params, 10_000_000_000).unwrap();
+        let mut inputs = healthy_tick_inputs(chain, 300_500);
+        inputs.eth_gas = Some(gas_01_gwei);
+        let report = MakerEngine::tick(
+            &cfg,
+            &mut state,
+            &inputs,
+            LiveAuthorization {
+                live_flag: true,
+                understood_live_maker_flag: true,
+            },
+        );
+        assert!(!report.halted, "{chain}/{asset} unexpectedly halted: {:?}", report.halt_reasons);
+
+        let sell = report
+            .planned_quotes
+            .iter()
+            .find(|q| q.side == QuoteSide::SellNoid)
+            .unwrap_or_else(|| panic!("missing SellNoid quote for {chain}/{asset}: {:?}", report.warnings));
+        assert_eq!(
+            sell.gas_reserved_wei.as_deref(),
+            Some(expected_sell_wei),
+            "{chain}/{asset} SellNoid gas_reserved_wei"
+        );
+
+        let buy = report
+            .planned_quotes
+            .iter()
+            .find(|q| q.side == QuoteSide::BuyNoid)
+            .unwrap_or_else(|| panic!("missing BuyNoid quote for {chain}/{asset}: {:?}", report.warnings));
+        assert_eq!(
+            buy.gas_reserved_wei.as_deref(),
+            Some(expected_buy_wei),
+            "{chain}/{asset} BuyNoid gas_reserved_wei"
+        );
+    }
 }

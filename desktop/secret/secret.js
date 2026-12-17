@@ -62,6 +62,16 @@ var TEXTS = {
     submit: "Continue",
     cancel: "Cancel",
   },
+  "cold-wallet": {
+    title: "Parano1d cold wallet password",
+    lines: [
+      "Enter the password for the cold recovery wallet you selected to sweep remaining NOID back from your retired vault.",
+      "This password is sent only to the local recovery tool and is never saved or shown to the main window.",
+    ],
+    field: { name: "text", label: "Cold wallet password", type: "password" },
+    submit: "Recover NOID",
+    cancel: "Cancel",
+  },
   "backup-adopt": {
     title: "Use this recovery code?",
     lines: ["This computer will use the code you just typed from now on. The code it showed you earlier is no longer needed."],

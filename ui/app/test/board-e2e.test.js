@@ -18,7 +18,7 @@ async function pair(makerRole, shared) {
   const cs = [alice, bob];
   const maker = makerRole === "alice" ? alice : bob;
   const taker = makerRole === "alice" ? bob : alice;
-  maker.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
+  await maker.host.postOffer({ noid_micro: OFFER_NOID, wei: OFFER_WEI });
   await until(() => taker.host.offers().length === 1, 3000, "the offer on the board");
   taker.host.takeOffer(taker.host.offers()[0].id);
   return { alice, bob, cs };

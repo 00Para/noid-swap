@@ -39,6 +39,7 @@ const { readRun } = require("./runfolder");
 const { BoardHost, microToDec, weiToDec } = require("./board/host");
 const { noidAddressProblem, ethAddressProblem } = require("./walletrun");
 const newSwapNotice = require("./newswapnotice");
+const takerOrigin = require("./board/taker-origin");
 const payoutHistory = require("./payouthistory");
 const { createSettlement } = require("./settlement");
 const { unstarted, candidate } = require("./unstarted");
@@ -74,7 +75,7 @@ const REMOVE_WHY = Object.freeze({
   lock: "This program does not hold this swap's folder any more, so it cannot be removed.",
   moved: "The swap's folder could not be moved, so nothing was removed.",
 });
-const SNAPSHOT_MS = 2500;
+const SNAPSHOT_MS = 5000;
 const SCAN_STALE_MS = 5000;
 const NOID_DEC = /^(0|[1-9]\d{0,4})(\.\d{1,6})?$/; // up to five whole digits: the mainnet cap is 20,000 NOID
 const ETH_DEC = /^(0|[1-9]\d{0,5})(\.\d{1,18})?$/;
@@ -121,6 +122,38 @@ function readSmallJson(file) {
 function writeNew(file, text) {
   fs.writeFileSync(file, text, { flag: "wx", mode: 0o600 });
 }
+
+/** writeNew, flushed to the disk before it returns (a new swap's files outlive a power loss). */
+function writeNewDurable(file, text) {
+  const fd = fs.openSync(file, "wx", 0o600);
+  try {
+    fs.writeSync(fd, text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Flushes a folder's entries (its new names) to the disk. Windows cannot open a folder for this (and makes renames durable itself), and
+ * some file systems refuse it: those are skipped; any other failure throws.
+ */
+function fsyncDir(dir) {
+  if (process.platform === "win32") return;
+  let fd = null;
+  try {
+    fd = fs.openSync(dir, "r");
+    fs.fsyncSync(fd);
+  } catch (e) {
+    if (!(e && ["EINVAL", "ENOTSUP", "EISDIR", "EPERM", "EBADF"].includes(e.code))) throw e;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+/** A new swap's folder while it is being made (".new-<id>"): the scan skips it (its name starts with "."), the startup scan removes it. */
+const NEW_DIR_PREFIX = ".new-";
+const NEW_DIR_RE = /^\.new-[0-9a-f]{32}$/;
 
 /** [x, y, z] of "x.y.z", or null. */
 function versionTuple(v) {
@@ -216,6 +249,11 @@ class SwapSet {
       names = [];
     }
     for (const name of names.sort()) {
+      // a folder a crash left half made (nothing in it was ever used: the swap key is made only once the folder has its name)
+      if (isStartupScan && NEW_DIR_RE.test(name)) {
+        this.removeNew(path.join(this.program.runsDir, name));
+        continue;
+      }
       if (name.startsWith(".")) continue; // .ended and the like: never a swap
       if (name.startsWith(PRACTICE_PREFIX)) continue; // a practice swap lives in memory only (lib/practice.js): a folder of that name is never opened, listed or refused
       let startupSeeded = isStartupScan;
@@ -365,8 +403,9 @@ class SwapSet {
       return this.refuseFolder(name, `the folder cannot be opened (${String((e && e.message) || "error").slice(0, 120)})`, dir, seedOpt);
     }
     swap.autopilot = new Autopilot(swap.runner);
-    // the first steps that send nothing (the setup chain, the check line) and the watch under rule W: for every swap with a runner; a board slot's setup is the board host's own
-    swap.firstSteps = new FirstSteps({ runner: swap.runner, executor: swap.executor, dir, settingsSource: source, board: !!slot, now: this.now });
+    // the first steps that send nothing (the setup chain, the check line) and the watch under rule W: for every swap with a runner; a board slot's setup is the board host's own,
+    // a v2 take's (taker-v2.json, written before this open) the take's own (lib/board/taker-v2-program.js): one writer of the swap key and the join
+    swap.firstSteps = new FirstSteps({ runner: swap.runner, executor: swap.executor, dir, settingsSource: source, board: !!slot, take: !!takerOrigin.readOrigin(dir), now: this.now });
     swap.runner.firstSteps = swap.firstSteps;
     swap.board = null;
     swap.boardError = null;
@@ -466,7 +505,7 @@ class SwapSet {
   }
 
   // ------------------------------------------------------------------------------------------------ what a swap shows
-  /** The run folder read (a few files), kept 2.5 s. */
+  /** The run folder read (a few files), kept SNAPSHOT_MS (5 s). */
   runOf(swap) {
     const at = this.now();
     if (swap.snapshot && at - swap.snapshot.at < SNAPSHOT_MS) return swap.snapshot.run;
@@ -873,12 +912,6 @@ class SwapSet {
       if (!swap.runner || swap.readOnly || swap.stepping) continue;
       swap.stepping = true;
       try {
-        swap.runner.walletPoll();
-        swap.firstSteps.step();
-        if (swap.board) swap.board.step();
-        swap.autopilot.step();
-        swap.executor.supervise().catch(() => {});
-        // Fire-and-forget async single-flight backup refresh (never awaited, never blocks the 3 s timer)
         const bTick = (() => {
           try {
             const r = this.runOf(swap);
@@ -888,9 +921,28 @@ class SwapSet {
             return null;
           }
         })();
-        const pRefresh = this.backupMgr.maybeRefresh(swap, { tick: bTick, endedAndSwept: this.isEndedAndSwept(swap, bTick) });
-        if (pRefresh && typeof pRefresh.catch === "function") pRefresh.catch(() => {});
-        this.noteRestoredFirstRead(swap, bTick);
+        const endedAndSwept = this.isEndedAndSwept(swap, bTick);
+        const hasRunningJob = !!(
+          swap.runner.busy ||
+          (swap.executor && typeof swap.executor.watchStatus === "function" && swap.executor.watchStatus().running)
+        );
+        if (endedAndSwept && !hasRunningJob) {
+          // Terminal and fully swept with no active job or watch loop: avoid polling wallets/autopilot/supervise every 3 s.
+          if (swap.board) swap.board.step();
+          const pRefresh = this.backupMgr.maybeRefresh(swap, { tick: bTick, endedAndSwept: true });
+          if (pRefresh && typeof pRefresh.catch === "function") pRefresh.catch(() => {});
+          this.noteRestoredFirstRead(swap, bTick);
+        } else {
+          swap.runner.walletPoll();
+          swap.firstSteps.step();
+          if (swap.board) swap.board.step();
+          swap.autopilot.step();
+          swap.executor.supervise().catch(() => {});
+          // Fire-and-forget async single-flight backup refresh (never awaited, never blocks the 3 s timer)
+          const pRefresh = this.backupMgr.maybeRefresh(swap, { tick: bTick, endedAndSwept });
+          if (pRefresh && typeof pRefresh.catch === "function") pRefresh.catch(() => {});
+          this.noteRestoredFirstRead(swap, bTick);
+        }
       } catch (e) {
         swap.lastError = String((e && e.code) || "error").slice(0, 24);
       } finally {
@@ -1206,8 +1258,23 @@ class SwapSet {
   /**
    * The new-swap form (spec 5.A.7). Returns the swap id. A form with errors throws a 422 error carrying `errors` ({ field: text }); the vault must allow a new swap (409).
    * No Bob term has a default: every term is a field of the form (or of the offer he approved: the board's own path), never the bundle.
+   * `opts.origin` (the in-app v2 taker only, never a page's request): the take that makes this Bob folder (lib/board/taker-origin.js), written as taker-v2.json in
+   * the same step as run.json, so the folder of a take is found again after a crash.
+   * v0.8.0 audit P2-4: the folder is made whole under ".new-<id>" (taker-v2.json first, then run.json and the rest, each flushed, then the folder), and only then
+   * renamed to its id and the runs folder flushed. A crash or a power loss leaves either no swap folder (the take makes it again) or a whole one, never a folder
+   * without its origin that the ordinary steps would take for a plain swap.
    */
-  create(fields) {
+  create(fields, opts = {}) {
+    let origin = null;
+    if (opts && opts.origin !== undefined && opts.origin !== null) {
+      try {
+        origin = takerOrigin.normalizeOrigin(opts.origin);
+      } catch {
+        throw bad(422, "the take's origin is not valid");
+      }
+      if (!fields || fields.role !== "bob") throw bad(422, "a take's origin belongs to a Bob swap only");
+      if (this.findByTakeId(origin.take_id)) throw bad(409, "this take already has its swap folder");
+    }
     let nsa;
     try {
       nsa = this.program.vault.newSwapAllowed();
@@ -1239,15 +1306,28 @@ class SwapSet {
     }
     const id = settings.run_id;
     const dir = path.join(this.program.runsDir, id);
+    const building = path.join(this.program.runsDir, `${NEW_DIR_PREFIX}${id}`);
+    let renamed = false;
     try {
-      this.program.makeOwnerOnlyDir(dir);
-      fs.mkdirSync(path.join(dir, "pub"), { recursive: true, mode: 0o700 });
-      runsettings.write(dir, settings, { create: true });
-      writeNew(path.join(dir, "written-by.json"), `${JSON.stringify({ v: 1, program_version: this.program.version })}\n`);
-      writeNew(path.join(dir, "vault-check.json"), `${JSON.stringify({ v: 1, check: key })}\n`);
+      if (fs.existsSync(dir)) throw new Error("the swap's folder already exists");
+      this.program.makeOwnerOnlyDir(building);
+      fs.mkdirSync(path.join(building, "pub"), { recursive: true, mode: 0o700 });
+      if (origin) writeNewDurable(path.join(building, takerOrigin.FILE), `${JSON.stringify(origin)}\n`);
+      runsettings.write(building, settings, { create: true }); // flushed by runsettings itself
+      writeNewDurable(path.join(building, "written-by.json"), `${JSON.stringify({ v: 1, program_version: this.program.version })}\n`);
+      writeNewDurable(path.join(building, "vault-check.json"), `${JSON.stringify({ v: 1, check: key })}\n`);
+      fsyncDir(path.join(building, "pub"));
+      fsyncDir(building);
+      if (fs.existsSync(dir)) throw new Error("the swap's folder already exists");
+      fs.renameSync(building, dir);
+      renamed = true;
+      fsyncDir(this.program.runsDir);
     } catch {
-      this.removeNew(dir);
-      throw bad(500, "the swap's folder could not be made");
+      // after the rename the folder is whole: only the runs folder's flush failed, and the swap is opened as made
+      if (!renamed) {
+        this.removeNew(building);
+        throw bad(500, "the swap's folder could not be made");
+      }
     }
     const r = this.open(id, { startupSeeded: false });
     if (!r.ok) {
@@ -1256,6 +1336,21 @@ class SwapSet {
     }
     // L5 (fix round 2): the payout history is written when the swap is done (noteSettled), not here: an address typed wrong in a swap that was abandoned must not read "used before"
     return id;
+  }
+
+  /** The origin of a swap made by the in-app v2 taker (taker-v2.json, strictly read), or null. */
+  originOf(swap) {
+    return swap && typeof swap.dir === "string" ? takerOrigin.readOrigin(swap.dir) : null;
+  }
+
+  /** The swap whose folder a v2 take made, or null. */
+  findByTakeId(takeId) {
+    if (typeof takeId !== "string" || !/^[0-9a-f]{64}$/.test(takeId)) return null;
+    for (const swap of this.swaps.values()) {
+      const o = this.originOf(swap);
+      if (o && o.take_id === takeId) return swap;
+    }
+    return null;
   }
 
   /** The form's fields to run.json's, or { ok:false, errors }. The page's own limits are the schema's; this only turns the form's text into the schema's values. */

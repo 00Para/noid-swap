@@ -44,6 +44,7 @@ const {
   MakerExecutor,
   createCliAdapters,
   deriveEthLockApproval,
+  isProvablyUnstartedAbort,
   redactUrls,
   buildMinimalChildEnv,
   writeFileAtomic0600,
@@ -276,6 +277,7 @@ function makeLiveAdapters(overrides = {}) {
         : { alice_noid: MAKER_NOID_SWAP, alice_counter_addr: MAKER_ETH_SWAP.address },
     signMessage: async (args) => ({ signature: signEthEip191(args.text, MAKER_ETH_SWAP.priv) }),
     checkBobReady: async () => ({ depositCovered: true, approvalInForce: true }),
+    checkAliceGas: async () => ({ covered: true }),
     prepareAlice: async (args) => {
       const b = buildEthBundle({
         hashlockHex: "11".repeat(32),
@@ -542,6 +544,205 @@ test("1c. Live mode refuses simulated/dry-run quote snapshots fail-closed", asyn
   }
 });
 
+test("1d. A halted producer snapshot (no quotes, labelled dry-run as swap-cli writes it) WAITS with the producer's own reasons (soak D2), is never SIMULATED_QUOTES_IN_LIVE, and resumes by itself on a healthy snapshot; a kill switch still halts", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    const relay = makeRelayMock();
+    const exec = new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => BASE_NOW,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: DEFAULT_LIVE_LIMITS,
+      readQuotes: () => snap,
+      relay,
+      ethVerify: verifyEthEip191,
+      adapters: makeLiveAdapters(),
+    });
+    let snap = makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: ["price feed error: noid book stale"], quotes: [] });
+    const events = [];
+    exec.on("waiting", (e) => events.push(["waiting", e.code]));
+    exec.on("resumed", (e) => events.push(["resumed", e.code]));
+
+    await exec.start(BASE_NOW);
+    const res = await exec.pollQuotes(BASE_NOW);
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "PRODUCER_PAUSED");
+    assert.equal(res.waiting, true);
+    assert.equal(exec.state.halted, false, "a producer's own pause is not a sticky halt");
+    assert.deepEqual(exec.waiting.reasons, ["price feed error: noid book stale"]);
+    assert.equal(relay.all.length, 0);
+    // healthy again: offering resumes on the next poll with no click
+    snap = makeQuoteSnapshot({ quotes: [makeQuoteItem({ quote_id: "eth-eth-sell-t0-resume000001" })] });
+    const back = await exec.pollQuotes(BASE_NOW + 1);
+    assert.equal(exec.waiting, null);
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(exec.state.quoteMap["eth-eth-sell-t0-resume000001"].status, "open");
+    assert.deepEqual(events, [["waiting", "PRODUCER_PAUSED"], ["resumed", "PRODUCER_PAUSED"]]);
+    // a kill switch the producer reports stays a halt with its reasons
+    snap = makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: ["kill switch file present on disk: quoting and new locks halted"], quotes: [] });
+    const k = await exec.pollQuotes(BASE_NOW + 2);
+    assert.equal(k.code, "SNAPSHOT_HALTED");
+    assert.equal(exec.state.halted, true);
+    assert.equal(exec.state.quoteMap["eth-eth-sell-t0-resume000001"].status, "closed");
+    assert.ok(!exec.state.haltReasons.includes("SIMULATED_QUOTES_IN_LIVE"));
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("1f. F5 node lag (Sepolia soak): a lagging Parano1d node is a wait, never a breaker count: no new offers until a fresh block lands, then offers resume with no click; only 30 minutes of unbroken lag halts", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const relay = makeRelayMock();
+    let lag = false;
+    let n = 0;
+    const LAG = "swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)";
+    const exec = nExecutor(
+      dir,
+      {
+        mmVaultSync: async () => {
+          if (lag) throw new Error(LAG);
+          return fullVaultStatus();
+        },
+      },
+      clock,
+      {
+        relay,
+        vaultIdleSyncIntervalS: 0,
+        readQuotes: () => {
+          n += 1;
+          return makeQuoteSnapshot({ now: clock.t, quotes: [makeQuoteItem({ quote_id: `eth-eth-sell-t0-lag${String(n).padStart(8, "0")}`, valid_from: clock.t, expires_at: clock.t + 3600 })] });
+        },
+      },
+    );
+    exec.on("error", () => {});
+    exec.on("degraded", () => {});
+    const cleared = [];
+    exec.on("node-lag-cleared", () => cleared.push(clock.t));
+    await exec.start(clock.t);
+    const first = await exec.pollQuotes(clock.t);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const openNow = () => Object.values(exec.state.quoteMap).filter((q) => q.status === "open").length;
+    assert.equal(openNow(), 1);
+
+    // a 6-minute gap between blocks: the sync is refused; nothing counts towards the breaker; new offers are withdrawn and held
+    lag = true;
+    for (let i = 0; i < 6; i++) {
+      clock.t += 30;
+      await exec.tickActiveSwaps(clock.t);
+    }
+    assert.equal(exec.state.consecutiveSettlementErrors, 0);
+    assert.equal(exec.state.halted, false);
+    assert.equal(exec.nodeLag().since, BASE_NOW + 30);
+    assert.match(exec.nodeLag().reason, /node lags/);
+    const held = await exec.pollQuotes(clock.t);
+    assert.equal(held.code, "NODE_LAG");
+    assert.equal(held.waiting, true);
+    assert.equal(exec.waiting.code, "NODE_LAG");
+    assert.equal(openNow(), 0, "the offer was withdrawn");
+
+    // the next block lands: the sync is clean, the lag is over, and offers come back on the next poll with no click
+    lag = false;
+    clock.t += 30;
+    await exec.tickActiveSwaps(clock.t);
+    assert.equal(exec.nodeLag(), null);
+    assert.deepEqual(cleared, [clock.t]);
+    const back = await exec.pollQuotes(clock.t);
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(exec.waiting, null);
+    assert.equal(openNow(), 1);
+
+    // lag again, unbroken: a wait until 30 minutes, then a halt the person clears
+    lag = true;
+    clock.t += 60;
+    await exec.tickActiveSwaps(clock.t);
+    const from = exec.nodeLag().since;
+    assert.equal(from, clock.t);
+    while (clock.t + 60 < from + 1800) {
+      clock.t += 60;
+      await exec.tickActiveSwaps(clock.t);
+      const r = await exec.pollQuotes(clock.t);
+      assert.equal(r.code, "NODE_LAG", `still a wait at ${clock.t - from} s`);
+    }
+    assert.equal(exec.state.halted, false);
+    clock.t = from + 1800;
+    const h = await exec.pollQuotes(clock.t);
+    assert.equal(h.code, "NODE_LAG_PERSISTENT");
+    assert.equal(exec.state.halted, true);
+    assert.ok(exec.state.haltReasons.includes("NODE_LAG_PERSISTENT"));
+    assert.equal(exec.state.consecutiveSettlementErrors, 0);
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("1e. Safety reasons from the producer (contract code hash / I11, T21, wrong chain, checkpoint, successor, corrupt records) stay a sticky halt; node lag stays a wait", async () => {
+  const sticky = [
+    "dual-RPC Ethereum HTLC bytecode hash disagreement: primary=0xaa vs second=0xbb",
+    "pinned HTLC_CODE_HASH (0x01) or HTLC_POSEIDON_V2_CODE_HASH (0x02) does not match",
+    "T21 producer disagreement marker tripped: quoting and new locks halted",
+    "remote Parano1d mode: parano1d preflight: node reports testnet=true (isolated test network); quoting halted (active swaps keep running)",
+    "remote Parano1d mode: preflight or checkpoint check failed; quoting halted (active swaps keep running)",
+    "vault successor opening does not match embedded receipt successor",
+    "corrupt open_swaps accounting: unexpected end of file",
+  ];
+  const waits = [
+    "remote Parano1d mode: parano1d preflight: tip block header timestamp 1 trails wall clock 400 by 399 s (limit 300 s): node lags (F5); quoting halted (active swaps keep running)",
+    "price feed error: noid book stale",
+    // P2-1: the producer's own words for its Ethereum-type node (watchers.rs): a lag of that node, not a price problem
+    "stale Ethereum finalized block timestamp: lag 700s exceeds max 600s (block_time=1, now=701)",
+  ];
+  for (const reason of [...sticky, ...waits]) {
+    const dir = makeTempDir();
+    try {
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: N.generateSecretKey(),
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ mode: "dry-run", simulated: true, halted: true, halt_reasons: [reason], quotes: [] }),
+        relay: makeRelayMock(),
+        ethVerify: verifyEthEip191,
+        adapters: makeLiveAdapters(),
+      });
+      await exec.start(BASE_NOW);
+      const r = await exec.pollQuotes(BASE_NOW);
+      if (sticky.includes(reason)) {
+        assert.equal(r.code, "SNAPSHOT_HALTED", reason);
+        assert.equal(exec.state.halted, true, `sticky: ${reason}`);
+        assert.equal(exec.waiting, null);
+        // the same reason gone on the next snapshot does NOT resume: a human clears the halt
+        await exec.pollQuotes(BASE_NOW + 1);
+        assert.equal(exec.state.halted, true, `still halted: ${reason}`);
+      } else {
+        assert.equal(r.code, "PRODUCER_PAUSED", reason);
+        assert.equal(exec.state.halted, false, `a wait: ${reason}`);
+        const lag = exec.nodeLag();
+        if (/node lags/.test(reason)) assert.equal(lag.kind, "noid", reason);
+        else if (/stale Ethereum finalized/.test(reason)) assert.deepEqual({ kind: lag.kind, chain: lag.chain }, { kind: "evm", chain: null }, reason);
+        else assert.equal(lag, null, reason);
+      }
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+});
+
 // ------------------------------------------------------------------ 2. Full Mocked E2E sell-noid
 
 test("2. Full E2E sell-noid: publish -> take -> accept -> bob_addresses -> bundle -> checked -> fund-htlc (tombstone-first) -> reveal -> settle", async () => {
@@ -752,6 +953,405 @@ test("2. Full E2E sell-noid: publish -> take -> accept -> bob_addresses -> bundl
     assert.equal(outflow.dailyNoidMicro, 2_000_000n);
 
     await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+// ------------------------------------------------------------------ 2b / 2c. No tick, no funding before Bob's checked (found by the v0.8.0 taker real-binary E2E)
+
+/** A sell-noid take driven by a real taker HandoverV2 up to the maker's bundle: the maker's swap file exists, Bob has not joined. */
+async function upToBundle(dir, { reservation = false } = {}) {
+  const w = { clock: BASE_NOW, fundCalls: 0, fundTries: 0, fundLag: 0, ticks: 0, released: [], hashlockHex: "b2".repeat(32) };
+  const makerSk = N.generateSecretKey();
+  const takerSk = N.generateSecretKey();
+  const relay = makeRelayMock();
+  const quote = makeQuoteItem({ quote_id: "eth-eth-sell-t0-2b2b2b2b2b2b", side: "sell-noid", noid_micro: "2000000", quote_units: "200000000000000" });
+  const swapFile = path.join(dir, "alice.swap.json");
+  w.makeExec = () =>
+    new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => w.clock,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      vaultPath: path.join(dir, "mm-vault.json"),
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: { maxSwapNoidMicro: "5000000", maxHourlyNoidOutflowMicro: "10000000", maxDailyNoidOutflowMicro: "20000000" },
+      readQuotes: () => makeQuoteSnapshot({ now: w.clock, quotes: [quote] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      requireReservation: reservation,
+      adapters: makeLiveAdapters({
+        reserveSwap: async () => ({ ok: true }),
+        releaseSwap: async (a) => {
+          w.released.push({ id: a.swap.swap_id, outcome: a.outcome });
+          return { ok: true };
+        },
+        ledgerStatus: async () => ({ ok: true, reservations: [] }),
+        walletSetup: async () => ({ alice_noid: MAKER_NOID_SWAP, alice_counter_addr: MAKER_ETH_SWAP.address }),
+        prepareAlice: async (args) => {
+          const b = buildEthBundle({ hashlockHex: w.hashlockHex, hCreate: 1010, fillNoidMicro: args.fill_noid_micro, lockedQuoteUnits: args.locked_quote_units, bobNoid: args.bob_noid, bobEth: args.bob_counter_addr });
+          fs.writeFileSync(swapFile, "{}");
+          return { bundle_text: b.text, digest: b.digest, hashlock: b.hashlock, swap_file: swapFile };
+        },
+        fundHtlc: async () => {
+          w.fundTries += 1;
+          // F5: swap-cli refuses fund-htlc while the Parano1d node lags (nothing is sent)
+          if (w.fundLag > 0) {
+            w.fundLag -= 1;
+            throw new Error("swap-cli failed: error: Parano1d preflight failed (refusing fund-htlc): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)");
+          }
+          w.fundCalls += 1;
+          return { ok: true, status: "submitted", txid: "f2".repeat(32), submit: { verdict: "sent" } };
+        },
+        // swap-cli's tick for Alice in `created` (applied: it records the intent): fund the NOID; it cannot know whether Bob checked
+        tickSwap: async () => {
+          if (w.tickImpl) return w.tickImpl();
+          w.ticks += 1;
+          return { phase: "created", action: "FundNoid" };
+        },
+      }),
+    });
+  w.exec = w.makeExec();
+  await w.exec.start(w.clock);
+  const orderD = (await w.exec.pollQuotes(w.clock)).published[0].order_d;
+  w.taker = new HV2.HandoverV2({
+    maker: false,
+    order: { d: orderD, pubkey: w.exec.makerPub, side: "sell-noid", chain: "eth", network: "sepolia", asset: "ETH", noid_micro: quote.noid_micro, quote_units: quote.quote_units, maker_noid: MAKER_NOID, maker_quote_addr: MAKER_ETH.address },
+    ourKey: N.getPublicKey(takerSk),
+    own: { bobNoid: TAKER_NOID },
+    hcLeadMax: 50,
+    minTakePowBits: 16,
+    sessionsDir: path.join(dir, "taker-sessions"),
+  });
+  w.taker.fact("nothing_funded", true, w.clock);
+  w.send = async (out) => {
+    for (const m of out.send) {
+      w.clock += 1;
+      const { wrap } = HV2.wrapMessageV2(m.content, takerSk, m.to, { now: w.clock, backdateS: 0 });
+      await w.exec.handleGiftwrap(wrap, w.clock);
+    }
+  };
+  let cursor = 0;
+  w.nextFromMaker = () => {
+    const u = HV2.unwrapMessageV2(relay.wraps[cursor++], takerSk);
+    assert.equal(u.ok, true);
+    w.clock += 1;
+    return w.taker.receive({ from: u.author, content: u.content, at: w.clock });
+  };
+  w.signAll = async (out) => {
+    for (const a of out.actions) {
+      if (a.action !== "sign_message") continue;
+      const o = w.taker.helperResult("sign_message", { purpose: a.args.purpose, signature: signEthEip191(a.args.text, TAKER_ETH.priv) }, w.clock);
+      await w.send(o);
+      await w.signAll(o);
+    }
+  };
+  await w.send(w.taker.start(w.clock));
+  w.swapId = w.taker.snapshot().swapId;
+  // accept -> Bob's addresses -> the maker prepares (its swap file is made) and sends the bundle
+  await w.send(w.nextFromMaker());
+  const oWallet = w.taker.helperResult("wallet_setup_bob", { bob_counter_addr: TAKER_ETH.address }, w.clock);
+  await w.send(oWallet);
+  await w.signAll(oWallet);
+  assert.equal(w.exec.state.activeSwaps[w.swapId].swap_file_ready, true, "the maker's swap file exists: the settlement tick would run");
+  assert.equal(relay.wraps.length, 2, "accept and bundle were sent");
+  return w;
+}
+
+test("2b. sell-noid: no applied tick and no funding before Bob's signed checked (also across a restart, and with the hand-over snapshot lost); after checked, exactly one funding", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const { swapId } = w;
+    for (let i = 0; i < 3; i++) {
+      w.clock += 5;
+      const r = await w.exec.tickActiveSwaps(w.clock);
+      assert.equal(r.ok, true);
+      assert.equal(r.results.find((x) => x.swap_id === swapId).skipped, "awaiting_handover_check");
+    }
+    assert.equal(w.ticks, 0, "no applied tick (it would record a fund_noid intent) before Bob's checked");
+    await w.exec.stop();
+    w.exec = w.makeExec();
+    await w.exec.start(w.clock);
+    w.clock += 5;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.fundCalls, 0, "no funding before Bob's checked, before or after a restart");
+    assert.equal(w.ticks, 0);
+    const sw = w.exec.state.activeSwaps[swapId];
+    assert.equal(sw.funding_intent_recorded, false);
+    assert.equal(sw.handover_checked, false);
+    // a lost snapshot fails closed: the funding gate alone (second line) still refuses
+    const machine = w.exec._handovers.get(swapId);
+    w.exec._handovers.delete(swapId);
+    try {
+      assert.equal(w.exec._awaitingHandoverCheck({ ...sw, handover_snapshot: null }, null), true, "flagged, no machine, no snapshot: gated");
+      const res = await w.exec._executeFreshFunding({ ...sw, handover_snapshot: null }, null, w.hashlockHex, w.clock);
+      assert.equal(res.dispatched, "awaiting_handover_check");
+      assert.equal(w.fundCalls, 0);
+    } finally {
+      w.exec._handovers.set(swapId, machine);
+    }
+
+    // Bob joins and checks: the maker funds once; later ticks do not fund again
+    const oBundle = w.nextFromMaker();
+    assert.ok(oBundle.actions.some((a) => a.action === "read_tip"));
+    const oTip = w.taker.fact("tip", 1000, w.clock);
+    await w.send(oTip);
+    assert.ok(oTip.actions.some((a) => a.action === "join_bob"));
+    await w.send(w.taker.helperResult("join_bob", { exit_code: 0, digest: sha256Hex(w.taker.snapshot().bundle.text) }, w.clock));
+    await w.send(w.taker.fact("bob_deposit_covered", true, w.clock));
+    const oReady = w.taker.fact("bob_approval_in_force", true, w.clock);
+    await w.send(oReady);
+    await w.signAll(oReady);
+    assert.equal(w.fundCalls, 1, "funded once Bob's checked arrived");
+    assert.equal(w.exec.state.activeSwaps[swapId].handover_checked, true);
+    for (let i = 0; i < 2; i++) {
+      w.clock += 5;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    assert.ok(w.ticks >= 1, "the settlement tick runs once checked");
+    assert.equal(w.fundCalls, 1, "exactly one funding");
+    assert.equal(w.exec.state.halted, false);
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("2d. sell-noid, F5: fund-htlc refused on a lagging Parano1d node after Bob's check is a wait: no breaker count, no halt; the settlement tick funds exactly once when a fresh block lands", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const swapId = w.swapId;
+    w.fundLag = 1000;
+    const oBundle = w.nextFromMaker();
+    assert.ok(oBundle.actions.some((a) => a.action === "read_tip"));
+    await w.send(w.taker.fact("tip", 1000, w.clock));
+    await w.send(w.taker.helperResult("join_bob", { exit_code: 0, digest: sha256Hex(w.taker.snapshot().bundle.text) }, w.clock));
+    await w.send(w.taker.fact("bob_deposit_covered", true, w.clock));
+    const oReady = w.taker.fact("bob_approval_in_force", true, w.clock);
+    await w.send(oReady);
+    await w.signAll(oReady);
+    assert.ok(w.fundTries >= 1, "the funding was tried on Bob's check");
+    assert.equal(w.fundCalls, 0, "and refused: the node lags");
+    assert.equal(w.exec.state.activeSwaps[swapId].handover_checked, true);
+    assert.ok(w.exec.nodeLag(), "the lag is on record");
+    for (let i = 0; i < 2; i++) {
+      w.clock += 5;
+      const r = await w.exec.tickActiveSwaps(w.clock);
+      assert.ok(r.results.some((x) => x.swap_id === swapId && x.skipped === "node_lag"), JSON.stringify(r.results));
+    }
+    assert.equal(w.exec.state.consecutiveSettlementErrors, 0, "a lag never counts towards the breaker");
+    assert.equal(w.exec.state.halted, false);
+    // the next block: fund-htlc goes through, once
+    w.fundLag = 0;
+    for (let i = 0; i < 3; i++) {
+      w.clock += 5;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    assert.equal(w.fundCalls, 1, "funded exactly once");
+    assert.equal(Object.keys(w.exec.state.fundedSwapIds).length, 1);
+    assert.equal(w.exec.state.halted, false);
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("2e. P2-1 (v0.8.0 audit): an Ethereum node that lags is its own clock: clean NOID vault syncs never end it, a clean tick of that chain does; 30 unbroken minutes halt from the settlement tick (no price engine polling, as while draining)", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const swapId = w.swapId;
+    const oBundle = w.nextFromMaker();
+    assert.ok(oBundle.actions.some((a) => a.action === "read_tip"));
+    await w.send(w.taker.fact("tip", 1000, w.clock));
+    await w.send(w.taker.helperResult("join_bob", { exit_code: 0, digest: sha256Hex(w.taker.snapshot().bundle.text) }, w.clock));
+    await w.send(w.taker.fact("bob_deposit_covered", true, w.clock));
+    const oReady = w.taker.fact("bob_approval_in_force", true, w.clock);
+    await w.send(oReady);
+    await w.signAll(oReady);
+    assert.equal(w.fundCalls, 1, "funded on Bob's check");
+    let syncs = 0;
+    const realSync = w.exec.adapters.mmVaultSync;
+    w.exec.adapters.mmVaultSync = async (a) => {
+      syncs += 1;
+      return realSync(a);
+    };
+    const ETH_LAG = "eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)";
+    // swap-cli's tick JSON carries "now" and the Ethereum observation ("eth": latest_timestamp, and "second" with two nodes)
+    const lagTick = () => ({ phase: "funded", now: w.clock, eth: { latest_timestamp: w.clock - 700 }, action: { action: "wait", reason: ETH_LAG } });
+    const cleanTick = () => ({ phase: "funded", now: w.clock, eth: { latest_timestamp: w.clock - 12, second: { latest_timestamp: w.clock - 14 } }, action: { action: "wait", reason: "waiting for Bob's lock" } });
+    // a phase where swap-cli does not judge the head time (no lag in its words) is no clean read when the head is old
+    const quietLagTick = () => ({ phase: "funded", now: w.clock, eth: { latest_timestamp: w.clock - 12, second: { latest_timestamp: w.clock - 900 } }, action: { action: "wait", reason: "waiting for Bob's lock" } });
+    const cleared = [];
+    w.exec.on("node-lag-cleared", () => cleared.push(w.clock));
+
+    // a lag that no ticked swap reads any more (a hand-over read that lagged once) does not hold offers forever: it ends at the cycle's end
+    w.exec._noteNodeLag("engine:evm:base", "eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5)", w.clock);
+    w.tickImpl = cleanTick;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag(), null, "no Base swap was ticked: the Base lag ended");
+    cleared.length = 0;
+
+    // the Ethereum node lags; every tick syncs the NOID vault cleanly, and that never ends the Ethereum lag
+    w.tickImpl = lagTick;
+    w.clock += 30;
+    const first = w.clock;
+    await w.exec.tickActiveSwaps(w.clock);
+    for (let i = 0; i < 5; i++) {
+      w.clock += 30;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    assert.ok(syncs >= 6, `the vault synced cleanly on every tick (${syncs})`);
+    assert.deepEqual({ ...w.exec.nodeLag(), reason: "" }, { since: first, reason: "", kind: "evm", chain: "eth" });
+    assert.deepEqual(cleared, []);
+    assert.equal(w.exec.state.consecutiveSettlementErrors, 0);
+    // swap-cli's words say nothing, but the second node's head is 900 s old: the lag goes on, its clock is not restarted
+    w.tickImpl = quietLagTick;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag().since, first);
+    assert.match(w.exec.nodeLag().reason, /second Ethereum node: eth latest block time trails the clock by 900 s/);
+
+    // a clean tick of the Ethereum swap: the lag is over
+    w.tickImpl = cleanTick;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag(), null);
+    assert.deepEqual(cleared, [w.clock]);
+
+    // a NOID lag and an Ethereum lag are kept apart: a clean NOID sync ends only the NOID one
+    w.tickImpl = lagTick;
+    w.exec.adapters.mmVaultSync = async () => {
+      throw new Error("swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)");
+    };
+    w.clock += 30;
+    const from = w.clock;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(w.exec.nodeLag().since, from);
+    w.exec.adapters.mmVaultSync = realSync;
+    w.clock += 30;
+    await w.exec.tickActiveSwaps(w.clock);
+    assert.deepEqual({ ...w.exec.nodeLag(), reason: "" }, { since: from, reason: "", kind: "evm", chain: "eth" }, "the NOID lag ended, the Ethereum one goes on");
+
+    // unbroken: still a wait just before 30 minutes, then the settlement tick itself halts (with the Ethereum reason) and keeps ticking
+    while (w.clock + 60 < from + 1800) {
+      w.clock += 60;
+      const r = await w.exec.tickActiveSwaps(w.clock);
+      assert.notEqual(r.nodeLagHalted, true);
+    }
+    assert.equal(w.exec.state.halted, false);
+    w.clock = from + 1800;
+    const h = await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(h.nodeLagHalted, true);
+    assert.equal(w.exec.state.halted, true);
+    assert.ok(w.exec.state.haltReasons.includes("NODE_LAG_PERSISTENT"));
+    assert.ok(w.exec.state.haltReasons.some((r) => /eth latest block time trails the clock by 700 s/.test(r)), JSON.stringify(w.exec.state.haltReasons));
+    assert.equal(w.exec.state.consecutiveSettlementErrors, 0);
+    w.clock += 30;
+    const after = await w.exec.tickActiveSwaps(w.clock);
+    assert.ok(after.results.some((x) => x.swap_id === swapId), "the halted engine still ticks the active swap");
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("2f. P2-1: lagKindOf files every swap-cli lag message under its own node (wrapped or not); evmHeadLagOf judges the tick's head times", () => {
+  const { lagKindOf, evmHeadLagOf } = require("../lib/maker-executor");
+  const noid = [
+    "Parano1d tip header time trails wall clock by 400s (limit 300s)", // sol_engine.rs
+    "second Parano1d RPC tip header time trails wall clock by 400s (limit 300s)",
+    "swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1797041783 trails wall clock 1797042146 by 363 s (limit 300 s): node lags (F5)", // preflight.rs
+    "F5 second Parano1d node is not synced (synced = false)", // mm_vault_cli.rs
+    "F5 dual-node tip skew too large: primary tip=10, secondary tip=20 (skew=10 > 2)",
+    "F5 second node tip block header timestamp 1 trails wall clock 400 by 399 s (limit 300 s)",
+    "Parano1d tip header timestamp trails wall clock by 400s (limit 300s)", // main.rs
+    "second Parano1d RPC (--noid-rpc-2) tip header timestamp trails wall clock by 400s (limit 300s)",
+    "second Parano1d node is not synced (synced = false)", // maker/cli.rs
+    "noid tip header time trails the clock by 301 s (limit 300 s): the node lags (F5)", // engine.rs
+    "remote Parano1d mode: parano1d preflight: tip block header timestamp 1 trails wall clock 400 by 399 s (limit 300 s): node lags (F5); quoting halted (active swaps keep running)",
+    "swap-cli tick --eth-rpc on eth-sepolia: Parano1d tip header timestamp trails wall clock by 400s (limit 300s)",
+  ];
+  const evm = [
+    "eth latest block time trails the clock by 601 s (limit 600 s): the node lags (F5)", // engine.rs
+    "the Ethereum node lags, so its answer proves nothing: first Ethereum node: eth latest block time trails the clock by 601 s (limit 600 s): the node lags (F5)",
+    "the Ethereum node lags, so its empty answer proves nothing about a lock of ours: second Ethereum node: no head block time reported",
+    "waiting for the secret (or T_reveal); ALARM, THE ETHEREUM NODE LAGS: first Ethereum node: eth latest block time trails the clock by 700 s (limit 600 s): the node lags (F5). Bob cannot see Alice's reveal through it, and the NOID claim branch closes at D 5",
+    "stale Ethereum finalized block timestamp: lag 700s exceeds max 600s (block_time=1, now=701)", // maker/watchers.rs
+    "swap-cli failed: error: stale Ethereum finalized block timestamp: lag 700s exceeds max 600s",
+  ];
+  for (const m of noid) assert.equal(lagKindOf(m), "noid", m);
+  for (const m of evm) assert.equal(lagKindOf(m), "evm", m);
+  const swap = { chain: "base", network: "mainnet" };
+  assert.equal(evmHeadLagOf({ action: "Wait" }, swap), null, "no observation: no judgement");
+  assert.equal(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 1000 - 12 } }, { chain: "sol", network: "mainnet" }), null);
+  assert.deepEqual(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 400 } }, swap), { lag: null }, "600 s is the limit, not a lag");
+  assert.match(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 399 } }, swap).lag, /^first Ethereum node: eth latest block time trails the clock by 601 s/);
+  assert.match(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 990, second: { latest_timestamp: 0 } } }, swap).lag, /^second Ethereum node: no head block time reported/);
+  assert.deepEqual(evmHeadLagOf({ now: 1000, eth: { latest_timestamp: 1 } }, { chain: "eth", network: "rehearsal" }), { lag: null }, "a local chain makes no blocks while idle");
+});
+
+test("2g. P2-3 (v0.8.0 audit): a swap funded by a build from before the hand-over gate (no handover_checked, a snapshot short of checked) is still ticked, so it claims or refunds; an unfunded one stays gated", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir);
+    const { swapId } = w;
+    const sw = w.exec.state.activeSwaps[swapId];
+    const hv = w.exec._handovers.get(swapId);
+    assert.notEqual(hv.snapshot().checkedReached, true, "Bob has not checked");
+    // each funding marker on its own ends the gate, with the flag absent (old builds) or false
+    const legacy = { ...sw };
+    delete legacy.handover_checked;
+    assert.equal(w.exec._awaitingHandoverCheck(legacy, hv), true, "no marker: gated (fail closed)");
+    for (const mark of [{ funding_intent_recorded: true }, { funded_txid: "f2".repeat(32) }, { funding_attempt_kind: "fund_htlc" }, { counter_lock_recorded: true }]) {
+      assert.equal(w.exec._awaitingHandoverCheck({ ...legacy, ...mark }, hv), false, JSON.stringify(mark));
+      assert.equal(w.exec._awaitingHandoverCheck({ ...sw, ...mark, handover_snapshot: null }, null), false, `${JSON.stringify(mark)}, snapshot lost`);
+    }
+    // end to end: the old build funded it (intent recorded and a txid) without the flag: the settlement tick runs
+    w.clock += 5;
+    let r = await w.exec.tickActiveSwaps(w.clock);
+    assert.equal(r.results.find((x) => x.swap_id === swapId).skipped, "awaiting_handover_check");
+    delete sw.handover_checked;
+    sw.funding_intent_recorded = true;
+    sw.funded_txid = "f2".repeat(32);
+    w.clock += 5;
+    r = await w.exec.tickActiveSwaps(w.clock);
+    assert.notEqual(r.results.find((x) => x.swap_id === swapId).skipped, "awaiting_handover_check", JSON.stringify(r.results));
+    assert.ok(w.ticks >= 1, "the funded legacy swap is ticked");
+    assert.equal(w.fundCalls, 0, "and never funded again");
+    await w.exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("2c. sell-noid: a taker who cancels after the bundle ends the swap aborted, its reservation released, nothing funded, no tick", async () => {
+  const dir = makeTempDir();
+  try {
+    const w = await upToBundle(dir, { reservation: true });
+    w.clock += 5;
+    await w.exec.tickActiveSwaps(w.clock);
+    await w.send(w.taker.cancel("user", w.clock));
+    for (let i = 0; i < 2; i++) {
+      w.clock += 5;
+      await w.exec.tickActiveSwaps(w.clock);
+    }
+    await new Promise((r) => setImmediate(r));
+    const sw = w.exec.state.activeSwaps[w.swapId];
+    assert.equal(sw.terminal_phase, "aborted");
+    assert.equal(w.fundCalls, 0);
+    assert.equal(w.ticks, 0);
+    assert.deepEqual(w.released, [{ id: w.swapId, outcome: "aborted" }]);
+    assert.equal(w.exec.activeSwapCount(), 0);
+    assert.equal(w.exec.state.halted, false);
+    await w.exec.stop();
   } finally {
     rmrf(dir);
   }
@@ -1588,10 +2188,20 @@ test("6b. Consecutive errors, stale price feed, and snapshot halted=true each ha
       clock += 120;
       const staleRes = await exec.pollQuotes(clock);
       assert.equal(staleRes.ok, false);
-      assert.equal(staleRes.code, "STALE_PRICE_FEED");
-      assert.equal(exec.state.halted, true);
+      assert.equal(staleRes.code, "SNAPSHOT_STALE", "an old snapshot (the producer stopped) withdraws and waits (soak D2)");
+      assert.equal(exec.state.halted, false);
       assert.equal(exec.state.quoteMap[q.quote_id].status, "closed");
       assert.equal(relay.deletes.length, 1);
+      // a fresh snapshot resumes
+      snapTs = clock;
+      const fresh = await exec.pollQuotes(clock);
+      assert.equal(fresh.ok, true);
+      assert.equal(exec.waiting, null);
+      // a snapshot from the future is a clock problem: that still halts
+      snapTs = clock + 400;
+      const skew = await exec.pollQuotes(clock);
+      assert.equal(skew.code, "STALE_PRICE_FEED");
+      assert.equal(exec.state.halted, true);
 
       await exec.stop();
     } finally {
@@ -1633,9 +2243,9 @@ test("6b. Consecutive errors, stale price feed, and snapshot halted=true each ha
       clock += 5;
       const haltRes = await exec.pollQuotes(clock);
       assert.equal(haltRes.ok, false);
-      assert.equal(haltRes.code, "SNAPSHOT_HALTED");
-      assert.equal(exec.state.halted, true);
-      assert.ok(exec.state.haltReasons.includes("price_divergence"));
+      assert.equal(haltRes.code, "PRODUCER_PAUSED", "the producer's own halt waits (soak D2)");
+      assert.equal(exec.state.halted, false);
+      assert.deepEqual(exec.waiting.reasons, ["price_divergence"]);
       assert.equal(exec.state.quoteMap[q.quote_id].status, "closed");
       assert.equal(relay.deletes.length, 1);
 
@@ -2718,7 +3328,7 @@ test("11a. [C-1] Live start fails closed on missing required adapters, mainnet b
     relay.off = (ev) => relay.listeners.delete(ev);
 
     // 1. Missing any required adapter fails closed on start() in live mode
-    for (const omitted of ["walletSetup", "signMessage", "checkBobReady", "mmVaultSync", "mmVaultStatus"]) {
+    for (const omitted of ["walletSetup", "signMessage", "checkBobReady", "checkAliceGas", "mmVaultSync", "mmVaultStatus"]) {
       const partial = makeLiveAdapters();
       delete partial[omitted];
       const badExec = new MakerExecutor({
@@ -4124,6 +4734,8 @@ test("N-4. one vault mutex, idle throttle, clean-idle breaker reset, transient e
           await new Promise((r) => setTimeout(r, 15));
           active -= 1;
           if (failMode === "transient") throw new Error("mm-vault sync failed: transport: timed out waiting for the reply");
+          // Sepolia soak: a lagging node is transient too (it was a sticky CONSECUTIVE_ERRORS halt)
+          if (failMode === "lag") throw new Error("swap-cli failed: error: Parano1d preflight failed (refusing sync): tip block header timestamp 1796996807 trails wall clock 1796997139 by 332 s (limit 300 s): node lags (F5)");
           if (failMode === "hard") throw new Error("engine refused: state file is inconsistent");
           return fullVaultStatus();
         },
@@ -4157,6 +4769,13 @@ test("N-4. one vault mutex, idle throttle, clean-idle breaker reset, transient e
     assert.equal(exec.state.consecutiveSettlementErrors, 0);
     assert.equal(exec.state.halted, false);
     assert.ok(exec.status().degraded);
+    failMode = "lag";
+    for (let i = 0; i < 6; i++) {
+      clock.t += 1;
+      await exec.tickActiveSwaps(clock.t);
+    }
+    assert.equal(exec.state.consecutiveSettlementErrors, 0, "node lag never feeds the breaker");
+    assert.equal(exec.state.halted, false);
 
     // recovery: a clean sync clears the degraded state; the idle heartbeat is throttled to one per 45 s
     failMode = null;
@@ -4716,7 +5335,7 @@ test("Track 3B Audit [CRITICAL-1 + HIGH-1]: real-CLI MakerExecutor (supportedCha
     let clock = BASE_NOW;
     let fundHtlcCalls = 0;
 
-    // 1. Verify createCliAdapters exposes supportedChains: ["eth"] (frozen) and realCli: true
+    // 1. Verify createCliAdapters exposes supportedChains: the EVM chains (frozen) and realCli: true
     const realCliAdapters = createCliAdapters({
       live: false,
       swapCliBin: "/bin/false",
@@ -4726,7 +5345,7 @@ test("Track 3B Audit [CRITICAL-1 + HIGH-1]: real-CLI MakerExecutor (supportedCha
       singleNodeOk: true,
     });
     assert.equal(realCliAdapters.realCli, true);
-    assert.deepEqual(realCliAdapters.supportedChains, ["eth"]);
+    assert.deepEqual(realCliAdapters.supportedChains, ["eth", "base", "arbitrum"]);
     assert.equal(Object.isFrozen(realCliAdapters.supportedChains), true);
 
     const solAddr = makeSolKeypair("audit-sol-main").address;
@@ -4848,6 +5467,2815 @@ test("Track 3B Audit [CRITICAL-1 + HIGH-1]: real-CLI MakerExecutor (supportedCha
     assert.equal(Object.keys(exec.state.activeSwaps).length, 0, "zero active swaps created for sol/btc");
     assert.equal(fundHtlcCalls, 0, "zero fundHtlc calls for sol/btc");
 
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+// ------------------------------------------------------------------ v0.8.0 P1: deadline slack (T_slack) and per-swap gas
+
+test("v0.8.0 T_slack: a take the slack check refuses, cannot answer, or a power pause holds is declined as closed; no halt, no reservation", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    const relay = makeRelayMock();
+    const clock = BASE_NOW;
+    const q = makeQuoteItem({ quote_id: "eth-eth-sell-t0-slack0000001", noid_micro: "1000000", quote_units: "100000000000000", expires_at: BASE_NOW + 86_400 });
+    let answer = { ok: false, code: "deadline_slack", reason: "the reveal cutoff is 3400 s away" };
+    const reserved = [];
+    const slackCalls = [];
+    const exec = new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => clock,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: { maxSwapNoidMicro: "1500000", maxHourlyNoidOutflowMicro: "5000000", maxDailyNoidOutflowMicro: "5000000", maxConcurrentSwaps: 2, maxQuoteAgeS: 3600 },
+      readQuotes: () => makeQuoteSnapshot({ now: clock, quotes: [q] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      requireReservation: true,
+      requireTakeSlack: true,
+      adapters: makeLiveAdapters({
+        takeSlackCheck: async (a) => {
+          slackCalls.push(a.swap);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+        reserveSwap: async (a) => {
+          reserved.push(a.swap.swap_id);
+          return { ok: true };
+        },
+        releaseSwap: async () => ({ ok: true }),
+      }),
+    });
+    const refused = [];
+    exec.on("take-slack-refused", (d) => refused.push(d));
+    await exec.start(clock);
+    const orderD = (await exec.pollQuotes(clock)).published[0].order_d;
+    const take = () => makeSignedTakeWrap({ takerSk: N.generateSecretKey(), makerPub: exec.makerPub, orderD, fillNoidMicro: "1000000", quoteUnits: "100000000000000", now: clock });
+
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.deepEqual(slackCalls[0], { chain: "eth", network: q.network });
+    assert.equal(refused.at(-1).code, "deadline_slack");
+    answer = new Error("node unreachable");
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.equal(refused.at(-1).code, "unchecked");
+    answer = { ok: false, code: "Bad Code!" };
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.equal(refused.at(-1).code, "unchecked", "an odd code is not passed on");
+    assert.deepEqual(reserved, [], "nothing is reserved for a refused take");
+    assert.equal(Boolean(exec.state.halted), false, "a refused take never trips the halt latch");
+
+    // battery / suspend / lock screen reach the executor as new-work pauses: declined closed before any check
+    answer = { ok: true, window: {} };
+    await exec.pauseNewWork("battery");
+    const before = slackCalls.length;
+    assert.equal((await exec.handleGiftwrap(take().wrap, clock)).declined, "closed");
+    assert.equal(slackCalls.length, before, "a paused maker does not even ask");
+    exec.resumeNewWork("battery");
+
+    // with the slack there (and the quote published again after the pause withdrew it), the take goes on to its reservation
+    const re = await exec.pollQuotes(clock);
+    const d2 = re.published.length ? re.published[0].order_d : orderD;
+    const t = makeSignedTakeWrap({ takerSk: N.generateSecretKey(), makerPub: exec.makerPub, orderD: d2, fillNoidMicro: "1000000", quoteUnits: "100000000000000", now: clock });
+    const res = await exec.handleGiftwrap(t.wrap, clock);
+    assert.equal(res.accepted, true, JSON.stringify(res));
+    assert.deepEqual(reserved, [t.swapId]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.0 P1-5: a swap's Ethereum gas is summed from live.js results and released with its reservation, after the sweep", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    const relay = makeRelayMock();
+    const clock = BASE_NOW;
+    const q = makeQuoteItem({ quote_id: "eth-eth-sell-t0-gas000000001", noid_micro: "1000000", quote_units: "100000000000000", expires_at: BASE_NOW + 86_400 });
+    const released = [];
+    const order = [];
+    const exec = new MakerExecutor({
+      live: true,
+      autoSweepEth: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => clock,
+      powBits: 0,
+      minTakePowBits: 16,
+      wrapBackdateS: 0,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: { maxSwapNoidMicro: "1500000", maxHourlyNoidOutflowMicro: "5000000", maxDailyNoidOutflowMicro: "5000000", maxConcurrentSwaps: 2, maxQuoteAgeS: 3600 },
+      readQuotes: () => makeQuoteSnapshot({ now: clock, quotes: [q] }),
+      relay,
+      ethVerify: verifyEthEip191,
+      requireReservation: true,
+      adapters: makeLiveAdapters({
+        reserveSwap: async () => ({ ok: true }),
+        releaseSwap: async (a) => {
+          order.push("release");
+          released.push({ id: a.swap.swap_id, outcome: a.outcome, gasWeiSpent: a.gasWeiSpent });
+          return { ok: true };
+        },
+        sweepCounter: async () => {
+          order.push("sweep");
+          return { txHash: "0x" + "cc".repeat(32), gasCostWei: "7" };
+        },
+        ledgerStatus: async () => ({ ok: true, reservations: [] }),
+      }),
+    });
+    await exec.start(clock);
+    const orderD = (await exec.pollQuotes(clock)).published[0].order_d;
+    const t = makeSignedTakeWrap({ takerSk: N.generateSecretKey(), makerPub: exec.makerPub, orderD, fillNoidMicro: "1000000", quoteUnits: "100000000000000", now: clock });
+    assert.equal((await exec.handleGiftwrap(t.wrap, clock)).accepted, true);
+    const swap = exec.state.activeSwaps[t.swapId];
+    exec._addGasSpent(swap, { gasCostWei: "21000000000000" }); // the claim
+    exec._addGasSpent(swap, { gasCostWei: "5" }); // a fee bump
+    for (const bad of [{ gasCostWei: "-1" }, { gasCostWei: "1e9" }, { gasCostWei: 12 }, { gasCostWei: "01" }, {}, null]) exec._addGasSpent(swap, bad);
+    assert.equal(swap.gas_wei_spent, "21000000000005");
+    // the state file schema takes it, and refuses anything but decimal wei
+    const st = require("../lib/maker-executor-state");
+    st.validateExecutorState(JSON.parse(JSON.stringify(exec.state)));
+    const broken = JSON.parse(JSON.stringify(exec.state));
+    broken.activeSwaps[t.swapId].gas_wei_spent = "0x10";
+    assert.throws(() => st.validateExecutorState(broken), /gas_wei_spent/);
+
+    swap.swap_file_ready = true;
+    await exec._finalizeSwapTerminal(swap, "settled", clock + 10);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(order, ["sweep", "release"], "released once its own transactions are done");
+    assert.deepEqual(released, [{ id: t.swapId, outcome: "settled", gasWeiSpent: "21000000000012" }]);
+
+    // reconcile after a restart passes what the swap record holds
+    exec.adapters.ledgerStatus = async () => ({ ok: true, reservations: [{ id: t.swapId, status: "open" }] });
+    const r = await exec.reconcileReservations();
+    assert.deepEqual(r.released, [{ id: t.swapId, outcome: "settled" }]);
+    assert.equal(released.at(-1).gasWeiSpent, "21000000000012");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.0 L2: a live Base or Arbitrum quote (with its gas reservation) is published at the maker's Ethereum address, on its own chain", async () => {
+  for (const [chain, asset, units] of [["base", "USDC", "5000000"], ["arbitrum", "ETH", "100000000000000"]]) {
+    const dir = makeTempDir();
+    try {
+      const relay = makeRelayMock();
+      const clock = BASE_NOW;
+      const quote = { ...makeQuoteItem({ quote_id: `${chain}-sell-t0-l2test0001`, chain, network: "mainnet", asset, quote_units: units }), gas_reserved_wei: "20000000000000" };
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: N.generateSecretKey(),
+        now: () => clock,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        allowProduction: true,
+        addresses: { makerNoid: MAKER_NOID, ethAddress: MAKER_ETH.address },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: clock, quotes: [quote] }),
+        relay,
+        ethVerify: verifyEthEip191,
+        adapters: { ...makeLiveAdapters(), realCli: true, supportedChains: Object.freeze(["eth", "base", "arbitrum"]) },
+      });
+      await exec.start(clock);
+      const res = await exec.pollQuotes(clock);
+      assert.deepEqual(res.skipped, [], `${chain}: ${JSON.stringify(res)}`);
+      assert.equal(res.published.length, 1, chain);
+      const entry = Object.values(exec.state.quoteMap)[0];
+      assert.equal(entry.chain, chain);
+      assert.equal(entry.network, "mainnet");
+      assert.equal(entry.maker_quote_addr.toLowerCase(), MAKER_ETH.address.toLowerCase(), "the maker's one EVM address");
+      assert.equal(entry.gas_reserved_wei, "20000000000000");
+      await exec.stop();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("soak P0: live sell-noid MakerExecutor.start() and prepareAlice() fail closed if makerNoid/aliceNoid disagrees with on-disk vault recovery_key_hex", async () => {
+  const dir = makeTempDir();
+  try {
+    const vaultPath = path.join(dir, "mm-vault.json");
+    const coldNoid = "o1" + "c".repeat(58);
+    const hotNoid = "o1" + "h".repeat(58);
+    fs.writeFileSync(
+      vaultPath,
+      JSON.stringify({ params: { spending_key_hex: hotNoid, recovery_key_hex: coldNoid } }),
+      { mode: 0o600 },
+    );
+
+    const execBad = new MakerExecutor({
+      live: true,
+      preset: "miner-auto-sell",
+      stateDir: path.join(dir, "state-bad"),
+      nostrSecret: N.generateSecretKey(),
+      now: () => BASE_NOW,
+      vaultPath,
+      addresses: { makerNoid: hotNoid, ethAddress: MAKER_ETH.address },
+      limits: DEFAULT_LIVE_LIMITS,
+      relay: makeRelayMock(),
+      adapters: makeLiveAdapters(),
+    });
+    await assert.rejects(
+      execBad.start(BASE_NOW),
+      (e) => e && e.code === "VAULT_RECOVERY_MISMATCH" && /does not match vault cold recovery_key/.test(e.message),
+    );
+
+    const execGood = new MakerExecutor({
+      live: true,
+      preset: "miner-auto-sell",
+      stateDir: path.join(dir, "state-good"),
+      nostrSecret: N.generateSecretKey(),
+      now: () => BASE_NOW,
+      vaultPath,
+      addresses: { makerNoid: coldNoid, ethAddress: MAKER_ETH.address },
+      limits: DEFAULT_LIVE_LIMITS,
+      relay: makeRelayMock(),
+      adapters: makeLiveAdapters(),
+    });
+    await execGood.start(BASE_NOW);
+    await execGood.stop();
+
+    const cli = createCliAdapters({
+      live: true,
+      vaultPath,
+      execFn: async () => {
+        throw new Error("should not invoke subprocess on recovery mismatch");
+      },
+    });
+    await assert.rejects(
+      cli.prepareAlice(
+        {
+          alice_noid: hotNoid,
+          alice_counter_addr: MAKER_ETH.address,
+          bob_noid: "o1" + "b".repeat(58),
+          bob_counter_addr: "0x" + "22".repeat(20),
+          fill_noid_micro: "5000000",
+          locked_quote_units: "100000000000000",
+          h_create: 1000,
+        },
+        {
+          swap_id: "aa".repeat(16),
+          chain: "eth",
+          network: "sepolia",
+          asset: "ETH",
+          swap_file: path.join(dir, "s.swap.json"),
+          bundle_file: path.join(dir, "s.bundle.json"),
+          vault_path: vaultPath,
+        },
+      ),
+      (e) => e && e.code === "VAULT_RECOVERY_MISMATCH",
+    );
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("soak P1: backoff ticks observe read-only; held fund_noid retries after funding_retry_after when cancel is refused only for min_cancel_age_s", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "e5".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", phase: "created" }]);
+
+    const tickCalls = [];
+    const fundCalls = [];
+    let heldSince = null;
+    let fundAnswer = {
+      ok: false,
+      status: "refused_before_persist",
+      pending: false,
+      refused_reason: "exceeds remaining period budget",
+    };
+
+    const exec = nExecutor(
+      dir,
+      {
+        tickSwap: async (_swap, ts, opts) => {
+          tickCalls.push({ ts, readOnly: opts && opts.readOnly === true });
+          if (heldSince !== null) {
+            return {
+              phase: "created",
+              phase_after: "created",
+              action: { action: "wait", reason: "fund_noid intent pending" },
+              intent: { status: "held", intent: { action: "fund_noid", decided_at: heldSince, params: {} } },
+              notes: ["held: fresh decision was fund_noid"],
+            };
+          }
+          if (!(opts && opts.readOnly === true)) heldSince = ts;
+          return {
+            phase: "created",
+            phase_after: "created",
+            action: { action: "fund_noid" },
+            intent: { status: opts && opts.readOnly ? "none" : "recorded" },
+          };
+        },
+        fundHtlc: async ({ retryPending }) => {
+          fundCalls.push({ retryPending, t: clock.t });
+          if (retryPending) return { ok: true, status: "no_pending_tx", pending: false };
+          return fundAnswer;
+        },
+        cancelIntent: async () => ({
+          cancelled: false,
+          refused: true,
+          message: "not cancelling: the fund_noid intent is 35 s old, younger than 600 s (REVIEW-3 F3)",
+        }),
+      },
+      clock,
+    );
+    exec.on("alert", () => {});
+    await exec.start(clock.t);
+
+    // 1. First tick records pending_intent on disk, attempts fresh fund, gets transient refusal -> count=1, retry_after=t+30
+    const r1 = await exec.tickActiveSwaps(clock.t);
+    assert.equal(r1.results[0].dispatched, "fund_noid_refused");
+    assert.equal(exec.state.activeSwaps[sid].funding_refusal_count, 1);
+    assert.equal(exec.state.activeSwaps[sid].needs_operator_attention, undefined, "transient refusal #1 does not immediately flag");
+
+    // 2. Inside backoff (t+5): tickSwap is called readOnly=true and no fresh fund runs
+    clock.t += 5;
+    const r2 = await exec.tickActiveSwaps(clock.t);
+    assert.equal(tickCalls.at(-1).readOnly, true, "tick during funding backoff uses readOnly: true");
+    assert.equal(r2.results[0].dispatched, "fund_noid_backoff");
+    assert.equal(fundCalls.filter((c) => !c.retryPending).length, 1);
+
+    // 3. Past funding_retry_after (t+35, STILL < 600s min_cancel_age_s!): held intent reconciler proves vault idle,
+    //    cancelIntent refuses for min_cancel_age_s, and fresh decision is still fund_noid -> retries funding!
+    clock.t += 30;
+    const r3 = await exec.tickActiveSwaps(clock.t);
+    assert.equal(tickCalls.at(-1).readOnly, false);
+    assert.equal(r3.results[0].dispatched, "fund_noid_refused");
+    assert.equal(exec.state.activeSwaps[sid].funding_refusal_count, 2, "funding retried past funding_retry_after without waiting 600s");
+    assert.equal(fundCalls.filter((c) => !c.retryPending).length, 2);
+
+    // 4. Once the vault accepts after next backoff (t+60 more), funding commits cleanly and clears refusal fields
+    fundAnswer = { ok: true, status: "submitted", txid: "ef".repeat(32), submit: { verdict: "sent" }, pending: true };
+    clock.t += 65;
+    const r4 = await exec.tickActiveSwaps(clock.t);
+    assert.equal(r4.results[0].dispatched, "fund_noid");
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, "ef".repeat(32));
+    assert.equal(exec.state.activeSwaps[sid].funding_refusal_count, 0);
+    assert.equal(exec.state.activeSwaps[sid].funding_last_refusal, null);
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("soak P1: deterministic permanent funding refusal flags needs_operator_attention immediately on refusal #1 and redacts paths/URLs", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "e6".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", phase: "created" }]);
+    const alerts = [];
+    const exec = nExecutor(
+      dir,
+      {
+        tickSwap: async () => ({ phase: "created", phase_after: "created", action: { action: "fund_noid" }, intent: { status: "recorded" } }),
+        fundHtlc: async () => ({
+          ok: false,
+          status: "refused_before_persist",
+          pending: false,
+          refused_reason:
+            "HTLC recovery_recipient (o1lyvz) does not match vault cold recovery_key (o10sf2) in /Users/cash/maker/mm-vault.json via https://node.example/rpc",
+        }),
+      },
+      clock,
+    );
+    exec.on("alert", (a) => alerts.push(a));
+    await exec.start(clock.t);
+    const r1 = await exec.tickActiveSwaps(clock.t);
+    assert.equal(r1.results[0].dispatched, "fund_noid_refused");
+    const sw = exec.state.activeSwaps[sid];
+    assert.equal(sw.funding_refusal_count, 1);
+    assert.equal(sw.needs_operator_attention, true, "permanent refusal flags operator attention immediately on refusal #1");
+    assert.match(sw.operator_attention_reason, /permanently refused/i);
+    assert.doesNotMatch(sw.funding_last_refusal, /\/Users\/cash|node\.example/);
+    assert.match(sw.funding_last_refusal, /<path>/);
+    assert.match(sw.funding_last_refusal, /https:\/\/<redacted>/);
+    assert.ok(alerts.some((a) => a.code === "FUNDING_REFUSED"));
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("expired fund_htlc cleared by 18-block-finality mmVaultSync releases tombstones, retries under held intent (<600s), and survives restart schema check", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "e7".repeat(32);
+    const hl = "b7".repeat(32);
+    const tx1 = "11".repeat(32);
+    const tx2 = "22".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", side: "sell-noid", phase: "created", hashlock: hl }]);
+    let heldSince = null;
+    let syncRes = {
+      ok: true,
+      vault_id: "v1",
+      busy_pending_tx: false,
+      closed: false,
+      remaining_budget_micronoid: 100_000_000,
+      tip_height: 500_000,
+    };
+    let nextTx = tx1;
+    const fundCalls = [];
+    const expiredEvents = [];
+
+    const exec = nExecutor(
+      dir,
+      {
+        mmVaultSync: async () => syncRes,
+        tickSwap: async (_swap, ts, opts) => {
+          if (heldSince !== null) {
+            return {
+              phase: "created",
+              phase_after: "created",
+              action: { action: "wait", reason: "fund_noid intent pending" },
+              intent: { status: "held", intent: { action: "fund_noid", decided_at: heldSince, params: {} } },
+              notes: ["held: fresh decision was fund_noid"],
+            };
+          }
+          if (!(opts && opts.readOnly === true)) heldSince = ts;
+          return {
+            phase: "created",
+            phase_after: "created",
+            action: { action: "fund_noid" },
+            intent: { status: "recorded" },
+          };
+        },
+        fundHtlc: async ({ retryPending }) => {
+          fundCalls.push({ retryPending, t: clock.t });
+          if (retryPending) return { ok: true, status: "no_pending_tx", pending: false };
+          return { ok: true, status: "submitted", txid: nextTx, submit: { verdict: "sent" }, pending: true };
+        },
+        cancelIntent: async () => ({
+          cancelled: false,
+          refused: true,
+          message: "not cancelling: the fund_noid intent is 540 s old, younger than 600 s (REVIEW-3 F3)",
+        }),
+      },
+      clock,
+    );
+    exec.on("funding-expired-retry", (ev) => expiredEvents.push(ev));
+    await exec.start(clock.t);
+
+    // 1. First funding succeeds with tx1 and burns tombstones + outflowLedger entry.
+    const r1 = await exec.tickActiveSwaps(clock.t);
+    assert.equal(r1.results[0].dispatched, "fund_noid");
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, tx1);
+    assert.equal(exec.state.fundedSwapIds[sid].txid, tx1);
+    assert.equal(exec.state.fundedHashlocks[hl].txid, tx1);
+    assert.equal(exec.state.outflowLedger.entries.filter((e) => e.swap_id === sid).length, 1);
+
+    // 2. 18 blocks later (540s, still < 600s min_cancel_age_s): mmVaultSync reports cleared_expired_pending_tx for tx1.
+    clock.t += 540;
+    nextTx = tx2;
+    let firstTickSync = true;
+    exec.adapters.mmVaultSync = async () => {
+      if (firstTickSync) {
+        firstTickSync = false;
+        return {
+          ...syncRes,
+          reconciled_action: "cleared_expired_pending_tx",
+          cleared_pending_txid: tx1.toUpperCase(),
+          cleared_pending_kind: "fund_htlc",
+        };
+      }
+      return syncRes;
+    };
+
+    const r2 = await exec.tickActiveSwaps(clock.t);
+    assert.equal(expiredEvents.length, 1);
+    assert.deepEqual(expiredEvents[0], { swap_id: sid, expired_txid: tx1, retries: 1 });
+    assert.equal(r2.results[0].dispatched, "fund_noid", "retried fresh funding under held intent without waiting 600s");
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, tx2);
+    assert.equal(exec.state.activeSwaps[sid].funding_expired_retries, 1);
+    assert.equal(exec.state.activeSwaps[sid].funding_last_expired_txid, tx1);
+    assert.equal(exec.state.fundedSwapIds[sid].txid, tx2);
+    assert.equal(exec.state.fundedHashlocks[hl].txid, tx2);
+    assert.equal(exec.state.outflowLedger.entries.filter((e) => e.swap_id === sid).length, 1);
+    assert.equal(fundCalls.filter((c) => !c.retryPending).length, 2);
+    await exec.stop();
+
+    // 3. Restart strict schema validation preserves funding_expired_retries and funding_last_expired_txid.
+    const exec2 = nExecutor(dir, { mmVaultSync: async () => syncRes }, clock);
+    await exec2.start(clock.t + 10);
+    assert.equal(exec2.state.activeSwaps[sid].funding_expired_retries, 1);
+    assert.equal(exec2.state.activeSwaps[sid].funding_last_expired_txid, tx1);
+    assert.equal(exec2.state.activeSwaps[sid].funded_txid, tx2);
+    await exec2.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("expired funding reconciliation preserves double-fund safety when txid/kind/action/vault/hashlock do not match", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "e8".repeat(32);
+    const otherSid = "e9".repeat(32);
+    const hl = "b8".repeat(32);
+    const tx1 = "33".repeat(32);
+    const otherTx = "44".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", side: "sell-noid", phase: "created", hashlock: hl, funded_txid: tx1, funding_intent_recorded: true }]);
+    const exec = nExecutor(dir, {}, clock);
+    await exec.start(clock.t);
+
+    // Seed matching tombstones for sid + hashlock.
+    exec.state.fundedSwapIds[sid] = { recorded_at: clock.t, kind: "fund_htlc", txid: tx1, hashlock: hl };
+    exec.state.fundedHashlocks[hl] = { swap_id: sid, recorded_at: clock.t, kind: "fund_htlc", txid: tx1 };
+
+    const assertUntouched = (msg) => {
+      assert.equal(exec.state.activeSwaps[sid].funded_txid, tx1, msg);
+      assert.equal(exec.state.activeSwaps[sid].funding_intent_recorded, true, msg);
+      assert.equal(exec.state.fundedSwapIds[sid].txid, tx1, msg);
+      assert.equal(exec.state.fundedHashlocks[hl].txid, tx1, msg);
+    };
+
+    // Wrong txid -> never release.
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      reconciled_action: "cleared_expired_pending_tx",
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: otherTx,
+    }, clock.t);
+    assertUntouched("mismatched txid must not release");
+
+    // Wrong kind ("recover") -> never release.
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      reconciled_action: "cleared_expired_pending_tx",
+      cleared_pending_kind: "recover",
+      cleared_pending_txid: tx1,
+    }, clock.t);
+    assertUntouched("recover kind must not release");
+
+    // Wrong action -> never release.
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      reconciled_action: "pending_in_flight",
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: tx1,
+    }, clock.t);
+    assertUntouched("non-cleared action must not release");
+
+    // Wrong vault path -> never release.
+    exec._reconcileExpiredFundingFromSync("/tmp/other-vault.json", {
+      reconciled_action: "cleared_expired_pending_tx",
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: tx1,
+    }, clock.t);
+    assertUntouched("different vaultPath must not release");
+
+    // Mismatched tombstone txid -> fail closed, never release!
+    exec.state.fundedSwapIds[sid].txid = otherTx;
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      reconciled_action: "cleared_expired_pending_tx",
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: tx1,
+    }, clock.t);
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, tx1, "mismatched fundedSwapIds.txid must not release");
+    assert.equal(exec.state.fundedSwapIds[sid].txid, otherTx);
+
+    // Another swap's hashlock entry must NEVER be clobbered even when sid itself releases!
+    exec.state.fundedSwapIds[sid].txid = tx1;
+    exec.state.fundedHashlocks[hl] = { swap_id: otherSid, recorded_at: clock.t, kind: "fund_htlc", txid: otherTx };
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      reconciled_action: "cleared_expired_pending_tx",
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: tx1,
+    }, clock.t);
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, null);
+    assert.equal(exec.state.fundedSwapIds[sid], undefined);
+    assert.equal(exec.state.fundedHashlocks[hl].swap_id, otherSid, "another swap's hashlock tombstone must remain intact");
+    assert.equal(exec.state.fundedHashlocks[hl].txid, otherTx);
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("expired funding retry cap (MAX_EXPIRED_FUNDING_RETRIES=3) flags FUNDING_EXPIRED and startup sync reconciles cleanly", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sidCap = "ea".repeat(32);
+    const sidStart = "eb".repeat(32);
+    const hlCap = "ba".repeat(32);
+    const hlStart = "bb".repeat(32);
+    const txCap = "55".repeat(32);
+    const txStart = "66".repeat(32);
+    seedNSwapState(dir, [
+      {
+        swap_id: sidCap,
+        role: "alice",
+        side: "sell-noid",
+        phase: "created",
+        hashlock: hlCap,
+        funded_txid: txCap,
+        funding_intent_recorded: true,
+        funding_expired_retries: 3,
+      },
+      {
+        swap_id: sidStart,
+        role: "alice",
+        side: "sell-noid",
+        phase: "created",
+        hashlock: hlStart,
+        funded_txid: txStart,
+        funding_intent_recorded: true,
+      },
+    ]);
+    // Seed tombstones on disk before startup sync runs.
+    const stPath = path.join(dir, "maker-executor-state.json");
+    const raw = JSON.parse(fs.readFileSync(stPath, "utf8"));
+    raw.fundedSwapIds[sidCap] = { recorded_at: clock.t, kind: "fund_htlc", txid: txCap, hashlock: hlCap };
+    raw.fundedHashlocks[hlCap] = { swap_id: sidCap, recorded_at: clock.t, kind: "fund_htlc", txid: txCap };
+    raw.fundedSwapIds[sidStart] = { recorded_at: clock.t, kind: "fund_htlc", txid: txStart, hashlock: hlStart };
+    raw.fundedHashlocks[hlStart] = { swap_id: sidStart, recorded_at: clock.t, kind: "fund_htlc", txid: txStart };
+    fs.writeFileSync(stPath, JSON.stringify(raw), { mode: 0o600 });
+
+    const alerts = [];
+    const retries = [];
+    const exec = nExecutor(
+      dir,
+      {
+        mmVaultSync: async () => ({
+          ok: true,
+          vault_id: "v1",
+          busy_pending_tx: false,
+          closed: false,
+          remaining_budget_micronoid: 100_000_000,
+          tip_height: 500_000,
+          reconciled_action: "cleared_expired_pending_tx",
+          cleared_pending_kind: "fund_htlc",
+          cleared_pending_txid: txStart,
+        }),
+      },
+      clock,
+    );
+    exec.on("alert", (a) => alerts.push(a));
+    exec.on("funding-expired-retry", (e) => retries.push(e));
+    // Startup sync must reconcile sidStart cleanly without throwing NOT_STARTED.
+    await exec.start(clock.t);
+    assert.equal(exec.state.activeSwaps[sidStart].funded_txid, null);
+    assert.equal(exec.state.activeSwaps[sidStart].funding_expired_retries, 1);
+    assert.equal(exec.state.activeSwaps[sidStart].funding_last_expired_txid, txStart);
+    assert.equal(exec.state.fundedSwapIds[sidStart], undefined);
+    assert.equal(retries.length, 1);
+
+    // Retry cap: sidCap already at 3 retries -> flag FUNDING_EXPIRED, do NOT release tombstones.
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      reconciled_action: "cleared_expired_pending_tx",
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: txCap,
+    }, clock.t + 10);
+    assert.equal(exec.state.activeSwaps[sidCap].funded_txid, txCap, "capped swap keeps funded_txid");
+    assert.equal(exec.state.fundedSwapIds[sidCap].txid, txCap, "capped swap keeps tombstone");
+    assert.equal(exec.state.activeSwaps[sidCap].needs_operator_attention, true);
+    assert.match(exec.state.activeSwaps[sidCap].operator_attention_reason, /^FUNDING_EXPIRED:/);
+    assert.ok(alerts.some((a) => a.code === "FUNDING_EXPIRED" && a.swap_id === sidCap));
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("createCliAdapters passes --submit-rpc to mm-vault fund-htlc for every configured submitRpcs URL", async () => {
+  const seen = [];
+  const adapters = createCliAdapters({
+    live: true,
+    noidRpc: "http://127.0.0.1:9601",
+    noidRpc2: "https://rpc2.example/noid",
+    submitRpcs: [" https://rpc2.example/noid "],
+    vaultPath: "/tmp/v.json",
+    spendingWallet: "/tmp/s.wallet",
+    execFn: async (bin, args) => {
+      seen.push({ bin, args });
+      return {
+        stdout: JSON.stringify({ ok: true, status: "submitted", txid: "aa".repeat(32), submit: { verdict: "sent" } }),
+        stderr: "",
+        json: { ok: true, status: "submitted", txid: "aa".repeat(32), submit: { verdict: "sent" } },
+      };
+    },
+  });
+  await adapters.fundHtlc({ bundleFile: "/tmp/alice.bundle.json" });
+  assert.equal(seen.length, 1);
+  const args = seen[0].args;
+  const idx = args.indexOf("--submit-rpc");
+  assert.ok(idx >= 0, "fund-htlc receives --submit-rpc");
+  assert.equal(args[idx + 1], "https://rpc2.example/noid");
+  assert.ok(args.includes("--transport") && args[args.indexOf("--transport") + 1] === "curl");
+});
+
+test("P0 #1A: dropped reveal tx (nothing to replace / no pending transaction) clears stale hash and immediately resends without --replace, bounded by retry cap", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sidDrop = "f1".repeat(32);
+    const sidClaimed = "f2".repeat(32);
+    const sidMined = "f3".repeat(32);
+    const sidCap = "f4".repeat(32);
+    const txDrop1 = "0x" + "11".repeat(32);
+    const txDropFresh = "0x" + "12".repeat(32);
+    const txClaimed = "0x" + "21".repeat(32);
+    const txMined = "0x" + "31".repeat(32);
+    const txCap = "0x" + "41".repeat(32);
+
+    seedNSwapState(dir, [
+      { swap_id: sidDrop, role: "alice", phase: "lock_final", reveal_tx_hash: txDrop1, reveal_sent_at: BASE_NOW - 200 },
+      { swap_id: sidClaimed, role: "alice", phase: "lock_final", reveal_tx_hash: txClaimed, reveal_sent_at: BASE_NOW - 200 },
+      { swap_id: sidMined, role: "alice", phase: "lock_final", reveal_tx_hash: txMined, reveal_sent_at: BASE_NOW - 200 },
+      { swap_id: sidCap, role: "alice", phase: "lock_final", reveal_tx_hash: txCap, reveal_sent_at: BASE_NOW - 200, reveal_resend_count: 4 },
+    ]);
+
+    const calls = [];
+    const resentEvents = [];
+    const alerts = [];
+    const exec = nExecutor(
+      dir,
+      {
+        tickSwap: async () => heldTick("reveal_eth", BASE_NOW - 300, { late_cutoff: BASE_NOW + 1800 }),
+        revealCounter: async (swap, _t, _n, opts) => {
+          calls.push({ id: swap.swap_id, replace: opts.replace, replaceTx: opts.replaceTx, feeEscalation: opts.feeEscalation });
+          if (swap.swap_id === sidDrop) {
+            if (opts.replace) {
+              throw new Error("--replace: 0xabc has no pending transaction (latest nonce 4 = pending nonce 4); nothing to replace; refusing (send the claim without --replace)");
+            }
+            return { txHash: txDropFresh };
+          }
+          if (swap.swap_id === sidClaimed) {
+            if (opts.replace) {
+              throw new Error("--replace: 0xabc has no pending transaction; nothing to replace; refusing");
+            }
+            throw new Error("lock is already claimed");
+          }
+          if (swap.swap_id === sidMined) {
+            throw new Error("tx already mined in block 12345");
+          }
+          if (swap.swap_id === sidCap) {
+            throw new Error("--replace: 0xabc has no pending transaction; nothing to replace; refusing");
+          }
+          return { txHash: "0x" + "ff".repeat(32) };
+        },
+      },
+      clock,
+    );
+    exec.on("reveal-resent", (ev) => resentEvents.push(ev));
+    exec.on("alert", (a) => alerts.push(a));
+    await exec.start(clock.t);
+    const res = await exec.tickActiveSwaps(clock.t);
+
+    assert.equal(res.ok, true, "dropped/mined reveal handling must never count as settlement error");
+    assert.equal(exec.state.halted, false);
+    assert.equal(exec.state.consecutiveSettlementErrors, 0);
+
+    // 1. sidDrop: --replace failed with nothing to replace -> cleared hash & immediately resent fresh with replace: false!
+    const dropCalls = calls.filter((c) => c.id === sidDrop);
+    assert.equal(dropCalls.length, 2);
+    assert.equal(dropCalls[0].replace, true);
+    assert.equal(dropCalls[0].replaceTx, txDrop1);
+    assert.equal(dropCalls[1].replace, false);
+    assert.equal(dropCalls[1].replaceTx, null);
+    assert.equal(exec.state.activeSwaps[sidDrop].reveal_tx_hash, txDropFresh);
+    assert.equal(exec.state.activeSwaps[sidDrop].reveal_resend_count, 1);
+    assert.equal(exec.state.activeSwaps[sidDrop].reveal_bump_count, 0);
+    assert.equal(resentEvents.length, 1);
+    assert.equal(resentEvents[0].previous_tx_hash, txDrop1);
+    assert.equal(resentEvents[0].tx_hash, txDropFresh);
+
+    // 2. sidClaimed: dropped-tx fresh retry hit "lock is already claimed" -> clean no-op, hash cleared, zero engine errors.
+    const claimedCalls = calls.filter((c) => c.id === sidClaimed);
+    assert.equal(claimedCalls.length, 2);
+    assert.equal(claimedCalls[1].replace, false);
+    assert.equal(exec.state.activeSwaps[sidClaimed].reveal_tx_hash, null);
+    assert.equal(exec.state.activeSwaps[sidClaimed].reveal_resend_count, 1);
+
+    // 3. sidMined: "already mined" keeps reveal_tx_hash and does NOT resend.
+    const minedCalls = calls.filter((c) => c.id === sidMined);
+    assert.equal(minedCalls.length, 1);
+    assert.equal(exec.state.activeSwaps[sidMined].reveal_tx_hash, txMined);
+    assert.equal(exec.state.activeSwaps[sidMined].reveal_sent_at, clock.t);
+
+    // 4. sidCap: at MAX_REVEAL_RESEND_RETRIES (4) -> stops resending and flags REVEAL_RESEND_EXHAUSTED!
+    const capCalls = calls.filter((c) => c.id === sidCap);
+    assert.equal(capCalls.length, 1, "capped swap must not fire a 5th fresh resend");
+    assert.equal(exec.state.activeSwaps[sidCap].reveal_tx_hash, null);
+    assert.equal(exec.state.activeSwaps[sidCap].needs_operator_attention, true);
+    assert.match(exec.state.activeSwaps[sidCap].operator_attention_reason, /^REVEAL_RESEND_EXHAUSTED:/);
+    assert.ok(alerts.some((a) => a.code === "REVEAL_RESEND_EXHAUSTED" && a.swap_id === sidCap));
+
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("P0 #1B: mined & reverted reveal_eth (secretPublic: true) retries fresh without --replace under held intent and flags REVEAL_REVERTED_EXHAUSTED at cap", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sidOk = "f5".repeat(32);
+    const sidExhaust = "f6".repeat(32);
+    const revTx0 = "0x" + "51".repeat(32);
+    const revTxFresh = "0x" + "52".repeat(32);
+    const exhTx0 = "0x" + "61".repeat(32);
+
+    seedNSwapState(dir, [
+      { swap_id: sidOk, role: "alice", phase: "lock_final", reveal_tx_hash: revTx0, reveal_reverted: true, reveal_sent_at: BASE_NOW - 10 },
+      { swap_id: sidExhaust, role: "alice", phase: "lock_final", reveal_tx_hash: exhTx0, reveal_reverted: true, reveal_sent_at: BASE_NOW - 10 },
+    ]);
+
+    const calls = [];
+    const alerts = [];
+    const revertedResends = [];
+    let exhCounter = 0;
+    const exec = nExecutor(
+      dir,
+      {
+        tickSwap: async () => heldTick("reveal_eth", BASE_NOW - 15, { late_cutoff: BASE_NOW + 1800 }),
+        revealCounter: async (swap, _t, _n, opts) => {
+          calls.push({ id: swap.swap_id, replace: opts.replace, replaceTx: opts.replaceTx });
+          if (swap.swap_id === sidOk) {
+            return { txHash: revTxFresh, reverted: false };
+          }
+          exhCounter += 1;
+          return { txHash: "0x" + String(70 + exhCounter).padStart(2, "0").repeat(32), reverted: true, secretPublic: true };
+        },
+      },
+      clock,
+    );
+    exec.on("alert", (a) => alerts.push(a));
+    exec.on("reveal-reverted-resend", (ev) => revertedResends.push(ev));
+    await exec.start(clock.t);
+
+    // Tick 1: sidOk immediately resends without --replace and succeeds; sidExhaust resends (#1) and reverts again.
+    await exec.tickActiveSwaps(clock.t);
+    assert.equal(exec.state.activeSwaps[sidOk].reveal_tx_hash, revTxFresh);
+    assert.equal(exec.state.activeSwaps[sidOk].reveal_reverted, false);
+    assert.equal(exec.state.activeSwaps[sidOk].reveal_reverted_seen, true, "history flag stays true after recovery");
+    assert.equal(exec.state.activeSwaps[sidOk].reveal_resend_count, 1);
+
+    // Ticks 2..4: sidExhaust retries #2, #3, #4 (all non-replace), each reverting.
+    for (let i = 2; i <= 4; i++) {
+      clock.t += 5;
+      await exec.tickActiveSwaps(clock.t);
+      assert.equal(exec.state.activeSwaps[sidExhaust].reveal_resend_count, i);
+      assert.equal(exec.state.activeSwaps[sidExhaust].reveal_reverted, true);
+      assert.equal(exec.state.activeSwaps[sidExhaust].reveal_reverted_seen, true);
+    }
+
+    // Tick 5: cap reached (4) -> flags REVEAL_REVERTED_EXHAUSTED, stops calling revealCounter, engine stays running!
+    const callsBeforeCap = calls.filter((c) => c.id === sidExhaust).length;
+    clock.t += 5;
+    await exec.tickActiveSwaps(clock.t);
+    const callsAfterCap = calls.filter((c) => c.id === sidExhaust).length;
+    assert.equal(callsAfterCap, callsBeforeCap, "must not resend past MAX_REVEAL_RESEND_RETRIES");
+    assert.equal(exec.state.activeSwaps[sidExhaust].needs_operator_attention, true);
+    assert.match(exec.state.activeSwaps[sidExhaust].operator_attention_reason, /^REVEAL_REVERTED_EXHAUSTED:/);
+    assert.match(exec.state.activeSwaps[sidExhaust].operator_attention_reason, /ALREADY PUBLIC/i);
+    assert.ok(alerts.some((a) => a.code === "REVEAL_REVERTED_EXHAUSTED" && a.swap_id === sidExhaust));
+    assert.equal(exec.state.halted, false);
+    assert.equal(exec.state.consecutiveSettlementErrors, 0);
+    assert.ok(calls.every((c) => c.replace === false && c.replaceTx === null), "reverted reveal resends must never pass --replace");
+    assert.equal(revertedResends.length, 5); // 1 for sidOk + 4 for sidExhaust
+    await exec.stop();
+
+    // Restart schema round-trip preserves reveal_resend_count and reveal_reverted_seen.
+    const exec2 = nExecutor(dir, {}, clock);
+    await exec2.start(clock.t + 10);
+    assert.equal(exec2.state.activeSwaps[sidOk].reveal_reverted_seen, true);
+    assert.equal(exec2.state.activeSwaps[sidOk].reveal_resend_count, 1);
+    assert.equal(exec2.state.activeSwaps[sidExhaust].reveal_reverted_seen, true);
+    assert.equal(exec2.state.activeSwaps[sidExhaust].reveal_resend_count, 4);
+    await exec2.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("P1 #2: reveal fee ceiling at bump #6 (3x ceiling) and load-balanced RPC 'not known to this node' never halt the maker engine", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sidCeil = "f7".repeat(32);
+    const sidRpc = "f8".repeat(32);
+    seedNSwapState(dir, [
+      { swap_id: sidCeil, role: "alice", phase: "lock_final", reveal_tx_hash: "0x" + "71".repeat(32), reveal_sent_at: BASE_NOW - 200, reveal_bump_count: 5 },
+      { swap_id: sidRpc, role: "alice", phase: "lock_final", reveal_tx_hash: "0x" + "81".repeat(32), reveal_sent_at: BASE_NOW - 200, reveal_bump_count: 0 },
+    ]);
+
+    const calls = [];
+    const alerts = [];
+    const exec = nExecutor(
+      dir,
+      {
+        // Expose ethFeeConfig exactly as createCliAdapters({ ethMaxFeeGwei: "30", ethFeeCeilingFactor: 3 }) does.
+        ethFeeConfig: Object.freeze({ baseCapGwei: "30", ceilingFactor: 3 }),
+        tickSwap: async () => heldTick("reveal_eth", BASE_NOW - 1000, { late_cutoff: BASE_NOW + 3600 }),
+        revealCounter: async (swap, _t, _n, opts) => {
+          calls.push({ id: swap.swap_id, escalation: opts.feeEscalation });
+          if (swap.swap_id === sidRpc) {
+            throw new Error(`--replace-tx ${swap.reveal_tx_hash} is not known to this node; refusing`);
+          }
+          return { txHash: "0x" + "99".repeat(32) };
+        },
+      },
+      clock,
+    );
+    exec.on("alert", (a) => alerts.push(a));
+    await exec.start(clock.t);
+
+    // Run 5 bump intervals (well past consecutiveSettlementErrors breaker threshold of 3).
+    for (let i = 0; i < 5; i++) {
+      const res = await exec.tickActiveSwaps(clock.t);
+      assert.equal(res.ok, true, `cycle ${i} must not error`);
+      assert.equal(exec.state.halted, false, `cycle ${i} must not halt engine`);
+      assert.equal(exec.state.consecutiveSettlementErrors, 0);
+      clock.t += 150;
+    }
+
+    // sidCeil hit 3x ceiling at bump 5 -> bump 6 (90 vs 90*1.125) NEVER called revealCounter, flagged REVEAL_BUMPS_EXHAUSTED!
+    assert.equal(calls.filter((c) => c.id === sidCeil).length, 0, "bump #6 at 3x ceiling must not invoke live.js");
+    assert.equal(exec.state.activeSwaps[sidCeil].reveal_bump_count, exec.revealBumpMax);
+    assert.equal(exec.state.activeSwaps[sidCeil].needs_operator_attention, true);
+    assert.match(exec.state.activeSwaps[sidCeil].operator_attention_reason, /^REVEAL_BUMPS_EXHAUSTED:/);
+    assert.ok(alerts.some((a) => a.code === "REVEAL_BUMPS_EXHAUSTED" && a.swap_id === sidCeil));
+
+    // sidRpc hit "is not known to this node" 5 times -> noted degraded, advanced reveal_sent_at, NEVER halted engine!
+    assert.equal(calls.filter((c) => c.id === sidRpc).length, 5);
+    assert.equal(exec.degraded && exec.degraded.subsystem, "reveal_bump");
+    assert.equal(exec.state.activeSwaps[sidRpc].reveal_tx_hash, "0x" + "81".repeat(32));
+    assert.equal(exec.state.activeSwaps[sidRpc].reveal_sent_at, clock.t - 150);
+
+    // Also verify createCliAdapters attaches ethFeeConfig accurately.
+    const cliAd = createCliAdapters({ ethMaxFeeGwei: "2", ethFeeCeilingFactor: 3 });
+    assert.deepEqual(cliAd.ethFeeConfig, { baseCapGwei: "2", ceilingFactor: 3 });
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("P1 #3 Trap 1: crash-durable cleared_pending_txid on idle mmVaultSync (busy_pending_tx === false) releases expired funding tombstones after restart", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "f9".repeat(32);
+    const hl = "c9".repeat(32);
+    const tx1 = "77".repeat(32);
+    seedNSwapState(dir, [
+      { swap_id: sid, role: "alice", side: "sell-noid", phase: "created", hashlock: hl, funded_txid: tx1, funding_intent_recorded: true },
+    ]);
+    const stPath = path.join(dir, "maker-executor-state.json");
+    const raw = JSON.parse(fs.readFileSync(stPath, "utf8"));
+    raw.fundedSwapIds[sid] = { recorded_at: clock.t, kind: "fund_htlc", txid: tx1, hashlock: hl };
+    raw.fundedHashlocks[hl] = { swap_id: sid, recorded_at: clock.t, kind: "fund_htlc", txid: tx1 };
+    fs.writeFileSync(stPath, JSON.stringify(raw), { mode: 0o600 });
+
+    // Simulate restart AFTER mm-vault sync already cleared pending_tx: next sync has reconciled_action: null, busy_pending_tx: false,
+    // and still surfaces cleared_pending_txid + cleared_pending_kind from MmVaultState.last_cleared_pending_*.
+    const exec = nExecutor(
+      dir,
+      {
+        mmVaultSync: async () => ({
+          ok: true,
+          vault_id: "v1",
+          busy_pending_tx: false,
+          closed: false,
+          remaining_budget_micronoid: 100_000_000,
+          tip_height: 500_020,
+          reconciled_action: null,
+          cleared_pending_kind: "fund_htlc",
+          cleared_pending_txid: tx1,
+        }),
+      },
+      clock,
+    );
+    await exec.start(clock.t);
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, null, "startup idle sync must release expired tx tombstone");
+    assert.equal(exec.state.activeSwaps[sid].funding_expired_retries, 1);
+    assert.equal(exec.state.activeSwaps[sid].funding_last_expired_txid, tx1);
+    assert.equal(exec.state.fundedSwapIds[sid], undefined);
+    assert.equal(exec.state.fundedHashlocks[hl], undefined);
+
+    // Safety guard: ok: false or busy_pending_tx: true must still be ignored.
+    const tx2 = "88".repeat(32);
+    exec.state.activeSwaps[sid].funded_txid = tx2;
+    exec.state.activeSwaps[sid].funding_intent_recorded = true;
+    exec.state.fundedSwapIds[sid] = { recorded_at: clock.t, kind: "fund_htlc", txid: tx2, hashlock: hl };
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      ok: true,
+      busy_pending_tx: true,
+      reconciled_action: null,
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: tx2,
+    }, clock.t + 1);
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, tx2, "busy_pending_tx: true must never release");
+    exec._reconcileExpiredFundingFromSync(exec.vaultPath, {
+      ok: false,
+      busy_pending_tx: false,
+      reconciled_action: null,
+      cleared_pending_kind: "fund_htlc",
+      cleared_pending_txid: tx2,
+    }, clock.t + 2);
+    assert.equal(exec.state.activeSwaps[sid].funded_txid, tx2, "ok: false must never release");
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("soak critical: provably-unstarted action === 'abort' with phase_after: 'created' finalizes as aborted and frees reservation/slot", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "fa".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", side: "sell-noid", phase: "created", pre_restart: true }]);
+    const stPath = path.join(dir, "maker-executor-state.json");
+    const raw = JSON.parse(fs.readFileSync(stPath, "utf8"));
+    raw.activeSwaps[sid].quote_id = "eth-eth-sell-t0-abort000001";
+    raw.quoteMap["eth-eth-sell-t0-abort000001"] = {
+      d: "12345678".repeat(4),
+      side: "sell-noid",
+      chain: "eth",
+      network: "sepolia",
+      asset: "ETH",
+      contract_version: 2,
+      noid_micro: "5000000",
+      quote_units: "500000000000000",
+      expires_at: clock.t + 600,
+      created_at: clock.t - 100,
+      event_ids: [],
+      status: "taken",
+    };
+    fs.writeFileSync(stPath, JSON.stringify(raw), { mode: 0o600 });
+
+    const released = [];
+    const terminalEvents = [];
+    const exec = nExecutor(
+      dir,
+      {
+        releaseSwap: async ({ swap, outcome }) => {
+          released.push({ id: swap.swap_id, outcome });
+          return { ok: true };
+        },
+        tickSwap: async () => ({
+          action: { action: "abort", reason: "too late to fund: tip 1000 + 24 > lock-by 1010" },
+          intent: { intent: null, status: "none" },
+          phase_after: "created",
+          observe_only: false,
+          noid: { instance: null, pending_calls: [], confirmed_tx: null, tracked_tx_pending: null },
+          eth: { lock: null },
+        }),
+      },
+      clock,
+    );
+    exec.requireReservation = true;
+    exec.on("swap-terminal", (ev) => terminalEvents.push(ev));
+    await exec.start(clock.t);
+    assert.equal(exec.hasActivePreRestartSwaps(), true);
+
+    const res = await exec.tickActiveSwaps(clock.t);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(res.ok, true);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].phase, "aborted");
+    assert.equal(res.results[0].terminal_phase, "aborted");
+
+    const sw = exec.state.activeSwaps[sid];
+    assert.equal(sw.phase, "aborted");
+    assert.equal(sw.terminal_phase, "aborted");
+    assert.equal(sw.pre_restart, false);
+    assert.equal(exec.hasActivePreRestartSwaps(), false);
+    assert.equal(exec.recoveryPending, false);
+    assert.equal(exec.state.quoteMap["eth-eth-sell-t0-abort000001"].status, "closed");
+    assert.deepEqual(terminalEvents, [{ swap_id: sid, terminal_phase: "aborted" }]);
+    assert.equal(released.length, 1);
+    assert.deepEqual(released[0], { id: sid, outcome: "aborted" });
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("soak critical: action === 'abort' fail-closed guards refuse auto-finalization whenever any safety invariant fails", async () => {
+  const cleanSwap = {
+    swap_id: "fb".repeat(32),
+    funded_txid: null,
+    funding_intent_recorded: false,
+    funding_attempt_kind: null,
+    funding_pending_reconciliation: false,
+    counter_lock_recorded: false,
+    counter_lock_txid: null,
+  };
+  const cleanTick = {
+    action: { action: "abort", reason: "too late to fund" },
+    intent: { intent: null, status: "none" },
+    phase_after: "created",
+    observe_only: false,
+    noid: { instance: null, pending_calls: [], confirmed_tx: null, tracked_tx_pending: null },
+    eth: { lock: null },
+    sol: { lock: null },
+    btc: { htlc: null, lock: null },
+  };
+  const cleanOpts = { live: true, inFundingBackoff: false, inFlightFunding: new Set() };
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, cleanTick, cleanOpts), true, "baseline provably-unstarted abort passes");
+
+  // 1. Live & backoff guards
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, cleanTick, { ...cleanOpts, live: false }), false, "dry-run must not finalize");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, cleanTick, { ...cleanOpts, inFundingBackoff: true }), false, "funding backoff must not finalize");
+
+  // 2. observe_only guard
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, observe_only: true }, cleanOpts), false, "observe_only must not finalize");
+
+  // 3. Action must be abort
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, action: { action: "wait" } }, cleanOpts), false, "wait must not finalize");
+
+  // 4. Held intent / pending_intent guards
+  assert.equal(
+    isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, intent: { status: "held", intent: { action: "fund_noid" } } }, cleanOpts),
+    false,
+    "held intent must not finalize",
+  );
+  assert.equal(
+    isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, intent: { status: "recorded" } }, cleanOpts),
+    false,
+    "recorded intent must not finalize",
+  );
+  assert.equal(
+    isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, pending_intent: { action: "lock_btc" } }, cleanOpts),
+    false,
+    "BTC pending_intent must not finalize",
+  );
+
+  // 5. Local executor state guards
+  assert.equal(isProvablyUnstartedAbort({ ...cleanSwap, funded_txid: "aa".repeat(32) }, cleanTick, cleanOpts), false, "funded_txid must block");
+  assert.equal(isProvablyUnstartedAbort({ ...cleanSwap, funding_intent_recorded: true }, cleanTick, cleanOpts), false, "funding_intent_recorded must block");
+  assert.equal(isProvablyUnstartedAbort({ ...cleanSwap, funding_attempt_kind: "fund_htlc" }, cleanTick, cleanOpts), false, "funding_attempt_kind must block");
+  assert.equal(isProvablyUnstartedAbort({ ...cleanSwap, funding_pending_reconciliation: true }, cleanTick, cleanOpts), false, "funding_pending_reconciliation must block");
+  assert.equal(isProvablyUnstartedAbort({ ...cleanSwap, counter_lock_recorded: true }, cleanTick, cleanOpts), false, "counter_lock_recorded must block");
+  assert.equal(isProvablyUnstartedAbort({ ...cleanSwap, counter_lock_txid: "0x" + "11".repeat(32) }, cleanTick, cleanOpts), false, "counter_lock_txid must block");
+  assert.equal(
+    isProvablyUnstartedAbort(cleanSwap, cleanTick, { ...cleanOpts, inFlightFunding: new Set([cleanSwap.swap_id]) }),
+    false,
+    "_inFlightFunding must block",
+  );
+
+  // 6. On-chain read guards (NOID, ETH, SOL, BTC)
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, noid: { ...cleanTick.noid, instance: { amount: 5000000 } } }, cleanOpts), false, "noid.instance must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, noid: { ...cleanTick.noid, instances: [{ slot: 0 }] } }, cleanOpts), false, "noid.instances must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, noid: { ...cleanTick.noid, pending_calls: [{ txid: "ab" }] } }, cleanOpts), false, "noid.pending_calls must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, noid: { ...cleanTick.noid, confirmed_tx: { txid: "ab", height: 10 } } }, cleanOpts), false, "noid.confirmed_tx must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, noid: { ...cleanTick.noid, tracked_tx_pending: true } }, cleanOpts), false, "noid.tracked_tx_pending=true must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, noid: { ...cleanTick.noid, tracked_tx_pending: false } }, cleanOpts), false, "noid.tracked_tx_pending=false must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, noid: { ...cleanTick.noid, second: { instance: { amount: 5000000 } } } }, cleanOpts), false, "noid.second.instance must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, eth: { lock: { lock_id: "0x01" } } }, cleanOpts), false, "eth.lock must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, sol: { lock: { pda: "So111" } } }, cleanOpts), false, "sol.lock must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, btc: { htlc: { txid: "00" }, lock: null } }, cleanOpts), false, "btc.htlc must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, btc: { htlc: null, lock: { txid: "00" } } }, cleanOpts), false, "btc.lock must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, observed_funding_txid: "aa".repeat(32) }, cleanOpts), false, "BTC observed_funding_txid must block");
+  assert.equal(isProvablyUnstartedAbort(cleanSwap, { ...cleanTick, observed_noid_final: true }, cleanOpts), false, "BTC observed_noid_final must block");
+
+  // End-to-end executor tick verification: guarded swaps (funded_txid, held intent, observe_only, on-chain noid.instance / eth.lock) MUST NOT finalize.
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const cases = [
+      { id: "c1".repeat(32), swapPatch: { funded_txid: "aa".repeat(32), funding_intent_recorded: true }, tick: cleanTick },
+      { id: "c2".repeat(32), swapPatch: {}, tick: { ...cleanTick, intent: { status: "held", intent: { action: "fund_noid", decided_at: BASE_NOW - 10, params: {} } } } },
+      { id: "c3".repeat(32), swapPatch: {}, tick: { ...cleanTick, observe_only: true } },
+      { id: "c4".repeat(32), swapPatch: {}, tick: { ...cleanTick, noid: { instance: { amount_micronoid: 5_000_000 }, pending_calls: [] } } },
+      { id: "c5".repeat(32), swapPatch: {}, tick: { ...cleanTick, eth: { lock: { lock_id: "0x" + "12".repeat(32) } } } },
+    ];
+    seedNSwapState(
+      dir,
+      cases.map((c) => ({ swap_id: c.id, role: "alice", side: "sell-noid", phase: "created", ...c.swapPatch })),
+    );
+    const byId = new Map(cases.map((c) => [c.id, c.tick]));
+    const terminalEvents = [];
+    const exec = nExecutor(
+      dir,
+      {
+        tickSwap: async (swap) => byId.get(swap.swap_id),
+        fundHtlc: async () => ({ ok: true, status: "no_pending_tx", pending: false }),
+        cancelIntent: async () => ({ cancelled: false, refused: true, message: "younger than 600 s" }),
+      },
+      clock,
+    );
+    exec.on("swap-terminal", (ev) => terminalEvents.push(ev));
+    await exec.start(clock.t);
+    const res = await exec.tickActiveSwaps(clock.t);
+    assert.equal(res.ok, true);
+    assert.equal(terminalEvents.length, 0, "none of the guarded swaps may auto-finalize");
+    for (const c of cases) {
+      assert.equal(exec.state.activeSwaps[c.id].terminal_phase, null, `${c.id} must remain non-terminal`);
+      assert.equal(exec.state.activeSwaps[c.id].phase, "created", `${c.id} must keep phase created`);
+    }
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("Pre-accept ETH claim-gas check (checkAliceGas): declines sell-noid take on low balance or error without halting, accepts when covered", async () => {
+  const makerSk = N.generateSecretKey();
+  const takerSk = N.generateSecretKey();
+
+  // 1. checkAliceGas returns covered: false -> declines as busy, emits sanitized error, creates 0 swaps, does NOT halt
+  {
+    const dir = makeTempDir();
+    try {
+      const sellQ = makeQuoteItem({ quote_id: "eth-eth-sell-t0-alicegas0001", side: "sell-noid" });
+      const errors = [];
+      let gasCall = null;
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [sellQ] }),
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters({
+          checkAliceGas: async (req) => {
+            gasCall = req;
+            return { covered: false, balanceWei: "0", requiredWei: "5000000000000000" };
+          },
+        }),
+      });
+      exec.on("error", (e) => errors.push(e.message));
+      await exec.start(BASE_NOW);
+      const pub = await exec.pollQuotes(BASE_NOW);
+      const { wrap } = makeSignedTakeWrap({
+        takerSk,
+        makerPub: exec.makerPub,
+        orderD: pub.published[0].order_d,
+        side: "sell-noid",
+        now: BASE_NOW + 1,
+      });
+      const res = await exec.handleGiftwrap(wrap, BASE_NOW + 1);
+      assert.equal(res.declined, "busy");
+      assert.equal(exec.activeSwapCount(), 0);
+      assert.equal(exec.state.halted, false);
+      assert.equal(exec.state.consecutiveSettlementErrors, 0);
+      assert.ok(gasCall && gasCall.maker_quote_addr === MAKER_ETH.address && gasCall.chain === "eth" && gasCall.asset === "ETH");
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /insufficient ETH claim-gas reserve/i);
+      assert.match(errors[0], /balance 0 wei < required 5000000000000000 wei/);
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 2. checkAliceGas throws with an RPC URL -> declines as busy, redacts URL in error, does NOT halt
+  {
+    const dir = makeTempDir();
+    try {
+      const sellQ = makeQuoteItem({ quote_id: "eth-eth-sell-t0-alicegas0002", side: "sell-noid" });
+      const errors = [];
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [sellQ] }),
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters({
+          checkAliceGas: async () => {
+            throw new Error("RPC failed at https://secret-provider.example/v2/APIKEY123 from /Users/cash/key");
+          },
+        }),
+      });
+      exec.on("error", (e) => errors.push(e.message));
+      await exec.start(BASE_NOW);
+      const pub = await exec.pollQuotes(BASE_NOW);
+      const { wrap } = makeSignedTakeWrap({
+        takerSk,
+        makerPub: exec.makerPub,
+        orderD: pub.published[0].order_d,
+        side: "sell-noid",
+        now: BASE_NOW + 1,
+      });
+      const res = await exec.handleGiftwrap(wrap, BASE_NOW + 1);
+      assert.equal(res.declined, "busy");
+      assert.equal(exec.activeSwapCount(), 0);
+      assert.equal(exec.state.halted, false);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /insufficient ETH claim-gas reserve/i);
+      assert.doesNotMatch(errors[0], /secret-provider\.example|APIKEY123|\/Users\/cash/);
+      assert.match(errors[0], /https:\/\/<redacted>/);
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 3. checkAliceGas returns covered: true -> sell-noid take is accepted
+  {
+    const dir = makeTempDir();
+    try {
+      const sellQ = makeQuoteItem({ quote_id: "eth-eth-sell-t0-alicegas0003", side: "sell-noid" });
+      const errors = [];
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [sellQ] }),
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters({
+          checkAliceGas: async () => ({ covered: true, balanceWei: "10000000000000000", requiredWei: "5000000000000000" }),
+        }),
+      });
+      exec.on("error", (e) => errors.push(e.message));
+      await exec.start(BASE_NOW);
+      const pub = await exec.pollQuotes(BASE_NOW);
+      const { wrap } = makeSignedTakeWrap({
+        takerSk,
+        makerPub: exec.makerPub,
+        orderD: pub.published[0].order_d,
+        side: "sell-noid",
+        now: BASE_NOW + 1,
+      });
+      const res = await exec.handleGiftwrap(wrap, BASE_NOW + 1);
+      assert.equal(res.accepted, true);
+      assert.equal(exec.activeSwapCount(), 1);
+      assert.equal(errors.length, 0);
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+});
+
+test("createCliAdapters.checkAliceGas computes 3x scaled ETH claim-gas reserve + L2 L1-data fee buffer + committed gas subtraction across Sepolia, mainnet, L2s, ERC-20, explicit reserve, and non-EVM", async () => {
+  const mk = (balanceWei, extra = {}) => {
+    const calls = [];
+    const adapters = createCliAdapters({
+      live: true,
+      ethRpc: "https://eth.example",
+      execFn: async (bin, args, opts) => {
+        calls.push({ bin, args, opts });
+        const body = { address: MAKER_ETH.address, balanceWei: String(balanceWei), blockNumber: 123 };
+        return { stdout: JSON.stringify(body), stderr: "", json: body };
+      },
+      ...extra,
+    });
+    return { adapters, calls };
+  };
+
+  // 0. Default ethFeeCeilingFactor is aligned at 3 for both fee escalation and gas reserve (no silent 8 vs 3 mismatch)
+  {
+    const { adapters } = mk("0", { ethMaxFeeGwei: "30" });
+    assert.equal(adapters.ethFeeConfig.ceilingFactor, 3);
+    assert.equal(adapters.ethGasReserveConfig.gasReserveCeilingFactor, 3);
+  }
+
+  // 1. Sepolia / rehearsal (no ethMaxFeeGwei) -> 0.005 ETH * 3 = 0.015 ETH default
+  {
+    const { adapters, calls } = mk("14999999999999999");
+    const r = await adapters.checkAliceGas({ chain: "eth", network: "sepolia", asset: "ETH", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(r.covered, false);
+    assert.equal(r.requiredWei, "15000000000000000");
+    assert.equal(r.balanceWei, "14999999999999999");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].opts.env.ETH_RPC_URL, "https://eth.example");
+    assert.ok(calls[0].args.includes("balance") && calls[0].args.includes("--address") && calls[0].args.includes(MAKER_ETH.address));
+
+    const { adapters: okA } = mk("15000000000000000");
+    const okR = await okA.checkAliceGas({ chain: "eth", network: "sepolia", asset: "ETH", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(okR.covered, true);
+    assert.equal(okR.requiredWei, "15000000000000000");
+  }
+
+  // 2. ETH mainnet (30 gwei, 3x ceiling): ETH = 1.0M * 30 gwei * 3 = 0.09 ETH; ERC-20 = 2.05M * 30 gwei * 3 = 0.1845 ETH
+  {
+    const { adapters } = mk("90000000000000000", { ethMaxFeeGwei: "30" });
+    const ethRes = await adapters.checkAliceGas({ chain: "eth", network: "mainnet", asset: "ETH", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(ethRes.requiredWei, "90000000000000000");
+    assert.equal(ethRes.covered, true);
+
+    const usdcRes = await adapters.checkAliceGas({ chain: "eth", network: "mainnet", asset: "USDC", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(usdcRes.requiredWei, "184500000000000000");
+    assert.equal(usdcRes.covered, false);
+
+    const usdtRes = await adapters.checkAliceGas({ chain: "eth", network: "mainnet", asset: "USDT", order_snapshot: { maker_quote_addr: MAKER_ETH.address } });
+    assert.equal(usdtRes.requiredWei, "184500000000000000");
+    assert.equal(usdtRes.covered, false);
+  }
+
+  // 3. Base / Arbitrum (2 gwei, 3x ceiling + 0.0005 ETH L2 L1-data buffer):
+  //    Base ETH = 1.0M * 2 gwei * 3 + 0.0005 ETH = 0.0065 ETH; Base USDC = 2.05M * 2 gwei * 3 + 0.0005 ETH = 0.0128 ETH
+  //    Arbitrum ETH = 2.65M * 2 gwei * 3 + 0.0005 ETH = 0.0164 ETH; Arbitrum USDC = 3.75M * 2 gwei * 3 + 0.0005 ETH = 0.023 ETH
+  {
+    const { adapters } = mk("6500000000000000", { ethMaxFeeGwei: "2" });
+    const baseEth = await adapters.checkAliceGas({ chain: "base", network: "mainnet", asset: "ETH", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(baseEth.requiredWei, "6500000000000000");
+    assert.equal(baseEth.covered, true);
+
+    const baseUsdc = await adapters.checkAliceGas({ chain: "base", network: "mainnet", asset: "USDC", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(baseUsdc.requiredWei, "12800000000000000");
+    assert.equal(baseUsdc.covered, false);
+
+    const arbEth = await adapters.checkAliceGas({ chain: "arbitrum", network: "mainnet", asset: "ETH", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(arbEth.requiredWei, "16400000000000000");
+    assert.equal(arbEth.covered, false);
+
+    const arbUsdc = await adapters.checkAliceGas({ chain: "arbitrum", network: "mainnet", asset: "USDC", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(arbUsdc.requiredWei, "23000000000000000");
+    assert.equal(arbUsdc.covered, false);
+  }
+
+  // 4. Decimal gwei & 0.002 ETH floor clamp + 0.0005 ETH L2 L1-data buffer (0.0025 ETH on Base)
+  {
+    const { adapters: lowA } = mk("2499999999999999", { ethMaxFeeGwei: "0.5" });
+    const lowR = await lowA.checkAliceGas({ chain: "base", network: "mainnet", asset: "ETH", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(lowR.requiredWei, "2500000000000000", "clamped below by 0.002 ETH floor + 0.0005 ETH L2 L1-data buffer");
+    assert.equal(lowR.covered, false);
+
+    // Arbitrum USDT: 2.5 gwei * 3.75M * 3 + 0.0005 ETH = 0.028625 ETH
+    const { adapters: decA } = mk("28625000000000000", { ethMaxFeeGwei: "2.5" });
+    const decR = await decA.checkAliceGas({ chain: "arbitrum", network: "mainnet", asset: "USDT", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(decR.requiredWei, "28625000000000000");
+    assert.equal(decR.covered, true);
+  }
+
+  // 5. Explicit ethMinGasReserveWei acts as a floor and NEVER bypasses computed scaled reserve (plus committedEthWei subtraction)
+  {
+    const { adapters: smallExplicit } = mk("184500000000000000", { ethMaxFeeGwei: "30", ethMinGasReserveWei: "8000000000000000" });
+    const rSmall = await smallExplicit.checkAliceGas({ chain: "eth", network: "mainnet", asset: "USDC", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(rSmall.requiredWei, "184500000000000000", "smaller explicit ethMinGasReserveWei must NOT undercut computed scaled reserve");
+    assert.equal(rSmall.covered, true);
+
+    const { adapters: largeExplicit } = mk("250000000000000000", { ethMaxFeeGwei: "30", ethMinGasReserveWei: "250000000000000000" });
+    const rLarge = await largeExplicit.checkAliceGas({ chain: "eth", network: "mainnet", asset: "USDC", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(rLarge.requiredWei, "250000000000000000", "larger explicit ethMinGasReserveWei raises the reserve floor");
+    assert.equal(rLarge.covered, true);
+
+    const rCommitted = await largeExplicit.checkAliceGas({
+      chain: "eth",
+      network: "mainnet",
+      asset: "USDC",
+      maker_quote_addr: MAKER_ETH.address,
+      committedEthWei: "1",
+    });
+    assert.equal(rCommitted.covered, false);
+    assert.equal(rCommitted.availableWei, "249999999999999999");
+  }
+
+  // 6. Non-EVM chain returns { covered: true } without invoking live.js
+  {
+    const { adapters, calls } = mk("0");
+    assert.deepEqual(await adapters.checkAliceGas({ chain: "sol", network: "devnet", asset: "SOL" }), { covered: true });
+    assert.deepEqual(await adapters.checkAliceGas({ chain: "btc", network: "testnet", asset: "BTC" }), { covered: true });
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("H2: concurrent EVM sell-noid and buy-noid takes subtract committed gas and quote units; low gas emits INSUFFICIENT_CLAIM_GAS alert + coded error", async () => {
+  const makerSk = N.generateSecretKey();
+  const takerSk1 = N.generateSecretKey();
+  const takerSk2 = N.generateSecretKey();
+
+  // A. sell-noid: balance covers 1 swap (0.015 ETH) + headroom (0.02 ETH total), NOT 2 concurrent swaps (0.03 ETH)
+  {
+    const dir = makeTempDir();
+    try {
+      const q1 = makeQuoteItem({ quote_id: "eth-eth-sell-t0-h2gas0000001", side: "sell-noid" });
+      const q2 = makeQuoteItem({ quote_id: "eth-eth-sell-t0-h2gas0000002", side: "sell-noid" });
+      const alerts = [];
+      const errors = [];
+      const gasReqs = [];
+      const cliCheck = createCliAdapters({
+        live: true,
+        ethRpc: "https://eth.example",
+        execFn: async () => {
+          const body = { address: MAKER_ETH.address, balanceWei: "20000000000000000", blockNumber: 100 };
+          return { stdout: JSON.stringify(body), stderr: "", json: body };
+        },
+      });
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: { ...DEFAULT_LIVE_LIMITS, maxConcurrentSwaps: 4 },
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [q1, q2] }),
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters({
+          checkAliceGas: async (req) => {
+            gasReqs.push(req);
+            return cliCheck.checkAliceGas(req);
+          },
+        }),
+      });
+      exec.on("alert", (a) => alerts.push(a));
+      exec.on("error", (e) => errors.push(e));
+      await exec.start(BASE_NOW);
+      const pub = await exec.pollQuotes(BASE_NOW);
+      assert.equal(pub.published.length, 2);
+
+      const t1 = makeSignedTakeWrap({ takerSk: takerSk1, makerPub: exec.makerPub, orderD: pub.published[0].order_d, side: "sell-noid", now: BASE_NOW + 1 });
+      const r1 = await exec.handleGiftwrap(t1.wrap, BASE_NOW + 1);
+      assert.equal(r1.accepted, true);
+      assert.equal(gasReqs[0].committedEthWei, "0");
+
+      const t2 = makeSignedTakeWrap({ takerSk: takerSk2, makerPub: exec.makerPub, orderD: pub.published[1].order_d, side: "sell-noid", now: BASE_NOW + 2 });
+      const r2 = await exec.handleGiftwrap(t2.wrap, BASE_NOW + 2);
+      assert.equal(r2.declined, "busy", "second concurrent take must be declined once open swap commits 0.015 ETH gas");
+      assert.equal(gasReqs[1].committedEthWei, "15000000000000000");
+      assert.equal(exec.activeSwapCount(), 1);
+      assert.equal(alerts.length, 1);
+      assert.equal(alerts[0].code, "INSUFFICIENT_CLAIM_GAS");
+      assert.equal(alerts[0].swap_id, t2.swapId);
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0].code, "INSUFFICIENT_CLAIM_GAS");
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // B. buy-noid: checkBobReady subtracts committed quote units AND committed EVM gas for open pre-counter-locked buy-noid swaps
+  {
+    const dir = makeTempDir();
+    try {
+      const q1 = makeQuoteItem({
+        quote_id: "eth-eth-buy-t0-h2bob00000001",
+        side: "buy-noid",
+        quote_units: "1000000000000000", // 0.001 ETH
+      });
+      const q2 = makeQuoteItem({
+        quote_id: "eth-eth-buy-t0-h2bob00000002",
+        side: "buy-noid",
+        quote_units: "1000000000000000", // 0.001 ETH
+      });
+      const bobReqs = [];
+      // Balance = 0.02 ETH: covers 1 buy-noid (0.001 quote + 0.015 gas = 0.016 ETH) but NOT 2 (0.032 ETH)
+      const cliCheck = createCliAdapters({
+        live: true,
+        ethRpc: "https://eth.example",
+        execFn: async () => {
+          const body = { address: MAKER_ETH.address, balanceWei: "20000000000000000", blockNumber: 100 };
+          return { stdout: JSON.stringify(body), stderr: "", json: body };
+        },
+      });
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: { ...DEFAULT_LIVE_LIMITS, maxConcurrentSwaps: 4 },
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [q1, q2] }),
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters({
+          checkBobReady: async (req) => {
+            bobReqs.push(req);
+            return cliCheck.checkBobReady(req);
+          },
+        }),
+      });
+      await exec.start(BASE_NOW);
+      const pub = await exec.pollQuotes(BASE_NOW);
+      assert.equal(pub.published.length, 2);
+
+      const t1 = makeSignedTakeWrap({
+        takerSk: takerSk1,
+        makerPub: exec.makerPub,
+        orderD: pub.published[0].order_d,
+        side: "buy-noid",
+        quoteUnits: "1000000000000000",
+        now: BASE_NOW + 1,
+      });
+      const r1 = await exec.handleGiftwrap(t1.wrap, BASE_NOW + 1);
+      assert.equal(r1.accepted, true);
+      assert.equal(bobReqs[0].committedEthWei, "0");
+      assert.equal(bobReqs[0].committedQuoteUnits, "0");
+
+      const t2 = makeSignedTakeWrap({
+        takerSk: takerSk2,
+        makerPub: exec.makerPub,
+        orderD: pub.published[1].order_d,
+        side: "buy-noid",
+        quoteUnits: "1000000000000000",
+        now: BASE_NOW + 2,
+      });
+      const r2 = await exec.handleGiftwrap(t2.wrap, BASE_NOW + 2);
+      assert.equal(r2.declined, "busy", "second concurrent buy-noid take must be declined after subtracting committed quote + gas");
+      assert.equal(bobReqs[1].committedEthWei, "15000000000000000");
+      assert.equal(bobReqs[1].committedQuoteUnits, "1000000000000000");
+      assert.equal(exec.activeSwapCount(), 1);
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // C. H2: post-joinBob checkBobReady subtracts OTHER open swaps' committed quote & gas, AND lockCounter sentTxHash stays committed until on-chain lock confirmation
+  {
+    const dir = makeTempDir();
+    try {
+      const clock = { t: BASE_NOW };
+      const s1 = "11".repeat(32);
+      const s2 = "22".repeat(32);
+      const hl1 = "31".repeat(32);
+      const hl2 = "32".repeat(32);
+      seedNSwapState(dir, [
+        { swap_id: s1, role: "bob", side: "buy-noid", chain: "eth", network: "sepolia", asset: "ETH", hashlock: hl1, locked_quote_units: "2000000000000000", counter_lock_recorded: false },
+        { swap_id: s2, role: "bob", side: "buy-noid", chain: "eth", network: "sepolia", asset: "ETH", hashlock: hl2, locked_quote_units: "2000000000000000", counter_lock_recorded: false },
+      ]);
+      const cliCheck = createCliAdapters({
+        live: true,
+        ethRpc: "https://eth.example",
+        ethKeyFile: "/tmp/dummy-eth.key",
+        execFn: async () => {
+          // Raw balance 0.025 ETH covers 1 swap (0.002 quote + 0.015 gas = 0.017 ETH) on its own,
+          // but NOT after subtracting s1's committed 0.002 quote + 0.015 gas = 0.017 ETH!
+          const body = { covered: true, balanceWei: "25000000000000000", requiredWei: "17000000000000000" };
+          return { stdout: JSON.stringify(body), stderr: "", json: body };
+        },
+      });
+      const postJoinReqs = [];
+      let lockThrowsSent = true;
+      let tickPhaseForS1 = "created";
+      const exec = nExecutor(
+        dir,
+        {
+          checkBobReady: async (req) => {
+            postJoinReqs.push(req);
+            return cliCheck.checkBobReady(req);
+          },
+          prepareLockApproval: async () => ({ approved_intent: "1", approved_terms: "00".repeat(32), approved_at: "2" }),
+          lockCounter: async () => {
+            if (lockThrowsSent) {
+              const e = new Error("receipt wait timed out");
+              e.sentTxHash = "0x" + "aa".repeat(32);
+              throw e;
+            }
+            return { txHash: "0x" + "bb".repeat(32) };
+          },
+          tickSwap: async (sw) => {
+            if (sw.swap_id === s1) {
+              if (tickPhaseForS1 === "created") {
+                return { phase: "created", phase_after: "created", action: { action: "lock_eth" }, intent: { status: "recorded" } };
+              }
+              return {
+                phase: "lock_seen",
+                phase_after: "lock_seen",
+                action: { action: "wait" },
+                intent: { status: "resolved", intent: { action: "lock_eth" } },
+                eth: { lock: { amount: "2000000000000000" } },
+              };
+            }
+            return { phase: "created", phase_after: "created", action: { action: "wait" }, intent: { status: "none" } };
+          },
+        },
+        clock,
+      );
+      await exec.start(clock.t);
+
+      // Post-joinBob checkBobReady for s2 sees s1's committed gas (0.015 ETH) + quote (0.002 ETH) and excludes s2 itself!
+      const sw2 = exec.state.activeSwaps[s2];
+      const facts = [];
+      const fakeHv = {
+        phase: "await_ready",
+        snapshot: () => null,
+        helperResult: () => ({ send: [], actions: [] }),
+        fact: (k, v) => {
+          facts.push([k, v]);
+          return { send: [], actions: [] };
+        },
+      };
+      await exec.driveHandover(sw2, fakeHv, { send: [], actions: [{ action: "join_bob", args: {} }] }, clock.t);
+      assert.equal(postJoinReqs.length, 1);
+      assert.equal(postJoinReqs[0].committedEthWei, "15000000000000000");
+      assert.equal(postJoinReqs[0].committedQuoteUnits, "2000000000000000");
+      assert.deepEqual(facts, [], "post-joinBob checkBobReady must NOT mark depositCovered when concurrent commitments exceed balance");
+
+      // Now s1 sends lockCounter which throws with sentTxHash (tx in mempool, receipt not yet confirmed).
+      // s1's locked_quote_units MUST remain counted in _committedBuyQuoteUnits until on-chain confirmation is observed!
+      await exec.tickActiveSwaps(clock.t + 1);
+      const sw1 = exec.state.activeSwaps[s1];
+      assert.equal(sw1.counter_lock_recorded, true);
+      assert.equal(sw1.counter_lock_txid, "0x" + "aa".repeat(32));
+      assert.equal(sw1.funding_pending_reconciliation, true);
+      assert.equal(
+        exec._committedBuyQuoteUnits("eth", "ETH", { excludeSwapId: s2 }),
+        2000000000000000n,
+        "mempool-unconfirmed sentTxHash lock MUST stay counted in _committedBuyQuoteUnits",
+      );
+
+      // Once tickSwap observes on-chain lock confirmation, _committedBuyQuoteUnits releases s1's quote units.
+      tickPhaseForS1 = "lock_seen";
+      await exec.tickActiveSwaps(clock.t + 2);
+      assert.equal(exec.state.activeSwaps[s1].funding_pending_reconciliation, false);
+      assert.equal(exec._committedBuyQuoteUnits("eth", "ETH", { excludeSwapId: s2 }), 0n);
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+});
+
+test("M3: mmVaultSync real VaultStatusReport confirmed_fund_htlc attribution and no premature 1-conf tombstones on tickSwap", async () => {
+  // 1. Real Rust VaultStatusReport fields (reconciled_action, confirmed_txid, confirmed_payout_recipient, confirmed_payout_micronoid)
+  //    accurately attribute among multiple active swaps on the same vault and avoid double-subtracting vault budget.
+  {
+    const dir = makeTempDir();
+    try {
+      const clock = { t: BASE_NOW };
+      const sid1 = "a3".repeat(32);
+      const sid2 = "a4".repeat(32);
+      const hl1 = "b3".repeat(32);
+      const hl2 = "b4".repeat(32);
+      const root1 = "11".repeat(32);
+      const root2 = "22".repeat(32);
+      const confirmedTx = "c3".repeat(32);
+      seedNSwapState(dir, [
+        {
+          swap_id: sid1,
+          role: "alice",
+          side: "sell-noid",
+          phase: "created",
+          hashlock: hl1,
+          contract_root: root1,
+          fill_noid_micro: "5000000",
+          funding_attempt_kind: "fund_htlc",
+          funding_attempt_at: clock.t - 600,
+          funding_intent_recorded: false,
+          funded_txid: null,
+          funding_pending_reconciliation: true,
+        },
+        {
+          swap_id: sid2,
+          role: "alice",
+          side: "sell-noid",
+          phase: "created",
+          hashlock: hl2,
+          contract_root: root2,
+          fill_noid_micro: "5000000",
+          funding_attempt_kind: "fund_htlc",
+          funding_attempt_at: clock.t - 500,
+          funding_intent_recorded: false,
+          funded_txid: null,
+          funding_pending_reconciliation: true,
+        },
+      ]);
+      // Vault already deducted sid1 (5_000_000), leaving 11_000_000 remaining (enough for sid2's 5_000_000 + a new 5_000_000 take + 50_000 fee).
+      const vaultStatusAfterConfirm = fullVaultStatus({
+        remaining_budget_micronoid: 11_000_000,
+        balance_micronoid: 11_000_000,
+        max_sell_payout_micronoid: 11_000_000,
+        busy_pending_tx: false,
+        reconciled_action: "confirmed_fund_htlc",
+        confirmed_txid: confirmedTx,
+        confirmed_payout_recipient: root1,
+        confirmed_payout_micronoid: 5_000_000,
+      });
+      const reconciledEvents = [];
+      const exec = nExecutor(
+        dir,
+        {
+          mmVaultSync: async () => vaultStatusAfterConfirm,
+          mmVaultStatus: async () => vaultStatusAfterConfirm,
+        },
+        clock,
+      );
+      exec.on("funding-reconciled", (e) => reconciledEvents.push(e));
+      await exec.start(clock.t);
+
+      const sw1 = exec.state.activeSwaps[sid1];
+      const sw2 = exec.state.activeSwaps[sid2];
+      assert.equal(sw1.funded_txid, confirmedTx);
+      assert.equal(sw1.funding_attempt_kind, null);
+      assert.equal(sw1.funding_intent_recorded, true);
+      assert.equal(sw1.funding_pending_reconciliation, false);
+      assert.equal(exec.state.fundedSwapIds[sid1].txid, confirmedTx);
+      assert.equal(exec.state.fundedHashlocks[hl1].txid, confirmedTx);
+      assert.equal(exec.state.outflowLedger.entries.filter((e) => e.swap_id === sid1).length, 1);
+      assert.equal(reconciledEvents.length, 1);
+      assert.equal(reconciledEvents[0].swap_id, sid1);
+
+      // sid2 MUST NOT be touched!
+      assert.equal(sw2.funded_txid, null);
+      assert.equal(exec.state.fundedSwapIds[sid2], undefined);
+
+      // Must NOT subtract already-confirmed sid1 a second time (only sid2's 5_000_000 is reserved -> 11_000_000 >= 5_000_000 + 5_000_000 + 50_000).
+      const fit = await exec._vaultCoversTake(5_000_000n);
+      assert.deepEqual(fit, { ok: true });
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 2. tickSwap proving 18-block finality (real AlicePhase "funding_final" / instance_final: true) reconciles cleanly,
+  //    preferring real 64-hex txid when present and falling back to "confirmed-via-chain" only once finality is proven.
+  {
+    const dir = makeTempDir();
+    try {
+      const clock = { t: BASE_NOW };
+      const sid = "d3".repeat(32);
+      const hl = "e3".repeat(32);
+      seedNSwapState(dir, [
+        {
+          swap_id: sid,
+          role: "alice",
+          side: "sell-noid",
+          phase: "created",
+          hashlock: hl,
+          fill_noid_micro: "5000000",
+          funding_attempt_kind: "fund_htlc",
+          funding_attempt_at: clock.t - 600,
+          funding_intent_recorded: false,
+          funded_txid: null,
+          funding_pending_reconciliation: true,
+        },
+      ]);
+      const vaultStatus = fullVaultStatus({
+        remaining_budget_micronoid: 6_000_000,
+        balance_micronoid: 6_000_000,
+        max_sell_payout_micronoid: 6_000_000,
+        busy_pending_tx: false,
+      });
+      const exec = nExecutor(
+        dir,
+        {
+          mmVaultSync: async () => vaultStatus,
+          mmVaultStatus: async () => vaultStatus,
+          fundHtlc: async () => ({ ok: true, status: "no_pending_tx", pending: false }),
+          tickSwap: async () => ({
+            action: { action: "wait" },
+            intent: { status: "none" },
+            phase_after: "funding_final",
+            noid: { instance: { slot_index: 1, amount_micronoid: 5_000_000 }, instance_final: true },
+          }),
+        },
+        clock,
+      );
+      await exec.start(clock.t);
+      await exec.tickActiveSwaps(clock.t + 1);
+      const sw = exec.state.activeSwaps[sid];
+      assert.equal(sw.funded_txid, "confirmed-via-chain");
+      assert.equal(sw.funding_attempt_kind, null);
+      assert.equal(sw.funding_intent_recorded, true);
+      assert.equal(sw.funding_pending_reconciliation, false);
+      assert.equal(exec.state.fundedSwapIds[sid].txid, "confirmed-via-chain");
+      assert.equal(exec.state.fundedHashlocks[hl].txid, "confirmed-via-chain");
+      assert.deepEqual(await exec._vaultCoversTake(5_000_000n), { ok: true });
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 3. CRITICAL M3 regression: 0/1-conf "funded" tick (instance != null, instance_final: false) MUST NOT burn a synthetic
+  //    "confirmed-via-chain" tombstone, so a subsequent pre-finality reorg + cleared_expired_pending_tx cleans up and retries!
+  {
+    const dir = makeTempDir();
+    try {
+      const clock = { t: BASE_NOW };
+      const sid = "d4".repeat(32);
+      const hl = "e4".repeat(32);
+      const realTx = "f4".repeat(32);
+      seedNSwapState(dir, [
+        {
+          swap_id: sid,
+          role: "alice",
+          side: "sell-noid",
+          phase: "created",
+          hashlock: hl,
+          fill_noid_micro: "5000000",
+          funding_attempt_kind: "fund_htlc",
+          funding_attempt_at: clock.t - 60,
+          funding_intent_recorded: false,
+          funded_txid: null,
+          funding_pending_reconciliation: true,
+        },
+      ]);
+      let phaseAfter = "funded";
+      let syncResp = fullVaultStatus({ busy_pending_tx: true });
+      const exec = nExecutor(
+        dir,
+        {
+          mmVaultSync: async () => syncResp,
+          mmVaultStatus: async () => syncResp,
+          fundHtlc: async ({ retryPending }) => {
+            if (retryPending) return { ok: true, status: "awaiting_finality", txid: realTx, payout_micronoid: 5_000_000 };
+            return { ok: true, status: "submitted", txid: realTx, submit: { verdict: "sent" } };
+          },
+          tickSwap: async () => ({
+            action: { action: "wait" },
+            intent: { status: "none" },
+            phase_after: phaseAfter,
+            noid: phaseAfter === "funded" ? { instance: { slot_index: 1, amount_micronoid: 5_000_000 }, instance_final: false } : {},
+          }),
+        },
+        clock,
+      );
+      await exec.start(clock.t);
+
+      // Tick 1: 0/1-conf "funded" with instance != null, before realTx adopted (simulate no_pending_tx first on unfunded swap)
+      const sidUnadopted = "d5".repeat(32);
+      const hlUnadopted = "e5".repeat(32);
+      exec.state.activeSwaps[sidUnadopted] = {
+        ...exec.state.activeSwaps[sid],
+        swap_id: sidUnadopted,
+        hashlock: hlUnadopted,
+        funded_txid: null,
+        funding_intent_recorded: false,
+        funding_attempt_kind: "fund_htlc",
+        funding_pending_reconciliation: true,
+        pre_restart: false,
+      };
+      // Call _bookResolvedFunding directly on a 0/1-conf "funded" tick for sidUnadopted: MUST NOT write "confirmed-via-chain"!
+      exec._bookResolvedFunding(
+        exec.state.activeSwaps[sidUnadopted],
+        null,
+        {
+          action: { action: "wait" },
+          intent: { status: "none" },
+          phase_after: "funded",
+          noid: { instance: { slot_index: 1, amount_micronoid: 5_000_000 }, instance_final: false },
+        },
+        clock.t + 1,
+      );
+      assert.equal(exec.state.activeSwaps[sidUnadopted].funded_txid, null, "0/1-conf funded tick must NOT burn synthetic confirmed-via-chain tombstone");
+      assert.equal(exec.state.fundedSwapIds[sidUnadopted], undefined);
+      assert.equal(exec.state.fundedHashlocks[hlUnadopted], undefined);
+      delete exec.state.activeSwaps[sidUnadopted];
+
+      // Tick 2: sid adopts real 64-hex txid via retryPending, then gets 0/1-conf "funded" tick -> real 64-hex txid MUST be preserved (never overwritten)
+      await exec.tickActiveSwaps(clock.t + 2);
+      assert.equal(exec.state.activeSwaps[sid].funded_txid, realTx);
+      assert.equal(exec.state.fundedSwapIds[sid].txid, realTx);
+
+      // Pre-finality reorg: swap returns to phase "created", then mmVaultSync reports cleared_expired_pending_tx for realTx
+      phaseAfter = "created";
+      await exec.tickActiveSwaps(clock.t + 3);
+      assert.equal(exec.state.activeSwaps[sid].phase, "created");
+
+      syncResp = fullVaultStatus({
+        busy_pending_tx: false,
+        reconciled_action: "cleared_expired_pending_tx",
+        cleared_pending_kind: "fund_htlc",
+        cleared_pending_txid: realTx,
+      });
+      const released = exec._reconcileExpiredFundingFromSync(exec.vaultPath, syncResp, clock.t + 4);
+      assert.deepEqual(released, [sid], "pre-finality reorg expiry MUST release real 64-hex tombstone and allow retry");
+      assert.equal(exec.state.activeSwaps[sid].funded_txid, null);
+      assert.equal(exec.state.fundedSwapIds[sid], undefined);
+      assert.equal(exec.state.fundedHashlocks[hl], undefined);
+      assert.equal(exec.state.activeSwaps[sid].funding_expired_retries, 1);
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+});
+
+test("M4: dropped wraps call relay.forget(ev.id), set _wrapDropsInWindow, and cycle _wrapSub once window resets", async () => {
+  const dir = makeTempDir();
+  try {
+    let clock = BASE_NOW;
+    const makerSk = N.generateSecretKey();
+    const { EventEmitter } = require("node:events");
+    const relay = new EventEmitter();
+    relay.forgotten = [];
+    relay.subs = [];
+    relay.forget = (id) => relay.forgotten.push(id);
+    relay.subscribe = (filters) => {
+      const sub = { filters, closed: false, close() { this.closed = true; } };
+      relay.subs.push(sub);
+      return sub;
+    };
+    relay.publish = async () => ({ accepted: 1 });
+
+    const exec = new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => clock,
+      powBits: 0,
+      maxWrapsPerMinute: 2,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: DEFAULT_LIVE_LIMITS,
+      relay,
+      adapters: makeLiveAdapters(),
+    });
+    await exec.start(clock);
+    assert.equal(relay.subs.length, 1);
+
+    // Emit 3 wraps within the same minute -> 3rd exceeds maxWrapsPerMinute=2 and must be forgotten.
+    const mkBadWrap = (n) => ({ id: String(n).padStart(64, "0"), kind: N.KINDS.WRAP, content: "x", tags: [] });
+    relay.emit("event", mkBadWrap(1));
+    relay.emit("event", mkBadWrap(2));
+    relay.emit("event", mkBadWrap(3));
+    assert.deepEqual(relay.forgotten, [mkBadWrap(3).id]);
+    assert.equal(exec._wrapDropsInWindow, true);
+    assert.equal(relay.subs[0].closed, false);
+
+    // Still inside the 60s window -> tick does not cycle yet.
+    clock += 30;
+    await exec.tickActiveSwaps(clock);
+    assert.equal(relay.subs.length, 1);
+    assert.equal(exec._wrapDropsInWindow, true);
+
+    // Window rolls over (+60s) -> tick cycles _wrapSub and clears _wrapDropsInWindow.
+    clock += 31;
+    await exec.tickActiveSwaps(clock);
+    assert.equal(relay.subs[0].closed, true);
+    assert.equal(relay.subs.length, 2);
+    assert.equal(exec._wrapDropsInWindow, false);
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("M5: record_handover_check exempts transient read errors and stale finalized block timestamp from breaker", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "f5".repeat(32);
+    const hl = "a5".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", side: "sell-noid", phase: "created", hashlock: hl }]);
+    const transientMsgs = [
+      "transport failed: connection reset by peer",
+      "stale Base finalized block timestamp: lag 900s",
+      "vault is in use by another swap-cli command",
+    ];
+    let idx = 0;
+    const exec = nExecutor(
+      dir,
+      {
+        fundHtlc: async ({ retryPending }) => {
+          if (retryPending) throw new Error("RPC timed out");
+          throw new Error(transientMsgs[idx++]);
+        },
+      },
+      clock,
+    );
+    await exec.start(clock.t);
+    const sw = exec.state.activeSwaps[sid];
+    const fakeHv = { phase: "checked", snapshot: () => null };
+
+    for (let i = 0; i < transientMsgs.length; i++) {
+      await exec.driveHandover(sw, fakeHv, { send: [], actions: [{ action: "record_handover_check", args: {} }] }, clock.t + i);
+      assert.equal(exec.state.halted, false, `must not halt on transient error #${i + 1}`);
+      assert.equal(exec.state.consecutiveSettlementErrors, 0, `must not feed breaker on transient error #${i + 1}`);
+      assert.equal(exec.degraded && exec.degraded.subsystem, "handover_check");
+    }
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("M5: outer swap catch in _tickActiveSwapsCycleUnlocked exempts transient RPC/lock errors from breaker and recovers cleanly", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "f6".repeat(32);
+    const hl = "a6".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", side: "sell-noid", phase: "lock_final", hashlock: hl }]);
+    const transientErrs = [
+      "transport failed: connection reset by peer at https://rpc.priv/key reading /Users/cash/Library/Application Support/No1d Swap/vault.json",
+      "vault is in use by another swap-cli command",
+      "stale Arbitrum finalized block timestamp: lag 800s",
+      "HTTP 503 service temporarily unavailable",
+    ];
+    let idx = 0;
+    const exec = nExecutor(
+      dir,
+      {
+        tickSwap: async () => ({
+          phase: "lock_final",
+          phase_after: "lock_final",
+          action: { action: "reveal_eth" },
+          intent: { status: "recorded" },
+        }),
+        revealCounter: async () => {
+          if (idx < transientErrs.length) {
+            throw new Error(transientErrs[idx++]);
+          }
+          return { txHash: "0x" + "77".repeat(32) };
+        },
+      },
+      clock,
+    );
+    await exec.start(clock.t);
+
+    for (let i = 0; i < transientErrs.length; i++) {
+      const r = await exec.tickActiveSwaps(clock.t + i);
+      assert.equal(r.ok, true, `transient outer catch #${i + 1} must not count as cycleError`);
+      assert.equal(exec.state.halted, false, `must not halt on transient outer catch #${i + 1}`);
+      assert.equal(exec.state.consecutiveSettlementErrors, 0);
+      assert.equal(exec.degraded && exec.degraded.subsystem, "swap_tick");
+      if (i === 0) {
+        assert.doesNotMatch(r.results[0].error, /rpc\.priv|Application Support|No1d Swap|vault\.json/);
+      }
+    }
+
+    // Next clean tick clears degraded ("swap_tick")
+    const clean = await exec.tickActiveSwaps(clock.t + 10);
+    assert.equal(clean.ok, true);
+    assert.equal(exec.degraded, null);
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("M6: stop() drains in-flight handleGiftwrap before zeroing _secretBuf, and bounds wedged promises with safety timeout", async () => {
+  // 1. In-flight handleGiftwrap completes and uses _secretBuf cleanly before stop() zeroes it
+  {
+    const dir = makeTempDir();
+    try {
+      const makerSk = N.generateSecretKey();
+      const takerSk = N.generateSecretKey();
+      const sellQ = makeQuoteItem({ quote_id: "eth-eth-sell-t0-m6drain00001", side: "sell-noid" });
+      let releaseGasCheck;
+      const gasCheckStarted = new Promise((r) => {
+        // resolved inside adapter
+        releaseGasCheck = r;
+      });
+      let finishGasCheck;
+      const gasGate = new Promise((r) => {
+        finishGasCheck = r;
+      });
+      const relay = makeRelayMock();
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [sellQ] }),
+        relay,
+        adapters: makeLiveAdapters({
+          checkAliceGas: async () => {
+            releaseGasCheck();
+            await gasGate;
+            return { covered: true };
+          },
+        }),
+      });
+      await exec.start(BASE_NOW);
+      const pub = await exec.pollQuotes(BASE_NOW);
+      const { wrap } = makeSignedTakeWrap({
+        takerSk,
+        makerPub: exec.makerPub,
+        orderD: pub.published[0].order_d,
+        side: "sell-noid",
+        now: BASE_NOW + 1,
+      });
+
+      const wrapPromise = exec.handleGiftwrap(wrap, BASE_NOW + 1);
+      await gasCheckStarted;
+
+      // Initiate stop() while handleGiftwrap is paused inside checkAliceGas!
+      let stopResolved = false;
+      const stopPromise = exec.stop().then(() => {
+        stopResolved = true;
+      });
+      // Give event loop a turn: stop() must NOT have zeroed _secretBuf yet while wrap is in flight.
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(stopResolved, false, "stop() must wait for in-flight handleGiftwrap");
+      assert.ok(exec._secretBuf && exec._secretBuf.some((b) => b !== 0), "_secretBuf must stay intact while in-flight wrap drains");
+
+      // New handleGiftwrap calls while stopping are refused cleanly.
+      const rejected = await exec.handleGiftwrap(wrap, BASE_NOW + 2);
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.code, "STOPPING");
+
+      // Release in-flight wrap: it finishes sending accept wrap using intact _secretBuf, then stop() zeroes _secretBuf.
+      finishGasCheck();
+      const wrapRes = await wrapPromise;
+      assert.equal(wrapRes.accepted, true);
+      await stopPromise;
+      assert.equal(stopResolved, true);
+      assert.equal(exec._secretBuf, null);
+      assert.equal(exec.started, false);
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 2. Wedged promise does not hang stop() past stopDrainTimeoutMs
+  {
+    const dir = makeTempDir();
+    try {
+      const makerSk = N.generateSecretKey();
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        stopDrainTimeoutMs: 50,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters(),
+      });
+      await exec.start(BASE_NOW);
+      exec._inFlightWrapPromises.add(new Promise(() => {})); // never settles
+      const t0 = Date.now();
+      await exec.stop();
+      assert.ok(Date.now() - t0 < 2000, "stop() must not hang on a wedged promise");
+      assert.equal(exec.started, false);
+      assert.equal(exec._secretBuf, null);
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 3. M6 regression: stop({ withdrawQuotes: true }) with a WEDGED _cycleTail MUST NOT deadlock,
+  //    must bound shutdown withdrawal, zero _secretBuf, and release _lock so a new instance can start!
+  {
+    const dir = makeTempDir();
+    try {
+      const makerSk = N.generateSecretKey();
+      const sellQ = makeQuoteItem({ quote_id: "eth-eth-sell-t0-m6wedge00001", side: "sell-noid" });
+      const relay = makeRelayMock();
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        stopDrainTimeoutMs: 60,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [sellQ] }),
+        relay,
+        adapters: makeLiveAdapters(),
+      });
+      await exec.start(BASE_NOW);
+      const pub = await exec.pollQuotes(BASE_NOW);
+      assert.equal(pub.published.length, 1);
+
+      const secretRef = exec._secretBuf;
+      assert.ok(secretRef && secretRef.some((b) => b !== 0));
+
+      // Wedge _cycleTail permanently (never settles!)
+      exec._withCycleLock(() => new Promise(() => {}));
+
+      const t0 = Date.now();
+      await exec.stop({ withdrawQuotes: true });
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 2000, `stop({ withdrawQuotes: true }) must not deadlock on wedged _cycleTail (took ${elapsed}ms)`);
+      assert.equal(exec.started, false);
+      assert.equal(exec._secretBuf, null);
+      assert.ok(secretRef.every((b) => b === 0), "_secretBuf bytes MUST be zeroed in finally");
+      assert.equal(exec._lock, null, "_lock MUST be released in finally");
+      assert.equal(exec.state.quoteMap[sellQ.quote_id].status, "closed", "best-effort direct withdrawal closed open quote");
+
+      // Prove lockfile was genuinely released: a fresh MakerExecutor starts on the same stateDir cleanly.
+      const exec2 = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW + 10,
+        powBits: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters(),
+      });
+      await exec2.start(BASE_NOW + 10);
+      await exec2.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 4. M6: _releaseReservationBestEffort promises tracked in _pendingReleases are drained during stop()
+  {
+    const dir = makeTempDir();
+    try {
+      const makerSk = N.generateSecretKey();
+      let releaseFinished = false;
+      let finishRelease;
+      const releaseGate = new Promise((r) => {
+        finishRelease = r;
+      });
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        requireReservation: true,
+        stopDrainTimeoutMs: 500,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters({
+          ledgerStatus: async () => ({ ok: true, ledger: null, reservations: [] }),
+          releaseSwap: async () => {
+            await releaseGate;
+            releaseFinished = true;
+            return { ok: true, ledger: {} };
+          },
+        }),
+      });
+      await exec.start(BASE_NOW);
+      exec._releaseReservationBestEffort({ swap_id: "aa".repeat(32) }, "settled");
+      assert.equal(exec._pendingReleases.size, 1);
+      let stopDone = false;
+      const stopP = exec.stop().then(() => {
+        stopDone = true;
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(stopDone, false, "stop() must drain _pendingReleases");
+      finishRelease();
+      await stopP;
+      assert.equal(releaseFinished, true);
+      assert.equal(exec._pendingReleases.size, 0);
+    } finally {
+      rmrf(dir);
+    }
+  }
+});
+
+test("M8: _flagOperatorAttention, haltReasons, and hardened PATH_REDACT_RE scrub URLs, forward-slash Windows paths, UNC paths, and spaced paths", async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = { t: BASE_NOW };
+    const sid = "88".repeat(32);
+    seedNSwapState(dir, [{ swap_id: sid, role: "alice", side: "sell-noid", phase: "funded", hashlock: "99".repeat(32) }]);
+    const alerts = [];
+    const errors = [];
+    const exec = nExecutor(dir, {}, clock);
+    exec.on("alert", (a) => alerts.push(a));
+    exec.on("error", (e) => errors.push(e));
+    await exec.start(clock.t);
+
+    const sw = exec.state.activeSwaps[sid];
+    const dirty =
+      "failed at https://secret-rpc.example/v2/APIKEY and wss://relay.priv/tok reading /Users/cash/Library/Application Support/No1d Swap/vault.json /home/op/k /tmp/x /var/run/s C:\\Program Files (x86)\\No1d Swap\\bin\\swap-cli.exe C:/Users/op/AppData/key.txt and \\\\fileserver\\share\\No1d Swap\\secret.json";
+    exec._flagOperatorAttention(sw, "COLD_RECOVERY_REQUIRED", dirty, clock.t, { park: true });
+
+    const sensitive = /secret-rpc\.example|APIKEY|relay\.priv|\/Users\/cash|Application Support|No1d Swap|\/home\/op|\/tmp\/x|\/var\/run|Program Files|C:\\Users|C:\/Users|fileserver|secret\.json/;
+    assert.doesNotMatch(sw.operator_attention_reason, sensitive);
+    assert.match(sw.operator_attention_reason, /https:\/\/<redacted>/);
+    assert.match(sw.operator_attention_reason, /wss:\/\/<redacted>/);
+    assert.match(sw.operator_attention_reason, /<path>/);
+
+    const list = exec.operatorAttentionSwaps();
+    assert.equal(list.length, 1);
+    assert.doesNotMatch(list[0].reason, sensitive);
+
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].code, "COLD_RECOVERY_REQUIRED");
+    assert.doesNotMatch(alerts[0].message, sensitive);
+    assert.doesNotMatch(alerts[0].reason, sensitive);
+
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, "COLD_RECOVERY_REQUIRED");
+    assert.doesNotMatch(errors[0].message, sensitive);
+
+    // M8: haltReasons must ALSO be scrubbed of URLs and all OS paths (including spaced/forward-slash/UNC)
+    await exec.halt("HALT_TEST", clock.t, [
+      "rpc https://priv.node/token failed opening /Users/cash/Library/Application Support/No1d Swap/maker/mm-vault.json and \\\\nas\\vaults\\No1d Swap\\k.json",
+    ]);
+    const st = exec.status();
+    assert.equal(st.halted, true);
+    assert.ok(st.haltReasons.length >= 2);
+    for (const r of st.haltReasons) {
+      assert.doesNotMatch(r, /priv\.node|\/Users\/cash|Application Support|No1d Swap|nas\\vaults/);
+    }
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("L4: pollQuotes while halted ALWAYS returns halted=true and never waiting=true with halted=false", async () => {
+  const dir = makeTempDir();
+  try {
+    const makerSk = N.generateSecretKey();
+    let clock = BASE_NOW;
+    let snap = makeQuoteSnapshot({ now: BASE_NOW, quotes: [makeQuoteItem({ quote_id: "eth-eth-sell-t0-l4halt000001" })] });
+    const exec = new MakerExecutor({
+      live: true,
+      stateDir: dir,
+      nostrSecret: makerSk,
+      now: () => clock,
+      powBits: 0,
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+      limits: DEFAULT_LIVE_LIMITS,
+      readQuotes: () => snap,
+      relay: makeRelayMock(),
+      adapters: makeLiveAdapters(),
+    });
+    await exec.start(clock);
+    await exec.halt("MANUAL_TEST_HALT", clock);
+    assert.equal(exec.state.halted, true);
+
+    // 1. Stale snapshot while already halted -> must return halted: true (never waiting: true, halted: false)
+    clock += 300;
+    const stalePoll = await exec.pollQuotes(clock);
+    assert.equal(stalePoll.ok, false);
+    assert.equal(stalePoll.halted, true);
+    assert.notEqual(stalePoll.waiting, true);
+    assert.equal(exec.waiting, null);
+
+    // 2. Paused producer snapshot while already halted -> must return halted: true (never waiting: true, halted: false)
+    snap = makeQuoteSnapshot({ now: clock, halted: true, halt_reasons: ["price feed stale"], quotes: [] });
+    const pausedPoll = await exec.pollQuotes(clock);
+    assert.equal(pausedPoll.ok, false);
+    assert.equal(pausedPoll.halted, true);
+    assert.notEqual(pausedPoll.waiting, true);
+    assert.equal(exec.waiting, null);
+
+    await exec.stop();
+  } finally {
+    rmrf(dir);
+  }
+});
+
+test("Final RC Sign-Off: M8 execFileRaw timeout+redactPaths & pollQuotes withdraw-error, H2 phases+ethGasPriceGwei, M3 no txid:null tombstone, M5 cleanTickedCount, H4 requiredTotalWei", async () => {
+  const ME = require("../lib/maker-executor");
+  // 1. M8 execFileRaw: timeout with non-empty stderr still includes "subprocess timed out" (recognized as transient) & redacts paths+URLs in message and stderr
+  {
+    const script =
+      "process.stderr.write('reading /Users/cash/Library/Application Support/No1d Swap/vault.json via https://u:p@secret.rpc.example/k\\n'); setTimeout(() => {}, 5000);";
+    await assert.rejects(
+      () => ME.execFileRaw(process.execPath, ["-e", script], { timeoutMs: 120 }),
+      (err) => {
+        assert.match(err.message, /subprocess timed out/i, "timeout with non-empty stderr must include 'subprocess timed out'");
+        assert.equal(ME.isTransientReadError(err), true, "timed out subprocess must be recognized by isTransientReadError");
+        assert.doesNotMatch(err.message, /\/Users\/cash|Application Support|No1d Swap|secret\.rpc\.example/);
+        assert.doesNotMatch(err.stderr, /\/Users\/cash|Application Support|No1d Swap|secret\.rpc\.example/);
+        assert.match(err.message, /<path>/);
+        assert.match(err.stderr, /<path>/);
+        assert.match(err.stderr, /https:\/\/<redacted>/);
+        return true;
+      },
+    );
+  }
+
+  // 2. M8 pollQuotes: "withdraw-error" emits scrub URLs and OS paths
+  {
+    const dir = makeTempDir();
+    try {
+      const makerSk = N.generateSecretKey();
+      const q1 = makeQuoteItem({ quote_id: "eth-eth-sell-t0-m8werr000001", side: "sell-noid" });
+      let snap = makeQuoteSnapshot({ now: BASE_NOW, quotes: [q1] });
+      let failWithdraw = false;
+      const relay = makeRelayMock();
+      const origPublish = relay.publish.bind(relay);
+      relay.publish = async (ev) => {
+        if (failWithdraw) {
+          throw new Error("relay wss://user:pw@relay.priv.example/tok failed at /Users/cash/Library/Application Support/No1d Swap/q.json");
+        }
+        return origPublish(ev);
+      };
+      const withdrawErrors = [];
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => snap,
+        relay,
+        adapters: makeLiveAdapters(),
+      });
+      exec.on("withdraw-error", (ev) => withdrawErrors.push(ev));
+      await exec.start(BASE_NOW);
+      await exec.pollQuotes(BASE_NOW);
+      failWithdraw = true;
+      // (a) explicit withdraw_quote_ids path (L4570)
+      snap = makeQuoteSnapshot({ now: BASE_NOW + 1, quotes: [q1], withdraw_quote_ids: [q1.quote_id] });
+      await exec.pollQuotes(BASE_NOW + 1);
+      assert.equal(withdrawErrors.length, 1, "explicit withdraw_quote_ids emits scrubbed withdraw-error");
+      // (b) recoveryPending path (L4597)
+      exec.recoveryPending = true;
+      snap = makeQuoteSnapshot({ now: BASE_NOW + 2, quotes: [], withdraw_quote_ids: [] });
+      await exec.pollQuotes(BASE_NOW + 2);
+      assert.equal(withdrawErrors.length, 2, "recoveryPending emits scrubbed withdraw-error");
+      // (c) superseded/expired path (L4626)
+      exec.recoveryPending = false;
+      snap = makeQuoteSnapshot({ now: BASE_NOW + 3, quotes: [], withdraw_quote_ids: [] });
+      await exec.pollQuotes(BASE_NOW + 3);
+      assert.equal(withdrawErrors.length, 3, "superseded/expired emits scrubbed withdraw-error");
+      for (const we of withdrawErrors) {
+        assert.doesNotMatch(we.reason, /relay\.priv\.example|user:pw|\/Users\/cash|Application Support|No1d Swap|q\.json/);
+        assert.match(we.reason, /wss:\/\/<redacted>/);
+        assert.match(we.reason, /<path>/);
+      }
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 3. H2: ethGasPriceGwei-only config feeds checkAliceGas & checkBobReady; POST_LOCK_BOB_PHASES includes locked/claim_included/refund_mined; POST_FUND_NOID_PHASES includes lost
+  {
+    const adapters = ME.createCliAdapters({
+      swapCliBin: "/bin/swap-cli",
+      ethRpc: "https://rpc.sepolia.example",
+      ethGasPriceGwei: "10",
+      execFn: async () => ({
+        stdout: JSON.stringify({ balanceWei: "100000000000000000", tokenBalance: "1000000000" }),
+        stderr: "",
+        json: { balanceWei: "100000000000000000", tokenBalance: "1000000000" },
+      }),
+    });
+    // 10 gwei * 1.0M * 3 = 0.03 ETH (NOT fallback 0.015 ETH!)
+    const aliceGas = await adapters.checkAliceGas({ chain: "eth", network: "sepolia", asset: "ETH", maker_quote_addr: MAKER_ETH.address });
+    assert.equal(aliceGas.requiredWei, "30000000000000000", "checkAliceGas must use ethGasPriceGwei when ethMaxFeeGwei is unset");
+    const bobReady = await adapters.checkBobReady({
+      chain: "eth",
+      network: "sepolia",
+      asset: "ETH",
+      locked_quote_units: "10000000000000000",
+      maker_quote_addr: MAKER_ETH.address,
+    });
+    assert.equal(bobReady.requiredGasWei, "30000000000000000", "checkBobReady must use ethGasPriceGwei when ethMaxFeeGwei is unset");
+  }
+  {
+    const dir = makeTempDir();
+    try {
+      const clock = { t: BASE_NOW };
+      const bobSid = "b1".repeat(32);
+      const aliceSid = "a1".repeat(32);
+      seedNSwapState(dir, [
+        { swap_id: bobSid, role: "bob", side: "buy-noid", phase: "funding_final", hashlock: "b2".repeat(32), funding_pending_reconciliation: true },
+        { swap_id: aliceSid, role: "alice", side: "sell-noid", phase: "created", hashlock: "a2".repeat(32), funded_txid: null },
+      ]);
+      const exec = nExecutor(dir, {}, clock);
+      await exec.start(clock.t);
+      // Real BobPhase::Locked clears funding_pending_reconciliation even without tickRes.eth.lock
+      exec._bookResolvedFunding(exec.state.activeSwaps[bobSid], null, { phase_after: "locked" }, clock.t + 1);
+      assert.equal(exec.state.activeSwaps[bobSid].funding_pending_reconciliation, false, "BobPhase::Locked must clear funding_pending_reconciliation");
+      // Also verify claim_included and refund_mined
+      for (const ph of ["claim_included", "refund_mined"]) {
+        exec.state.activeSwaps[bobSid].funding_pending_reconciliation = true;
+        exec._bookResolvedFunding(exec.state.activeSwaps[bobSid], null, { phase_after: ph }, clock.t + 2);
+        assert.equal(exec.state.activeSwaps[bobSid].funding_pending_reconciliation, false, `BobPhase ${ph} must clear funding_pending_reconciliation`);
+      }
+      // AlicePhase::Lost proves NOID was funded past finality
+      exec._bookResolvedFunding(exec.state.activeSwaps[aliceSid], null, { phase_after: "lost" }, clock.t + 3);
+      assert.equal(exec.state.activeSwaps[aliceSid].funded_txid, "confirmed-via-chain", "AlicePhase::Lost must be in POST_FUND_NOID_PHASES");
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 4. M3: intentResolved && !noidFinalProven && !resolvedHexTxid MUST NOT burn a txid:null permanent tombstone
+  {
+    const dir = makeTempDir();
+    try {
+      const clock = { t: BASE_NOW };
+      const sid = "c3".repeat(32);
+      const hl = "d3".repeat(32);
+      seedNSwapState(dir, [
+        {
+          swap_id: sid,
+          role: "alice",
+          side: "sell-noid",
+          phase: "created",
+          hashlock: hl,
+          funded_txid: null,
+          funding_intent_recorded: false,
+          funding_pending_reconciliation: false,
+        },
+      ]);
+      const exec = nExecutor(dir, {}, clock);
+      await exec.start(clock.t);
+      exec._bookResolvedFunding(
+        exec.state.activeSwaps[sid],
+        null,
+        { phase_after: "funded", intent: { status: "resolved", intent: { action: "fund_noid" } }, noid: { instance: { slot_index: 1 }, instance_final: false } },
+        clock.t + 1,
+      );
+      assert.equal(exec.state.fundedSwapIds[sid], undefined, "must NOT burn a txid:null permanent tombstone before finality");
+      assert.equal(exec.state.fundedHashlocks[hl], undefined, "must NOT burn a hashlock tombstone before finality");
+      assert.equal(exec.state.activeSwaps[sid].funding_intent_recorded, true, "funding_intent_recorded stays true to prevent double fund");
+      assert.equal(exec.state.activeSwaps[sid].funding_pending_reconciliation, true, "funding_pending_reconciliation stays true for retryPending/sync");
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 5. M5: all-transient-skipped swap cycle MUST NOT reset consecutiveSettlementErrors
+  {
+    const dir = makeTempDir();
+    try {
+      const clock = { t: BASE_NOW };
+      const sid = "e5".repeat(32);
+      seedNSwapState(dir, [{ swap_id: sid, role: "alice", side: "sell-noid", phase: "funding_final", hashlock: "f5".repeat(32) }]);
+      let transient = true;
+      const exec = nExecutor(
+        dir,
+        {
+          tickSwap: async () => {
+            if (transient) throw new Error("RPC timed out");
+            return { phase_after: "funding_final", action: { action: "wait" }, intent: { status: "none" } };
+          },
+        },
+        clock,
+      );
+      await exec.start(clock.t);
+      exec.state.consecutiveSettlementErrors = 2;
+      await exec.tickActiveSwaps(clock.t + 1);
+      assert.equal(exec.state.consecutiveSettlementErrors, 2, "all-transient-skipped swap cycle must NOT reset consecutiveSettlementErrors");
+      transient = false;
+      await exec.tickActiveSwaps(clock.t + 2);
+      assert.equal(exec.state.consecutiveSettlementErrors, 0, "clean swap tick resets consecutiveSettlementErrors");
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+
+  // 6. H4: INSUFFICIENT_CLAIM_GAS alert & error attach structured requiredTotalWei = committedEthWei + requiredWei
+  {
+    const dir = makeTempDir();
+    try {
+      const makerSk = N.generateSecretKey();
+      const takerSk = N.generateSecretKey();
+      const sellQ = makeQuoteItem({ quote_id: "eth-eth-sell-t0-h4reqtot0001", side: "sell-noid" });
+      const alerts = [];
+      const errors = [];
+      const exec = new MakerExecutor({
+        live: true,
+        stateDir: dir,
+        nostrSecret: makerSk,
+        now: () => BASE_NOW,
+        powBits: 0,
+        minTakePowBits: 16,
+        wrapBackdateS: 0,
+        ethMaxFeeGwei: "5",
+        addresses: { makerNoid: MAKER_NOID, quoteAddresses: { eth: MAKER_ETH.address } },
+        limits: DEFAULT_LIVE_LIMITS,
+        readQuotes: () => makeQuoteSnapshot({ now: BASE_NOW, quotes: [sellQ] }),
+        relay: makeRelayMock(),
+        adapters: makeLiveAdapters({
+          checkAliceGas: async (sw) => ({
+            covered: false,
+            balanceWei: "20000000000000000",
+            committedWei: sw.committedEthWei || "0",
+            availableWei: "5000000000000000",
+            requiredWei: "15000000000000000",
+          }),
+        }),
+      });
+      seedNSwapState(dir, [
+        {
+          swap_id: "aa".repeat(32),
+          chain: "eth",
+          asset: "ETH",
+          role: "alice",
+          side: "sell-noid",
+          phase: "funding_final",
+          hashlock: "bb".repeat(32),
+        },
+      ]);
+      exec.on("alert", (a) => alerts.push(a));
+      exec.on("error", (e) => errors.push(e));
+      await exec.start(BASE_NOW);
+      exec.recoveryPending = false;
+      const pub = await exec.pollQuotes(BASE_NOW);
+      const { wrap } = makeSignedTakeWrap({
+        takerSk,
+        makerPub: exec.makerPub,
+        orderD: pub.published[0].order_d,
+        side: "sell-noid",
+        now: BASE_NOW + 1,
+      });
+      await exec.handleGiftwrap(wrap, BASE_NOW + 1);
+      const gasAlert = alerts.find((a) => a.code === "INSUFFICIENT_CLAIM_GAS");
+      assert.ok(gasAlert, "expected INSUFFICIENT_CLAIM_GAS alert");
+      assert.equal(gasAlert.requiredTotalWei, "30000000000000000", "requiredTotalWei = committed (15e15) + required (15e15)");
+      const gasErr = errors.find((e) => e.code === "INSUFFICIENT_CLAIM_GAS");
+      assert.ok(gasErr, "expected INSUFFICIENT_CLAIM_GAS error");
+      assert.equal(gasErr.requiredTotalWei, "30000000000000000");
+      await exec.stop();
+    } finally {
+      rmrf(dir);
+    }
+  }
+});
+
+test("pollQuotes reuses NIP-33 order_d in-place across 30s quote_id refreshes with zero closed tombstone churn", async () => {
+  const dir = makeTempDir();
+  try {
+    const publishedEvents = [];
+    const relay = {
+      openCount: () => 2,
+      publish: async (ev) => {
+        publishedEvents.push(ev);
+        return { accepted: 2, total: 2 };
+      },
+      subscribe: () => ({ close: () => {} }),
+      stop: () => {},
+    };
+    const mkQuote = (id, exp) =>
+      makeQuoteItem({
+        quote_id: id,
+        side: "sell-noid",
+        chain: "arbitrum",
+        network: "mainnet",
+        asset: "ETH",
+        tier_index: 0,
+        noid_micro: "5000000",
+        quote_units: "200000000000000",
+        expires_at: exp,
+      });
+    let snap = makeQuoteSnapshot({ now: BASE_NOW, quotes: [mkQuote("q-tick-1", BASE_NOW + 300)], withdraw_quote_ids: [] });
+    const exec = new MakerExecutor({
+      stateDir: dir,
+      live: true,
+      allowProduction: true,
+      nostrSecret: N.generateSecretKey(),
+      addresses: { makerNoid: MAKER_NOID, quoteAddresses: { arbitrum: MAKER_ETH.address } },
+      limits: DEFAULT_LIVE_LIMITS,
+      relay,
+      readQuotes: () => snap,
+      powBits: 4,
+      policyOpts: { minPowBits: 4 },
+      now: () => BASE_NOW,
+      adapters: makeLiveAdapters(),
+    });
+    await exec.start(BASE_NOW);
+    exec.recoveryPending = false;
+
+    const r1 = await exec.pollQuotes(BASE_NOW);
+    assert.equal(r1.published.length, 1);
+    const firstD = r1.published[0].order_d;
+
+    // +30s tick with tiny <10 bps price wiggle while TTL >= 120s: holds steady so takers aren't bumped!
+    snap = makeQuoteSnapshot({
+      now: BASE_NOW + 30,
+      quotes: [mkQuote("q-tick-2", BASE_NOW + 330)],
+      withdraw_quote_ids: ["q-tick-1"],
+    });
+    const r2 = await exec.pollQuotes(BASE_NOW + 30);
+    assert.equal(r2.published.length, 0, "tiny wiggle with >=120s TTL left keeps published offer steady");
+    assert.equal(r2.withdrawn.length, 0, "must NOT publish a closed tombstone");
+
+    // +190s tick (TTL < 120s): republishes in-place on the EXACT same NIP-33 order_d with zero closed tombstones!
+    snap = makeQuoteSnapshot({
+      now: BASE_NOW + 190,
+      quotes: [mkQuote("q-tick-3", BASE_NOW + 490)],
+      withdraw_quote_ids: ["q-tick-1", "q-tick-2"],
+    });
+    const r3 = await exec.pollQuotes(BASE_NOW + 190);
+    assert.equal(r3.published.length, 1);
+    assert.equal(r3.withdrawn.length, 0, "must NOT publish a closed tombstone when replacing same slot in-place");
+    assert.equal(r3.published[0].order_d, firstD, "must reuse the exact same NIP-33 d tag across ticks");
+    assert.equal(exec.state.quoteMap["q-tick-1"], undefined, "old quote_id entry must be atomically replaced");
+    assert.equal(exec.state.quoteMap["q-tick-3"].d, firstD);
+    assert.equal(Object.values(exec.state.quoteMap).filter((e) => e.status === "open").length, 1);
+    assert.equal(
+      publishedEvents.filter((ev) => ev.tags.some((t) => t[0] === "status" && t[1] === "closed")).length,
+      0,
+      "zero closed tombstones emitted across quote refreshes",
+    );
     await exec.stop();
   } finally {
     rmrf(dir);

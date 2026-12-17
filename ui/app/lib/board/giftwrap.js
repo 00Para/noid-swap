@@ -130,4 +130,4 @@ function unwrap(wrapEvent, recipientSecret, opts = {}) {
   }
 }
 
-module.exports = { wrap, unwrap, TWO_DAYS };
+module.exports = { wrap, unwrap, TWO_DAYS, MAX_WRAP_CONTENT };

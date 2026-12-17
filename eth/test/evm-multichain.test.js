@@ -46,6 +46,7 @@ function makeChainProxy(baseProvider, opts = {}) {
     opL1FeeWei = null, // bigint or (unsignedRlpHex) => bigint
     arbL1Gas = null, // bigint or (to, data) => { gasEstimateForL1, baseFee, l1BaseFeeEstimate }
     legacyGasPrice = null, // bigint (sets baseFeePerGas = null on latest block + answers eth_gasPrice)
+    baseFeePerGas = null, // optional bigint override for latestBlock().baseFeePerGas (e.g. L2 0.01 gwei)
     sweepGasEstimate = null, // bigint override for plain transfer eth_estimateGas
     erc20SweepGasEstimate = null,
     overrideCode = {}, // lowercased addr -> bytecode hex
@@ -113,10 +114,10 @@ function makeChainProxy(baseProvider, opts = {}) {
         return async (tag) => {
           const b = await target.getBlock(tag === "finalized" ? "latest" : tag);
           if (!b) return b;
-          if (legacyGasPrice !== null) {
+          if (legacyGasPrice !== null || baseFeePerGas !== null) {
             return new Proxy(b, {
               get(bt, bp) {
-                if (bp === "baseFeePerGas") return null;
+                if (bp === "baseFeePerGas") return legacyGasPrice !== null ? null : BigInt(baseFeePerGas);
                 return Reflect.get(bt, bp);
               },
             });
@@ -191,25 +192,25 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
   describe("1. EVM_CHAINS declarative registry invariants", () => {
     it("defines all 13 chain profiles with exact chainIds, feeModels, native symbols, caps, mAS, minConfirmations, minTipGwei, and decimals", () => {
       const expected = [
-        // [profile, chainId, nativeSym, feeModel, isMainnet, sweepCap, defaultTipGwei, minTipGwei, decimals, mAS, minConfirmations]
-        ["production", 1n, "ETH", "eip1559", true, 300_000n, 1n, 0n, 6, 1800n, 0],
-        ["sepolia", 11155111n, "ETH", "eip1559", false, 300_000n, 1n, 0n, 6, 1800n, 0],
-        ["rehearsal", 31337n, "ETH", "eip1559", false, 300_000n, 1n, 0n, 6, 300n, 0],
-        ["base", 8453n, "ETH", "op_stack_l1_fee", true, 300_000n, 1n, 0n, 6, 2100n, 0],
-        ["base-sepolia", 84532n, "ETH", "op_stack_l1_fee", false, 300_000n, 1n, 0n, 6, 2100n, 0],
-        ["optimism", 10n, "ETH", "op_stack_l1_fee", true, 300_000n, 1n, 0n, 6, 2100n, 0],
-        ["optimism-sepolia", 11155420n, "ETH", "op_stack_l1_fee", false, 300_000n, 1n, 0n, 6, 2100n, 0],
-        ["arbitrum", 42161n, "ETH", "arbitrum_l1_gas", true, 2_000_000n, 1n, 0n, 6, 2100n, 0],
-        ["arbitrum-sepolia", 421614n, "ETH", "arbitrum_l1_gas", false, 2_000_000n, 1n, 0n, 6, 2100n, 0],
-        ["polygon", 137n, "POL", "eip1559", true, 300_000n, 30n, 30n, 6, 900n, 64],
-        ["polygon-amoy", 80002n, "POL", "eip1559", false, 300_000n, 30n, 30n, 6, 900n, 16],
-        ["bsc", 56n, "BNB", "legacy_gas_price", true, 300_000n, 0n, 0n, 18, 900n, 30],
-        ["bsc-testnet", 97n, "BNB", "legacy_gas_price", false, 300_000n, 0n, 0n, 18, 900n, 15],
+        // [profile, chainId, nativeSym, feeModel, isMainnet, sweepCap, defaultTipGwei, defaultTipWei, minTipGwei, decimals, mAS, minConfirmations]
+        ["production", 1n, "ETH", "eip1559", true, 300_000n, 1n, 1_000_000_000n, 0n, 6, 1800n, 0],
+        ["sepolia", 11155111n, "ETH", "eip1559", false, 300_000n, 1n, 1_000_000_000n, 0n, 6, 1800n, 0],
+        ["rehearsal", 31337n, "ETH", "eip1559", false, 300_000n, 1n, 1_000_000_000n, 0n, 6, 300n, 0],
+        ["base", 8453n, "ETH", "op_stack_l1_fee", true, 300_000n, 0n, 100_000_000n, 0n, 6, 2100n, 0],
+        ["base-sepolia", 84532n, "ETH", "op_stack_l1_fee", false, 300_000n, 0n, 100_000_000n, 0n, 6, 2100n, 0],
+        ["optimism", 10n, "ETH", "op_stack_l1_fee", true, 300_000n, 0n, 100_000_000n, 0n, 6, 2100n, 0],
+        ["optimism-sepolia", 11155420n, "ETH", "op_stack_l1_fee", false, 300_000n, 0n, 100_000_000n, 0n, 6, 2100n, 0],
+        ["arbitrum", 42161n, "ETH", "arbitrum_l1_gas", true, 2_000_000n, 0n, 100_000_000n, 0n, 6, 2100n, 0],
+        ["arbitrum-sepolia", 421614n, "ETH", "arbitrum_l1_gas", false, 2_000_000n, 0n, 100_000_000n, 0n, 6, 2100n, 0],
+        ["polygon", 137n, "POL", "eip1559", true, 300_000n, 30n, 30_000_000_000n, 30n, 6, 900n, 64],
+        ["polygon-amoy", 80002n, "POL", "eip1559", false, 300_000n, 30n, 30_000_000_000n, 30n, 6, 900n, 16],
+        ["bsc", 56n, "BNB", "legacy_gas_price", true, 300_000n, 0n, 0n, 0n, 18, 900n, 30],
+        ["bsc-testnet", 97n, "BNB", "legacy_gas_price", false, 300_000n, 0n, 0n, 0n, 18, 900n, 15],
       ];
 
       expect(Object.keys(evmChains.EVM_CHAINS).sort()).to.deep.equal(expected.map((e) => e[0]).sort());
 
-      for (const [prof, cid, sym, model, isMain, sweepCap, tipGwei, minTipGwei, dec, mAS, minConf] of expected) {
+      for (const [prof, cid, sym, model, isMain, sweepCap, tipGwei, tipWei, minTipGwei, dec, mAS, minConf] of expected) {
         const c = evmChains.chainByProfile(prof);
         expect(c, prof).to.not.equal(null);
         expect(c.chainId).to.equal(cid);
@@ -219,6 +220,8 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
         expect(c.isMainnet).to.equal(isMain);
         expect(c.sweepGasCap).to.equal(sweepCap);
         expect(c.defaultTipGwei).to.equal(tipGwei);
+        expect(c.defaultTipWei).to.equal(tipWei);
+        expect(evmChains.defaultTipWeiFor(cid)).to.equal(tipWei);
         expect(c.minTipGwei).to.equal(minTipGwei);
         expect(c.defaultErc20Decimals).to.equal(dec);
         expect(c.mAS).to.equal(mAS);
@@ -1271,6 +1274,74 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
       expect(polyDry.revealCutoff).to.equal((timelock1200 - 900n).toString());
     });
 
+    it("v0.8.0 L1: Base & Arbitrum --replace uses 0.1 gwei defaultTipWei and preserves explicit --priority-fee-gwei 0.25", async () => {
+      const [signer] = await ethers.getSigners();
+      const lockId = rand32();
+      for (const l2Cid of [8453n, 42161n]) {
+        const l2Spec = evmChains.chainById(l2Cid);
+        const l2Prov = makeChainProxy(ethers.provider, { chainId: l2Cid, baseFeePerGas: 10_000_000n }); // 0.01 gwei base fee
+        // 1) Known pending tx with oldTip = 0.1 gwei, oldCap = 0.5 gwei
+        const resolvedKnown = {
+          from: signer.address,
+          nonce: 0,
+          old: { hash: "0x" + "ab".repeat(32), maxFeePerGas: 500_000_000n, maxPriorityFeePerGas: 100_000_000n },
+          nonceZeroFreshKey: false,
+          recordFloor: null,
+        };
+        const planKnown = await live.replacePlan(
+          l2Prov,
+          signer,
+          { mainnet: true, maxFeeGwei: "1.1", priorityFeeGwei: "0.25" },
+          { name: "claim", contractAddr: signer.address, lockId },
+          resolvedKnown,
+          l2Spec
+        );
+        expect(planKnown.fees.maxFeePerGas).to.equal(1_100_000_000n);
+        expect(planKnown.fees.maxPriorityFeePerGas).to.equal(250_000_000n);
+
+        // 2) nonceZeroFreshKey with fee record (oldCap = 0.5 gwei, oldTip = 0.1 gwei)
+        const resolvedFreshRec = {
+          from: signer.address,
+          nonce: 0,
+          old: null,
+          nonceZeroFreshKey: true,
+          recordFloor: { maxFee: 500_000_000n, maxTip: 100_000_000n, file: "mock.reveal-fees.json" },
+        };
+        const planFreshRec = await live.replacePlan(
+          l2Prov,
+          signer,
+          { mainnet: true, maxFeeGwei: "1.1", priorityFeeGwei: "0.25" },
+          { name: "claim", contractAddr: signer.address, lockId },
+          resolvedFreshRec,
+          l2Spec
+        );
+        expect(planFreshRec.fees.maxFeePerGas).to.equal(1_100_000_000n);
+        expect(planFreshRec.fees.maxPriorityFeePerGas).to.equal(250_000_000n);
+
+        // 3) nonceZeroFreshKey without fee record: bumps 0.25 gwei by 12.5% -> 0.28125 gwei (not 1.1 gwei)
+        const resolvedFreshNoRec = {
+          from: signer.address,
+          nonce: 0,
+          old: null,
+          nonceZeroFreshKey: true,
+          recordFloor: null,
+        };
+        const planFreshNoRec = await live.replacePlan(
+          l2Prov,
+          signer,
+          { mainnet: true, maxFeeGwei: "1.1", priorityFeeGwei: "0.25" },
+          { name: "claim", contractAddr: signer.address, lockId },
+          resolvedFreshNoRec,
+          l2Spec
+        );
+        expect(planFreshNoRec.fees.maxFeePerGas).to.equal(1_100_000_000n);
+        expect(planFreshNoRec.fees.maxPriorityFeePerGas).to.equal(281_250_000n);
+      }
+      // L1 Ethereum mainnet defaultTipGwei remains 1n (1 gwei)
+      expect(evmChains.EVM_CHAINS.production.defaultTipGwei).to.equal(1n);
+      expect(evmChains.defaultTipWeiFor(1n)).to.equal(GWEI);
+    });
+
     it("LOW #13a: replacePlan legacy path refuses cleanly when cap === 0n instead of returning gasPrice 0n", async () => {
       const [signer] = await ethers.getSigners();
       const bscTest = evmChains.chainById(97n);
@@ -1358,13 +1429,181 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
         ((40_000n * 125n + 99n) / 100n); // 150,000 + 37,500 + 50,000 = 237,500
       expect(res.arbitrumL1GasEstimate).to.equal(expectedRaw.toString());
       expect(res.arbitrumL1GasPadded).to.equal(expectedPadded.toString());
+      expect(res.ethSweepGasReserve).to.equal(live.sweepGasCapFor(42161n).toString());
       const baseGas =
         live.APPROVE_GAS_RESERVE +
         live.LOCK_GAS_RESERVE.poseidon_erc20 +
         live.REFUND_GAS_RESERVE.poseidon_erc20 +
         live.erc20SweepGasCapFor(42161n) +
-        live.ETH_SWEEP_GAS_RESERVE;
+        live.sweepGasCapFor(42161n);
       expect(res.gasTotal).to.equal((baseGas + expectedPadded).toString());
+    });
+
+    it("H1/H2: reserve() uses sweepGasCapFor (2,000,000) for Arbitrum Alice ERC-20 ETH sweep while Base keeps ETH_SWEEP_GAS_RESERVE (30,000)", async () => {
+      const [alice, bob] = await ethers.getSigners();
+      const htlcAddr = evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2;
+      const arbUsdc = evmChains.EVM_CHAINS.arbitrum.tokens.usdc.address;
+      const baseUsdc = evmChains.EVM_CHAINS.base.tokens.usdc.address;
+      const keyWallet = ethers.Wallet.createRandom();
+
+      const arbProv = makeChainProxy(ethers.provider, {
+        chainId: 42161n,
+        arbL1Gas: 80_000n, // padded = 100,000
+        overrideCode: { [arbUsdc.toLowerCase()]: "0x6000" },
+        overrideBalances: { [keyWallet.address.toLowerCase()]: 100_000_000_000_000_000n },
+      });
+      const arbAliceFile = writeSwap({
+        role: "alice",
+        eth_key: { address: keyWallet.address, payout: alice.address },
+        public: {
+          hashlock: rand32(),
+          params: {
+            profile: "arbitrum",
+            eth: {
+              chain_id: 42161,
+              contract: htlcAddr,
+              code_hash: PINNED_ERC20_V2_HASH,
+              lock_kind: "poseidon",
+              asset: "usdc",
+              token: arbUsdc,
+              amount_wei: "10000000",
+              alice_receiver: keyWallet.address,
+              bob_sender: bob.address,
+            },
+          },
+        },
+      });
+      const arbAliceRes = await live.reserve(arbProv, keyWallet.connect(arbProv), {
+        role: "alice",
+        swap: arbAliceFile,
+        mainnet: true,
+        maxFeeGwei: "2",
+      });
+      expect(arbAliceRes.ethSweepGasReserve).to.equal("2000000");
+      expect(arbAliceRes.gasTotal).to.equal(
+        (live.POSEIDON_ERC20_CLAIM_GAS_LIMIT + live.erc20SweepGasCapFor(42161n) + 2_000_000n + 100_000n).toString()
+      );
+
+      const baseProv = makeChainProxy(ethers.provider, {
+        chainId: 8453n,
+        opL1FeeWei: 20_000_000_000_000n,
+        overrideCode: { [baseUsdc.toLowerCase()]: "0x6000" },
+        overrideBalances: { [keyWallet.address.toLowerCase()]: 100_000_000_000_000_000n },
+      });
+      const baseAliceFile = writeSwap({
+        role: "alice",
+        eth_key: { address: keyWallet.address, payout: alice.address },
+        public: {
+          hashlock: rand32(),
+          params: {
+            profile: "base",
+            eth: {
+              chain_id: 8453,
+              contract: htlcAddr,
+              code_hash: PINNED_ERC20_V2_HASH,
+              lock_kind: "poseidon",
+              asset: "usdc",
+              token: baseUsdc,
+              amount_wei: "10000000",
+              alice_receiver: keyWallet.address,
+              bob_sender: bob.address,
+            },
+          },
+        },
+      });
+      const baseAliceRes = await live.reserve(baseProv, keyWallet.connect(baseProv), {
+        role: "alice",
+        swap: baseAliceFile,
+        mainnet: true,
+        maxFeeGwei: "2",
+      });
+      expect(baseAliceRes.ethSweepGasReserve).to.equal("30000");
+      expect(baseAliceRes.gasTotal).to.equal(
+        (live.POSEIDON_ERC20_CLAIM_GAS_LIMIT + live.erc20SweepGasCapFor(8453n) + live.ETH_SWEEP_GAS_RESERVE).toString()
+      );
+    });
+
+    it("H1/H2: lock() checkCombinedEth on Arbitrum ERC-20 includes NodeInterface L1 gas for approve + newLock and refuses insufficient ETH", async () => {
+      const [alice, bob] = await ethers.getSigners();
+      const htlcAddr = evmChains.MULTI_EVM_HTLC_POSEIDON_ERC20_V2;
+      await installPinnedHtlc("HTLCPoseidonERC20V2", htlcAddr);
+      const arbUsdt = evmChains.EVM_CHAINS.arbitrum.tokens.usdt.address;
+      const mockToken = await installPinnedHtlc("MockERC20", arbUsdt);
+      const lockAmt = 10_000_000n;
+      await (await mockToken.mint(bob.address, lockAmt)).wait();
+
+      const seenL1Calls = [];
+      const arbL1Fn = (targetTo, _contractCreation, innerData) => {
+        seenL1Calls.push({ targetTo: targetTo.toLowerCase(), selector: innerData.slice(0, 10) });
+        if (innerData.startsWith("0x095ea7b3")) {
+          return { gasEstimateForL1: 60_000n, baseFee: 100_000_000n, l1BaseFeeEstimate: 10n * GWEI }; // padded = 75,000
+        }
+        return { gasEstimateForL1: 200_000n, baseFee: 100_000_000n, l1BaseFeeEstimate: 10n * GWEI }; // padded = 250,000
+      };
+
+      const blk = await ethers.provider.getBlock("latest");
+      const tReveal = BigInt(blk.timestamp) + 7200n;
+      const lockFile = writeSwap({
+        role: "bob",
+        pending_intent: {
+          action: "lock_eth",
+          params: {
+            t_reveal: tReveal.toString(),
+          },
+        },
+        public: {
+          hashlock: rand32(),
+          params: {
+            profile: "arbitrum",
+            eth: {
+              chain_id: 42161,
+              contract: htlcAddr,
+              code_hash: PINNED_ERC20_V2_HASH,
+              lock_kind: "poseidon",
+              asset: "usdt",
+              token: arbUsdt,
+              amount_wei: lockAmt.toString(),
+              alice_receiver: alice.address,
+              bob_sender: bob.address,
+            },
+          },
+        },
+      });
+
+      const richProv = makeChainProxy(ethers.provider, {
+        chainId: 42161n,
+        arbL1Gas: arbL1Fn,
+        overrideBalances: { [bob.address.toLowerCase()]: 500_000_000_000_000_000n },
+      });
+      const dry = await live.lock(richProv, bob.connect(richProv), {
+        swap: lockFile,
+        mainnet: true,
+        maxFeeGwei: "2",
+        dryRun: true,
+      });
+      expect(seenL1Calls.length).to.equal(2);
+      expect(seenL1Calls.some((c) => c.selector === "0x095ea7b3" && c.targetTo === arbUsdt.toLowerCase())).to.equal(true);
+      expect(seenL1Calls.some((c) => c.targetTo === htlcAddr.toLowerCase())).to.equal(true);
+      expect(dry.arbitrumL1GasEstimate).to.equal("260000");
+      expect(dry.arbitrumL1GasPadded).to.equal("325000");
+      const baseCombinedGas = BigInt(dry.gasEstimate);
+      const expectedWorstWei = (baseCombinedGas + 325_000n) * 2n * GWEI;
+      expect(dry.worstCaseFeeWei).to.equal(expectedWorstWei.toString());
+
+      // Balance covers baseCombinedGas * 2 gwei, but NOT (baseCombinedGas + 325,000 Arbitrum L1 gas) * 2 gwei -> MUST refuse!
+      const tightProv = makeChainProxy(ethers.provider, {
+        chainId: 42161n,
+        arbL1Gas: arbL1Fn,
+        overrideBalances: { [bob.address.toLowerCase()]: baseCombinedGas * 2n * GWEI },
+      });
+      await expect(
+        live.lock(tightProv, bob.connect(tightProv), {
+          swap: lockFile,
+          mainnet: true,
+          maxFeeGwei: "2",
+          dryRun: true,
+        })
+      ).to.be.rejectedWith(/does not cover|is needed/);
     });
   });
 
