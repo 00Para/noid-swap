@@ -270,6 +270,27 @@
     return (p && PROFILE_CHAIN_NAME[p]) || "Ethereum";
   }
 
+  const L2_QR_PROFILES = new Set([
+    "base",
+    "base-sepolia",
+    "optimism",
+    "optimism-sepolia",
+    "arbitrum",
+    "arbitrum-sepolia",
+    "polygon",
+    "polygon-amoy",
+    "bsc",
+    "bsc-testnet",
+  ]);
+
+  function qrNetworkLabelOf(payload, view) {
+    const p = swapProfileOf(payload, view);
+    if (!p || !L2_QR_PROFILES.has(p)) return null;
+    return p === "base" || p === "optimism" || p === "arbitrum" || p === "polygon" || p === "bsc"
+      ? swapChainNameOf(payload, view)
+      : swapNetLabelOf(payload, view);
+  }
+
   /** Display network label for this swap ("Ethereum mainnet", "Base", "Polygon PoS", "BNB Smart Chain", etc.). */
   function swapNetLabelOf(payload, view) {
     const p = swapProfileOf(payload, view);
@@ -904,25 +925,28 @@
    * Inline SVG deposit QR code card (address-only so mobile wallets never misparse decimals; exact amount shown beside it).
    * Guarded cleanly against environments where window.No1dQr or document is absent. Zero inline styles (CSP).
    */
-  function depositQrCard(coin, address, amountText) {
+  function depositQrCard(coin, address, amountText, networkLabel) {
     if (typeof address !== "string" || !address.trim()) return null;
     if (typeof window === "undefined" || !window.No1dQr || typeof window.No1dQr.renderSvgElement !== "function") return null;
     if (typeof document === "undefined" || !document) return null;
+    const netText = typeof networkLabel === "string" && networkLabel.trim() ? networkLabel.trim() : null;
     let svg = null;
     try {
-      svg = window.No1dQr.renderSvgElement(document, address.trim(), { label: `${coin} deposit address QR` });
+      svg = window.No1dQr.renderSvgElement(document, address.trim(), { label: `${coin}${netText ? ` (${netText})` : ""} deposit address QR` });
     } catch {
       return null;
     }
     if (!svg) return null;
+    const dataset = { qrCoin: String(coin || "").toLowerCase(), qrAddr: address.trim() };
+    if (netText) dataset.qrNetwork = netText;
     return H.el(
       "div",
-      { class: "deposit-qr", dataset: { qrCoin: String(coin || "").toLowerCase(), qrAddr: address.trim() } },
+      { class: "deposit-qr", dataset },
       H.el("div", { class: "deposit-qr-svg" }, svg),
       H.el(
         "div",
         { class: "deposit-qr-meta" },
-        H.el("span", { class: "deposit-qr-title", text: "Scan from mobile wallet" }),
+        H.el("span", { class: "deposit-qr-title", text: netText ? `Scan from mobile wallet · ${netText}` : "Scan from mobile wallet" }),
         amountText ? H.el("span", { class: "deposit-qr-amt", text: `Send at least ${amountText}` }) : null,
         H.el("span", { class: "deposit-qr-note", text: "QR encodes address only — enter the exact amount in your wallet." })
       )
@@ -930,11 +954,11 @@
   }
 
   /** One deposit line: the address with a copy button, the exact amount, and whether it has been seen. */
-  function depositRow(coin, address, exact, words, seen, why) {
+  function depositRow(coin, address, exact, words, seen, why, opts) {
     const cls = coinClassOf(coin);
     const row = H.el("div", { class: "deposit-row" }, H.el("div", { class: "label", text: `${coin} deposit address` }), H.el("div", { class: "row" }, H.copyButton(address, `the ${coin} deposit address`, address)));
     row.appendChild(H.el("p", { class: "plain" }, "Send at least ", H.el("strong", { class: `c-${cls} mono`, text: exact }), words ? H.el("span", { class: "dim", text: ` (${words})` }) : null, `: ${why}`));
-    const qr = depositQrCard(coin, address, words || exact);
+    const qr = depositQrCard(coin, address, words || exact, opts && opts.networkLabel);
     if (qr) row.appendChild(qr);
     row.appendChild(H.el("div", { class: "row" }, seen ? H.chip("ok", "seen") : H.chip("attn", "not yet")));
     return row;
@@ -1029,7 +1053,7 @@
     // R3: the deposit address is shown whole, in groups of four (an address that does not parse keeps the plain string)
     const parsed = LF() ? LF().groups(String(address)) : null;
     row.appendChild(H.el("p", { class: "line" }, H.el("span", { class: "k", text: toLabel }), H.copyButton(address, `the ${coin} deposit address`, parsed ? undefined : address, { icon: true, mono: true, whole: true })));
-    const qr = opts && opts.hideQr ? null : depositQrCard(coin, address, figure ? `${figure} ${coin}` : null);
+    const qr = opts && opts.hideQr ? null : depositQrCard(coin, address, figure ? `${figure} ${coin}` : null, opts && opts.networkLabel);
     if (qr) row.appendChild(qr);
     if (exact) row.appendChild(H.el("p", { class: "dim", text: exact }));
     return row;
@@ -1184,6 +1208,7 @@
     const nativeCoin = nativeCoinOf(payload);
     const chainName = swapChainNameOf(payload);
     const isErc20Bob = role === "bob" && (isErc20 || !!(s.token && isErc20Asset(s.token.asset)));
+    const evmQrLabel = qrNetworkLabelOf(payload);
     if (isErc20Bob && !s.token) {
       box.appendChild(H.el("p", { class: "attn", role: "alert", text: `The last status has no ${asset} balance reading, so no address is shown. Do not deposit anywhere until a clean status is read.` }));
       box.appendChild(H.el("div", { class: "row" }, check));
@@ -1213,9 +1238,9 @@
       const tokShort = t.covered === true ? "" : `, short by ${tokenFigure(t.shortfall, tokDec) || groupAtoms(t.shortfall)} ${tokAsset}`;
       if (plain && tokFig !== null) {
         const exactTok = `ERC-20 on ${chainName} (token ${t.token}). Exact amount needed: ${groupAtoms(t.required)} base units (${tokFig} ${tokAsset}). This key holds ${tokHeld !== null ? tokHeld + " " + tokAsset : groupAtoms(t.balance)} now${tokShort}.`;
-        box.appendChild(depositRowPlain(tokAsset, t.address, tokFig, exactTok, t.covered === true, { whoLabel: `${tokAsset} to deposit (ERC-20 on ${chainName})` }));
+        box.appendChild(depositRowPlain(tokAsset, t.address, tokFig, exactTok, t.covered === true, { whoLabel: `${tokAsset} to deposit (ERC-20 on ${chainName})`, networkLabel: evmQrLabel }));
       } else {
-        box.appendChild(depositRow(tokAsset, t.address, `${t.required} units`, tokenWords(t.required, tokAsset, tokDec), t.covered === true, `the ${tokAsset} ERC-20 amount on ${chainName} (token ${t.token}). The key holds ${t.balance} units now${t.covered === true ? "" : `, short by ${t.shortfall} units`}.`));
+        box.appendChild(depositRow(tokAsset, t.address, `${t.required} units`, tokenWords(t.required, tokAsset, tokDec), t.covered === true, `the ${tokAsset} ERC-20 amount on ${chainName} (token ${t.token}). The key holds ${t.balance} units now${t.covered === true ? "" : `, short by ${t.shortfall} units`}.`, { networkLabel: evmQrLabel }));
       }
     }
     if (s.eth && plain && ethFigure(s.eth.required_wei) !== null) {
@@ -1224,7 +1249,7 @@
       const need = `Exact amount needed: ${groupAtoms(e.required_wei)} wei (${ethWords(e.required_wei, nativeCoin) || groupAtoms(e.required_wei) + " wei"})`;
       if (isErc20Bob) {
         const exactGas = `Pays ${chainName} gas for approve, lock, and refund/sweep. ${need}. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`;
-        box.appendChild(depositRowPlain(nativeCoin, e.address, ethFigure(e.required_wei), exactGas, e.covered === true, { whoLabel: `${nativeCoin} to deposit (for gas)`, toLabel: `to the same ${chainName} address` }));
+        box.appendChild(depositRowPlain(nativeCoin, e.address, ethFigure(e.required_wei), exactGas, e.covered === true, { whoLabel: `${nativeCoin} to deposit (for gas)`, toLabel: `to the same ${chainName} address`, networkLabel: evmQrLabel }));
       } else {
         const exact =
           role === "alice"
@@ -1232,7 +1257,7 @@
               ? `${need}, for the fee of the reveal and ${asset} sweep. The ${asset} you get arrives here too and goes to your own address at the end. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`
               : `${need}, for the fee of the reveal. The ${nativeCoin} you get arrives here too and goes to your own address at the end. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`
             : `${need}: the ${ethWords(e.amount_wei, nativeCoin) || groupAtoms(e.amount_wei) + " wei"} you lock and the fees of the lock and of a refund. This key holds ${groupAtoms(e.balance_wei)} wei now${short}.`;
-        box.appendChild(depositRowPlain(nativeCoin, e.address, ethFigure(e.required_wei), exact, e.covered === true));
+        box.appendChild(depositRowPlain(nativeCoin, e.address, ethFigure(e.required_wei), exact, e.covered === true, { networkLabel: evmQrLabel }));
       }
     } else if (s.eth) {
       const e = s.eth;
@@ -1244,7 +1269,7 @@
           : isErc20Bob
             ? `Pays ${chainName} gas for approve, lock, and refund/sweep, in the swap's own ${chainName} key`
             : `the amount (${ethWords(e.amount_wei, nativeCoin) || e.amount_wei + " wei"}) and the fee of the lock and of a refund, in the swap's own ${chainName} key`;
-      box.appendChild(depositRow(nativeCoin, e.address, `${e.required_wei} wei`, ethWords(e.required_wei, nativeCoin), e.covered === true, `${why}. The key holds ${e.balance_wei} wei now${e.covered === true ? "" : `, short by ${e.shortfall_wei} wei`}.`));
+      box.appendChild(depositRow(nativeCoin, e.address, `${e.required_wei} wei`, ethWords(e.required_wei, nativeCoin), e.covered === true, `${why}. The key holds ${e.balance_wei} wei now${e.covered === true ? "" : `, short by ${e.shortfall_wei} wei`}.`, { networkLabel: evmQrLabel }));
     }
     if (plain) {
       box.appendChild(H.el("p", { class: "dim", text: `Read ${typeof s.age_s === "number" ? s.age_s + " s ago" : "just now"}.` }));
@@ -1360,6 +1385,7 @@
     const nativeCoin = nativeCoinOf(payload);
     const chainName = swapChainNameOf(payload);
     const isErc20Bob = role === "bob" && (isErc20Asset(asset) || !!(s && s.token && isErc20Asset(s.token.asset)));
+    const evmQrLabel = qrNetworkLabelOf(payload);
     const tokDec = tokenDecimalsOf(payload, null, s && s.token);
     const figs =
       s &&
@@ -1377,12 +1403,12 @@
     }
     if (isErc20Bob && s.token) {
       const tokAsset = isErc20Asset(s.token.asset) ? s.token.asset : asset;
-      box.appendChild(depositRowPlain(tokAsset, s.token.address, tokenFigure(s.token.required, tokDec), null, s.token.covered === true, { whoLabel: `${tokAsset} to deposit (ERC-20 on ${chainName})` }));
+      box.appendChild(depositRowPlain(tokAsset, s.token.address, tokenFigure(s.token.required, tokDec), null, s.token.covered === true, { whoLabel: `${tokAsset} to deposit (ERC-20 on ${chainName})`, networkLabel: evmQrLabel }));
       const st = s.token.covered === true ? null : shortLine(tokAsset, s.token.balance, s.token.required, tokDec);
       if (st) box.appendChild(st);
-      box.appendChild(depositRowPlain(nativeCoin, s.eth.address, ethFigure(s.eth.required_wei), `Pays ${chainName} gas for approve, lock, and refund/sweep.`, s.eth.covered === true, { whoLabel: `${nativeCoin} to deposit (for gas)`, toLabel: `to the same ${chainName} address`, hideQr: true }));
+      box.appendChild(depositRowPlain(nativeCoin, s.eth.address, ethFigure(s.eth.required_wei), `Pays ${chainName} gas for approve, lock, and refund/sweep.`, s.eth.covered === true, { whoLabel: `${nativeCoin} to deposit (for gas)`, toLabel: `to the same ${chainName} address`, hideQr: true, networkLabel: evmQrLabel }));
     } else {
-      box.appendChild(depositRowPlain(nativeCoin, s.eth.address, ethFigure(s.eth.required_wei), null, s.eth.covered === true));
+      box.appendChild(depositRowPlain(nativeCoin, s.eth.address, ethFigure(s.eth.required_wei), null, s.eth.covered === true, { networkLabel: evmQrLabel }));
     }
     const se = s.eth.covered === true ? null : shortLine(nativeCoin, s.eth.balance_wei, s.eth.required_wei);
     if (se) box.appendChild(se);

@@ -29,7 +29,9 @@
  * transport failure; an error with `kind === "refused"` means the connection was refused. `httpPost` below is the real one.
  */
 
+const dns = require("node:dns");
 const NR = require("../../ui/app/lib/noidremote");
+const { normalizeRelayUrl, assertPublicRelayHost } = require("../../ui/app/lib/board/relay");
 
 const CHAIN_IDS = Object.freeze({
   sepolia: 11155111,
@@ -53,6 +55,8 @@ const NOID_BEHIND_S = 600;
 const NOID_SKEW_MAX = 2; // remote mode: the two public nodes' tips may differ by at most this many blocks (and must carry the same block hash at the lower height)
 const ETH_BEHIND_S = 120;
 const REQUEST_TIMEOUT_MS = 8000;
+const HEALTH_TIMEOUT_MS = 3000;
+const MAX_RELAY_PROBES = 16;
 const MAINNET_WANTED_MS = 10 * 60 * 1000; // how long a page's ask for the production fee keeps the mainnet endpoints in the check
 const RUN_JSON_PROFILE = /"profile"\s*:\s*"(production|base|optimism|arbitrum|polygon|bsc)"/;
 
@@ -216,8 +220,8 @@ function unwrapSettings(x) {
   return x && typeof x === "object" ? x : {};
 }
 
-async function rpc(post, url, method, params) {
-  const answer = await post(url, { jsonrpc: "2.0", id: 1, method, params }, { timeoutMs: REQUEST_TIMEOUT_MS });
+async function rpc(post, url, method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const answer = await post(url, { jsonrpc: "2.0", id: 1, method, params }, { timeoutMs });
   if (!answer || typeof answer !== "object" || answer.error || !("result" in answer)) {
     const e = new Error("rpc answer");
     e.kind = "remote";
@@ -260,13 +264,13 @@ function resolveCheckpoints(checkpoints, checkpoint) {
  * Verify every configured checkpoint with `cp.height <= tip` against `paranoid_getBlockHeader([cp.height])`.
  * Future checkpoints (`cp.height > tip`) are skipped cleanly. If checkpoints are configured and none is `<= tip`, reports `behind`.
  */
-async function verifyCheckpoints({ post, url, tip, checkpointList }) {
+async function verifyCheckpoints({ post, url, tip, checkpointList, timeoutMs = REQUEST_TIMEOUT_MS }) {
   if (checkpointList === null) return { ok: false, state: "error", chain_checked: false };
   if (checkpointList.length === 0) return { ok: true, state: null, chain_checked: false };
   let checked = 0;
   for (const cp of checkpointList) {
     if (cp.height > tip) continue;
-    const got = normHash(await rpc(post, url, "paranoid_getBlockHeader", [cp.height]));
+    const got = normHash(await rpc(post, url, "paranoid_getBlockHeader", [cp.height], timeoutMs));
     if (got === null) return { ok: false, state: "error", chain_checked: false };
     if (got !== cp.hash) return { ok: false, state: "wrong_chain", chain_checked: false };
     checked += 1;
@@ -275,19 +279,19 @@ async function verifyCheckpoints({ post, url, tip, checkpointList }) {
   return { ok: true, state: null, chain_checked: true };
 }
 
-async function checkNoid({ post, now, noidRpc, checkpoints, checkpoint }) {
+async function checkNoid({ post, now, noidRpc, checkpoints, checkpoint, timeoutMs = REQUEST_TIMEOUT_MS }) {
   const out = { state: "error", tip: null, chain_checked: false, checked_at: null };
   if (typeof noidRpc !== "string" || !isLoopback(noidRpc)) return out;
   const checkpointList = resolveCheckpoints(checkpoints, checkpoint);
   if (checkpointList === null) return out;
   try {
-    const tip = num(await rpc(post, noidRpc, "paranoid_blockCount", []));
+    const tip = num(await rpc(post, noidRpc, "paranoid_blockCount", [], timeoutMs));
     if (tip === null) return out;
     out.tip = tip;
-    const header = await rpc(post, noidRpc, "paranoid_getBlockHeader", [tip]);
+    const header = await rpc(post, noidRpc, "paranoid_getBlockHeader", [tip], timeoutMs);
     const ts = header && typeof header === "object" ? num(header.timestamp) : null;
     if (ts === null) return out;
-    const cpRes = await verifyCheckpoints({ post, url: noidRpc, tip, checkpointList });
+    const cpRes = await verifyCheckpoints({ post, url: noidRpc, tip, checkpointList, timeoutMs });
     if (!cpRes.ok) {
       out.state = cpRes.state;
       out.chain_checked = false;
@@ -303,19 +307,19 @@ async function checkNoid({ post, now, noidRpc, checkpoints, checkpoint }) {
 }
 
 /** One public node of the remote pair: synced, the pinned checkpoints, a fresh tip. Never throws; no URL in the answer. */
-async function checkRemoteNode({ post, now, url, checkpointList }) {
+async function checkRemoteNode({ post, now, url, checkpointList, timeoutMs = REQUEST_TIMEOUT_MS }) {
   const out = { state: "error", tip: null, hash: null, chain_checked: false };
   try {
-    const st = await rpc(post, url, "paranoid_getNodeStatus", []);
+    const st = await rpc(post, url, "paranoid_getNodeStatus", [], timeoutMs);
     if (!st || typeof st !== "object" || typeof st.synced !== "boolean") return out;
-    const tip = num(await rpc(post, url, "paranoid_blockCount", []));
+    const tip = num(await rpc(post, url, "paranoid_blockCount", [], timeoutMs));
     if (tip === null) return out;
     out.tip = tip;
-    const header = await rpc(post, url, "paranoid_getBlockHeader", [tip]);
+    const header = await rpc(post, url, "paranoid_getBlockHeader", [tip], timeoutMs);
     const ts = header && typeof header === "object" ? num(header.timestamp) : null;
     out.hash = normHash(header);
     if (ts === null || out.hash === null) return out;
-    const cpRes = await verifyCheckpoints({ post, url, tip, checkpointList });
+    const cpRes = await verifyCheckpoints({ post, url, tip, checkpointList, timeoutMs });
     if (!cpRes.ok) {
       out.state = cpRes.state;
       out.chain_checked = false;
@@ -337,7 +341,7 @@ async function checkRemoteNode({ post, now, url, checkpointList }) {
 const REMOTE_RANK = ["ok", "behind", "disagree", "wrong_chain", "error"];
 
 /** The pair check of remote Parano1d mode; see the header. Sends nothing when the setup breaks a rule. */
-async function checkNoidRemote({ post, now, settings, checkpoints, checkpoint }) {
+async function checkNoidRemote({ post, now, settings, checkpoints, checkpoint, timeoutMs = REQUEST_TIMEOUT_MS }) {
   const none = { state: "remote_config", tip: null, chain_checked: false, checked_at: null, mode: "remote", remote: { agreement: "unknown", skew: null, nodes: [{ state: "error" }, { state: "error" }] } };
   const s = settings || {};
   if (s.noid_remote_ack !== true) return none;
@@ -350,7 +354,7 @@ async function checkNoidRemote({ post, now, settings, checkpoints, checkpoint })
     return post(url, body, o);
   };
   const urls = [s.noid_remote_rpc, s.noid_remote_rpc2];
-  const nodes = await Promise.all(urls.map((url) => checkRemoteNode({ post: httpsPost, now, url, checkpointList })));
+  const nodes = await Promise.all(urls.map((url) => checkRemoteNode({ post: httpsPost, now, url, checkpointList, timeoutMs })));
   const out = { state: "error", tip: null, chain_checked: nodes.every((n) => n.chain_checked), checked_at: null, mode: "remote", remote: { agreement: "unknown", skew: null, nodes: nodes.map((n) => ({ state: n.state })) } };
   const worst = nodes.map((n) => n.state).reduce((a, b) => (REMOTE_RANK.indexOf(b) > REMOTE_RANK.indexOf(a) ? b : a), "ok");
   if (worst !== "ok") {
@@ -370,8 +374,8 @@ async function checkNoidRemote({ post, now, settings, checkpoints, checkpoint })
   try {
     let hashA = a.hash;
     let hashB = b.hash;
-    if (a.tip !== h) hashA = normHash(await rpc(httpsPost, urls[0], "paranoid_getBlockHeader", [h]));
-    if (b.tip !== h) hashB = normHash(await rpc(httpsPost, urls[1], "paranoid_getBlockHeader", [h]));
+    if (a.tip !== h) hashA = normHash(await rpc(httpsPost, urls[0], "paranoid_getBlockHeader", [h], timeoutMs));
+    if (b.tip !== h) hashB = normHash(await rpc(httpsPost, urls[1], "paranoid_getBlockHeader", [h], timeoutMs));
     if (hashA === null || hashB === null) return out; // state "error"
     if (hashA !== hashB) {
       out.state = "disagree";
@@ -396,13 +400,13 @@ function baseFeeOf(block) {
   return BigInt(v).toString(10);
 }
 
-async function checkEthEndpoint({ post, now, url, chainId, checkAge, profile }) {
+async function checkEthEndpoint({ post, now, url, chainId, checkAge, profile, timeoutMs = REQUEST_TIMEOUT_MS }) {
   try {
-    const id = num(await rpc(post, url, "eth_chainId", []));
+    const id = num(await rpc(post, url, "eth_chainId", [], timeoutMs));
     if (id === null) return { state: "error", chain_id: null };
     if (id !== chainId) return { state: "wrong_chain", chain_id: id };
     if (checkAge) {
-      const block = await rpc(post, url, "eth_getBlockByNumber", ["latest", false]);
+      const block = await rpc(post, url, "eth_getBlockByNumber", ["latest", false], timeoutMs);
       const ts = block && typeof block === "object" ? num(block.timestamp) : null;
       if (ts === null) return { state: "error", chain_id: id };
       if (Math.floor(now() / 1000) - ts > ETH_BEHIND_S) return { state: "behind", chain_id: id };
@@ -410,7 +414,7 @@ async function checkEthEndpoint({ post, now, url, chainId, checkAge, profile }) 
       // BSC / legacy-gas EVM chains have baseFeePerGas === 0 or omitted: fall back cleanly to eth_gasPrice.
       if ((base === null || base === "0") && LEGACY_GAS_PROFILES.has(profile)) {
         try {
-          const gp = await rpc(post, url, "eth_gasPrice", []);
+          const gp = await rpc(post, url, "eth_gasPrice", [], timeoutMs);
           if (typeof gp === "string" && HEX_QTY.test(gp)) base = BigInt(gp).toString(10);
         } catch {
           base = null;
@@ -433,7 +437,7 @@ function worstOf(results) {
   return worst;
 }
 
-async function checkEth({ post, now, settings, profiles }) {
+async function checkEth({ post, now, settings, profiles, timeoutMs = REQUEST_TIMEOUT_MS }) {
   const eth = settings && typeof settings.eth === "object" && settings.eth ? settings.eth : {};
   const tasks = [];
   for (const profile of profiles) {
@@ -448,7 +452,7 @@ async function checkEth({ post, now, settings, profiles }) {
     tasks.map(async ({ profile, chainId, urls }) => {
       // A local rehearsal chain only makes a block when something is sent, so its block age says nothing.
       const mine = await Promise.all(
-        urls.map((url) => checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal", profile })),
+        urls.map((url) => checkEthEndpoint({ post, now, url, chainId, checkAge: profile !== "rehearsal", profile, timeoutMs })),
       );
       return { profile, mine };
     }),
@@ -579,9 +583,9 @@ function resolveSolanaTargets(settings, solanaActive, useMainnet) {
   return { active: true, urls, unsafeCount, expectedCluster };
 }
 
-async function checkSolanaEndpoint({ post, url, expectedCluster }) {
+async function checkSolanaEndpoint({ post, url, expectedCluster, timeoutMs = REQUEST_TIMEOUT_MS }) {
   try {
-    const genesis = await rpc(post, url, "getGenesisHash", []);
+    const genesis = await rpc(post, url, "getGenesisHash", [], timeoutMs);
     if (typeof genesis !== "string" || !SOL_BASE58_HASH_RE.test(genesis)) {
       return { ok: false, reason: "rpc_error", cluster: null, genesis: null, slot: null };
     }
@@ -597,7 +601,7 @@ async function checkSolanaEndpoint({ post, url, expectedCluster }) {
       return { ok: false, reason: "wrong_cluster", cluster: detected, genesis, slot: null };
     }
 
-    const slot = await rpc(post, url, "getSlot", [{ commitment: "finalized" }]);
+    const slot = await rpc(post, url, "getSlot", [{ commitment: "finalized" }], timeoutMs);
     if (typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 0) {
       return { ok: false, reason: "rpc_error", cluster: detected, genesis, slot: null };
     }
@@ -616,7 +620,7 @@ const SOL_REASON_WHY = Object.freeze({
 });
 const SOL_REASON_RANK = Object.freeze(["rpc_error", "unreachable", "unknown_cluster", "wrong_cluster"]);
 
-async function checkSolana({ post, now, settings, solanaActive = null, useMainnet = false }) {
+async function checkSolana({ post, now, settings, solanaActive = null, useMainnet = false, timeoutMs = REQUEST_TIMEOUT_MS }) {
   const target = resolveSolanaTargets(settings, solanaActive, useMainnet);
   if (!target.active) {
     return { state: "off", cluster: null, slot: null, rpc_count: 0, checked_at: null, why: null };
@@ -634,7 +638,7 @@ async function checkSolana({ post, now, settings, solanaActive = null, useMainne
   }
 
   const results = await Promise.all(
-    target.urls.map((url) => checkSolanaEndpoint({ post, url, expectedCluster: target.expectedCluster })),
+    target.urls.map((url) => checkSolanaEndpoint({ post, url, expectedCluster: target.expectedCluster, timeoutMs })),
   );
 
   if (results.every((r) => r.ok)) {
@@ -678,6 +682,148 @@ async function checkSolana({ post, now, settings, solanaActive = null, useMainne
   };
 }
 
+/** SSRF guard for relay probe URLs: wss:// public DNS hostname only, plus DNS resolution rejecting private/loopback/link-local/ULA IPs. */
+async function isPublicRelayHost(url, { lookup = dns.promises.lookup } = {}) {
+  const norm = normalizeRelayUrl(url, { allowLocalTest: false });
+  if (!norm.ok) return { ok: false, url: null };
+  const pub = await assertPublicRelayHost(norm.url, { allowLocalTest: false, lookup });
+  if (!pub.ok) return { ok: false, url: null };
+  return { ok: true, url: norm.url };
+}
+
+/** Bounded default relay reachability probe: wss:// handshake closed on open, falling back to NIP-11 GET with redirect: "error". */
+async function defaultProbeRelay(url, { timeoutMs = HEALTH_TIMEOUT_MS, WebSocketImpl = globalThis.WebSocket, fetchImpl = globalThis.fetch } = {}) {
+  if (typeof WebSocketImpl === "function") {
+    return new Promise((resolve) => {
+      let settled = false;
+      let ws = null;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ws) {
+          ws.onopen = ws.onerror = ws.onclose = null;
+          try {
+            ws.close();
+          } catch {
+            /* ignore */
+          }
+        }
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      if (timer && typeof timer.unref === "function") timer.unref();
+      try {
+        ws = new WebSocketImpl(url);
+      } catch {
+        finish(false);
+        return;
+      }
+      ws.onopen = () => finish(true);
+      ws.onerror = () => finish(false);
+      ws.onclose = () => finish(false);
+    });
+  }
+  if (typeof fetchImpl === "function") {
+    const httpUrl = url.replace(/^wss:/, "https:");
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    try {
+      const res = await fetchImpl(httpUrl, {
+        method: "GET",
+        headers: { Accept: "application/nostr+json" },
+        signal: ctl.signal,
+        redirect: "error",
+      });
+      try {
+        if (res && res.body && typeof res.body.cancel === "function") await res.body.cancel();
+      } catch {
+        /* ignore */
+      }
+      return Boolean(res && res.ok);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return false;
+}
+
+/** Races an async probe against timeoutMs so stalled probes fail cleanly without leaking timers. */
+function runBounded(promiseFactory, timeoutMs, fallbackValue) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(fallbackValue);
+    }, timeoutMs);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    Promise.resolve()
+      .then(promiseFactory)
+      .then(
+        (v) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(v);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallbackValue);
+        },
+      );
+  });
+}
+
+/** Probes up to 16 Nostr wss:// relays with strict SSRF protection and bounded timeout. Never returns URLs, hostnames, or errors. */
+async function probeRelays(relays, { timeoutMs = HEALTH_TIMEOUT_MS, probeRelay = null, lookup = null, WebSocketImpl, fetchImpl, now = Date.now } = {}) {
+  const checkedAt = now();
+  const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(30000, Math.max(10, Math.floor(timeoutMs))) : HEALTH_TIMEOUT_MS;
+  if (!Array.isArray(relays) || relays.length === 0) {
+    return { state: "off", reachable: 0, total: 0, checked_at: checkedAt };
+  }
+  const unique = [];
+  const seen = new Set();
+  for (const raw of relays) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+    if (unique.length >= MAX_RELAY_PROBES) break;
+  }
+  if (unique.length === 0) {
+    return { state: "off", reachable: 0, total: 0, checked_at: checkedAt };
+  }
+  const probeFn = typeof probeRelay === "function" ? probeRelay : (url, o) => defaultProbeRelay(url, { ...o, WebSocketImpl, fetchImpl });
+  const shouldDnsCheck = typeof probeRelay !== "function" || typeof lookup === "function";
+  const settled = await Promise.allSettled(
+    unique.map((raw) =>
+      runBounded(async () => {
+        const norm = normalizeRelayUrl(raw, { allowLocalTest: false });
+        if (!norm.ok) return false;
+        if (shouldDnsCheck) {
+          const pub = await assertPublicRelayHost(norm.url, { allowLocalTest: false, lookup: lookup || dns.promises.lookup });
+          if (!pub.ok) return false;
+        }
+        return (await probeFn(norm.url, { timeoutMs: boundedMs })) === true;
+      }, boundedMs, false),
+    ),
+  );
+  let reachable = 0;
+  for (const r of settled) {
+    if (r.status === "fulfilled" && r.value === true) reachable += 1;
+  }
+  const total = unique.length;
+  const state = reachable === total ? "ok" : reachable > 0 ? "warn" : "error";
+  return { state, reachable, total, checked_at: checkedAt };
+}
+
 /**
  * @param {object} o
  * @param {Function} o.post
@@ -705,6 +851,8 @@ function createNodeCheck({
   autoStart = true,
   setIntervalFn = setInterval,
   clearIntervalFn = clearInterval,
+  probeRelay = null,
+  lookup = null,
 }) {
   let status = {
     noid: { state: "error", tip: null, chain_checked: false, ok_since_start: false, checked_at: null },
@@ -759,7 +907,7 @@ function createNodeCheck({
     return null;
   }
 
-  async function runOnce() {
+  async function runOnce({ timeoutMs = REQUEST_TIMEOUT_MS, postFn = post, ephemeral = false } = {}) {
     let s;
     try {
       s = unwrapSettings(settings());
@@ -788,7 +936,7 @@ function createNodeCheck({
     }
     for (const [prof, until] of wantedMainnetUntil.entries()) {
       if (t < until) activeMainnets.add(prof);
-      else wantedMainnetUntil.delete(prof);
+      else if (!ephemeral) wantedMainnetUntil.delete(prof);
     }
     const useMainnet = askedAny || activeMainnets.size > 0;
     const configuredProfiles = profiles();
@@ -798,9 +946,9 @@ function createNodeCheck({
     const genBefore = generation;
     const fpBefore = noidFingerprint(s);
     const [noid, eth, solana] = await Promise.all([
-      remoteMode ? checkNoidRemote({ post, now, settings: s, checkpoints, checkpoint }) : checkNoid({ post, now, noidRpc: s.noid_rpc, checkpoints, checkpoint }),
-      checkEth({ post, now, settings: s, profiles: wantedProfiles }),
-      checkSolana({ post, now, settings: s, solanaActive, useMainnet }),
+      remoteMode ? checkNoidRemote({ post: postFn, now, settings: s, checkpoints, checkpoint, timeoutMs }) : checkNoid({ post: postFn, now, noidRpc: s.noid_rpc, checkpoints, checkpoint, timeoutMs }),
+      checkEth({ post: postFn, now, settings: s, profiles: wantedProfiles, timeoutMs }),
+      checkSolana({ post: postFn, now, settings: s, solanaActive, useMainnet, timeoutMs }),
     ]);
     // Discard stale results if invalidate()/recheck() fired mid-flight.
     if (generation !== genBefore) {
@@ -817,29 +965,38 @@ function createNodeCheck({
     let nextNoid;
     if (noidChangedMidFlight) {
       // Settings changed while the poll was in flight: discard the stale Parano1d result and reset ok_since_start.
-      okKey = null;
-      okSinceStart = false;
+      if (!ephemeral) {
+        okKey = null;
+        okSinceStart = false;
+      }
       nextNoid = pendingNoidStatus(sAfter);
     } else {
       // "answered since the program started" is earned per mode and endpoint pair: a local node or an old remote pair says nothing about a new pair
-      if (okKey !== fpBefore) {
-        okKey = fpBefore;
-        okSinceStart = false;
+      let localOkSinceStart;
+      if (ephemeral) {
+        localOkSinceStart = (okKey === fpBefore ? okSinceStart : false) || noid.state === "ok";
+      } else {
+        if (okKey !== fpBefore) {
+          okKey = fpBefore;
+          okSinceStart = false;
+        }
+        if (noid.state === "ok") okSinceStart = true;
+        localOkSinceStart = okSinceStart;
       }
-      if (noid.state === "ok") okSinceStart = true;
       nextNoid = {
         state: noid.state,
         tip: noid.tip,
         chain_checked: noid.chain_checked,
-        ok_since_start: okSinceStart,
+        ok_since_start: localOkSinceStart,
         checked_at: t,
         ...(noid.mode === "remote" ? { mode: "remote", remote: noid.remote } : {}),
       };
     }
-    for (const [profile, f] of Object.entries(eth.fees || {})) lastFees[profile] = { base_fee_wei: f.base_fee_wei, block: f.block, at: t, profile };
+    const feeMap = ephemeral ? JSON.parse(JSON.stringify(lastFees)) : lastFees;
+    for (const [profile, f] of Object.entries(eth.fees || {})) feeMap[profile] = { base_fee_wei: f.base_fee_wei, block: f.block, at: t, profile };
     // the profile the page shows: Ethereum mainnet when it has been read, else the first read one in the order of the profiles
     const order = ["production", ...configuredProfiles, "sepolia", "rehearsal"];
-    const shown = order.find((p) => lastFees[p]);
+    const shown = order.find((p) => feeMap[p]);
     const ethProfiles = {};
     for (const p of configuredProfiles) {
       if (MAINNET_PROFILE_SET.has(p)) {
@@ -853,12 +1010,13 @@ function createNodeCheck({
     const productionStatus = activeMainnets.has("production")
       ? (eth.by_profile && eth.by_profile.production) || { state: "unreachable", endpoints: 0, chain_id: null }
       : { state: "idle" };
-    status = {
+    const snapshot = {
       noid: nextNoid,
-      eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...lastFees[shown] } : null, fees: JSON.parse(JSON.stringify(lastFees)), production: productionStatus, profiles: ethProfiles },
+      eth: { state: eth.state, chain_id: eth.chain_id, endpoints: eth.endpoints, checked_at: t, fee: shown ? { ...feeMap[shown] } : null, fees: JSON.parse(JSON.stringify(feeMap)), production: productionStatus, profiles: ethProfiles },
       solana,
     };
-    return status;
+    if (!ephemeral) status = snapshot;
+    return snapshot;
   }
 
   function checkOnce() {
@@ -899,9 +1057,81 @@ function createNodeCheck({
     if (timer && typeof timer.unref === "function") timer.unref();
   }
 
+  /** On-demand bounded-timeout health probe across NOID, EVM, Solana, and Nostr relays. Runs only when explicitly called. */
+  async function checkHealth({ timeoutMs = HEALTH_TIMEOUT_MS, relays = [], checkRelays = null, probeRelay: overrideProbeRelay = null, lookup: overrideLookup = null } = {}) {
+    const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(30000, Math.max(10, Math.floor(timeoutMs))) : HEALTH_TIMEOUT_MS;
+    const postWithTimeout = (url, body, opts = {}) => {
+      const ms = Number.isFinite(opts && opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : boundedMs;
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const tmr = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(Object.assign(new Error("timeout"), { kind: "transport" }));
+        }, ms);
+        if (tmr && typeof tmr.unref === "function") tmr.unref();
+        Promise.resolve()
+          .then(() => post(url, body, { ...opts, timeoutMs: ms }))
+          .then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(tmr);
+              resolve(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(tmr);
+              reject(err);
+            },
+          );
+      });
+    };
+    const relayTotalFallback = Array.isArray(relays) ? relays.filter((u) => typeof u === "string" && u.trim()).length : 0;
+    const relayPromise =
+      typeof checkRelays === "function"
+        ? runBounded(
+            async () => {
+              const r = await checkRelays(relays, { timeoutMs: boundedMs });
+              const total = r && Number.isSafeInteger(r.total) && r.total >= 0 ? r.total : relayTotalFallback;
+              const reachable = r && Number.isSafeInteger(r.reachable) && r.reachable >= 0 ? Math.min(r.reachable, total) : 0;
+              const validStates = new Set(["ok", "warn", "error", "off"]);
+              const state = r && validStates.has(r.state) ? r.state : total === 0 ? "off" : reachable === total ? "ok" : reachable > 0 ? "warn" : "error";
+              return { state, reachable, total, checked_at: now() };
+            },
+            boundedMs,
+            { state: relayTotalFallback === 0 ? "off" : "error", reachable: 0, total: relayTotalFallback, checked_at: now() },
+          )
+        : probeRelays(relays, {
+            timeoutMs: boundedMs,
+            probeRelay: overrideProbeRelay || probeRelay,
+            lookup: overrideLookup || lookup,
+            now,
+          });
+    const [nodeSummary, relaySummary] = await Promise.all([
+      runOnce({ timeoutMs: boundedMs, postFn: postWithTimeout, ephemeral: true }),
+      relayPromise,
+    ]);
+    const checkedAt = now();
+    return {
+      checked_at: checkedAt,
+      noid: JSON.parse(JSON.stringify(nodeSummary.noid)),
+      eth: JSON.parse(JSON.stringify(nodeSummary.eth)),
+      solana: JSON.parse(JSON.stringify(nodeSummary.solana)),
+      relays: {
+        state: relaySummary.state,
+        reachable: relaySummary.reachable,
+        total: relaySummary.total,
+        checked_at: relaySummary.checked_at ?? checkedAt,
+      },
+    };
+  }
+
   return {
     status: () => JSON.parse(JSON.stringify(status)),
     checkOnce,
+    checkHealth,
     invalidate,
     recheck,
     /** The page asked for a mainnet profile's fee (defaults to "production" when omitted): only that profile's endpoints are polled for ten minutes. The first ask after an idle spell starts a check at once. */
@@ -974,6 +1204,8 @@ module.exports = {
   httpPost,
   isLoopback,
   isSafeRpcUrl,
+  isPublicRelayHost,
+  probeRelays,
   activeMainnetProfiles,
   hasProductionRun,
   detectActiveSolanaSwap,

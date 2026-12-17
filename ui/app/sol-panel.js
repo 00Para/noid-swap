@@ -237,7 +237,7 @@
 
   const SOL_DATA_FOLDER_SAY = "Windows: %LOCALAPPDATA%\\No1d Swap. Mac: Library/Application Support/No1d Swap in your home folder.";
   const SOL_KEY_BACKUP_SAY =
-    "Save an encrypted Solana backup (.no1dbackup) right from the swap screen once created. This swap's Solana key file (sol/<swap>.sol.json) is NOT included in your backup file (.no1dbackup) for EVM swaps and is needed for offline recovery.";
+    "Save an encrypted Solana backup (.no1dbackup) right from the swap screen once created. Solana swap keys are NOT included in your backup file (.no1dbackup) for EVM swaps and are needed for offline recovery.";
 
   function byId(id) {
     return typeof document !== "undefined" ? document.getElementById(id) : null;
@@ -1048,14 +1048,14 @@
     const swap = ui.selectedSwap;
     if (!swap || isSwapTerminal(swap)) return;
     if (isSwapMainnetBlocked(swap)) {
-      const msg = "Mainnet is fail-closed: deposit & rent check is disabled.";
+      const msg = "Mainnet is fail-closed: balance & fee check is disabled.";
       ui.depositPlan = { swapId: swap.id, loading: false, plan: null, error: msg };
       setNotice("danger", msg);
       render();
       return;
     }
     if (!ui.config.rpc.trim()) {
-      const msg = "Solana RPC URL is required to check deposit & rent readiness. Configure it in Settings & RPCs.";
+      const msg = "Solana RPC URL is required to check balance & fees. Set it up in the Network tab.";
       ui.depositPlan = { swapId: swap.id, loading: false, plan: null, error: msg };
       setNotice("warn", msg);
       render();
@@ -1090,10 +1090,10 @@
           plan: res && res.plan && typeof res.plan === "object" ? res.plan : res,
           error: "",
         };
-        setNotice("ok", `Checked deposit & rent readiness for ${reqSwapId}.`);
+        setNotice("ok", `Checked Solana balance & fees for ${reqSwapId}.`);
         setLog("ok", res);
       } catch (e) {
-        const msg = e && e.message ? e.message : "Could not check deposit & rent readiness.";
+        const msg = e && e.message ? e.message : "Could not check Solana balance & fees.";
         if (ui.selectedSwapId === reqSwapId) {
           ui.depositPlan = { swapId: reqSwapId, loading: false, plan: null, error: msg };
         }
@@ -1114,7 +1114,7 @@
       return;
     }
     if (!ui.config.noidRpc.trim()) {
-      const msg = "Parano1d NOID RPC URL is required to check swap wallet balance. Configure it in Settings & RPCs.";
+      const msg = "Parano1d NOID RPC URL is required to check swap wallet balance. Set it up in the Network tab.";
       ui.noidBalance = { swapId: swap.id, loading: false, data: null, error: msg };
       setNotice("warn", msg);
       render();
@@ -1872,29 +1872,33 @@
   }
 
   /** CSP-safe inline SVG QR toggle box via window.No1dQr.renderSvgElement; gracefully no-ops when absent. */
-  function renderQrControl(idSuffix, value, caption, swapId) {
+  function renderQrControl(idSuffix, value, caption, swapId, opts = {}) {
     const qrApi =
       typeof window !== "undefined" &&
       window.No1dQr &&
       typeof window.No1dQr.renderSvgElement === "function"
         ? window.No1dQr
         : null;
-    if (!qrApi || !value) return null;
+    const raw = typeof value === "string" ? value.trim() : "";
+    if (!qrApi || !raw) return null;
     let svgEl = null;
     try {
-      svgEl = qrApi.renderSvgElement(String(value), caption ? { ariaLabel: caption } : undefined);
+      svgEl = qrApi.renderSvgElement(raw, caption ? { label: caption, ariaLabel: caption } : undefined);
     } catch {
       return null;
     }
     if (!svgEl || typeof svgEl !== "object") return null;
     const qrScope = swapId || (ui.selectedSwap && ui.selectedSwap.id) || ui.selectedSwapId || "";
     const qrKey = `${qrScope}:${idSuffix}`;
+    const hasSaved = Object.prototype.hasOwnProperty.call(ui.qrOpen, qrKey);
+    const isOpen = hasSaved ? Boolean(ui.qrOpen[qrKey]) : Boolean(opts && opts.defaultOpen);
+    const amountText = opts && typeof opts.amountText === "string" ? opts.amountText.trim() : "";
     return makeEl(
       "details",
       {
         id: `sol-qr-${idSuffix}`,
         class: "sol-qr-fold",
-        open: ui.qrOpen[qrKey] ? true : null,
+        open: isOpen ? true : null,
         ontoggle: (ev) => {
           ui.qrOpen[qrKey] = Boolean(ev && ev.target && ev.target.open);
         },
@@ -1903,8 +1907,14 @@
       makeEl(
         "div",
         { class: "sol-qr-box" },
-        svgEl,
-        caption ? makeEl("span", { class: "sol-qr-caption", text: caption }) : null
+        makeEl("div", { class: "sol-qr-svg" }, svgEl),
+        makeEl(
+          "div",
+          { class: "sol-qr-meta" },
+          makeEl("span", { class: "sol-qr-title", text: caption || "Scan from mobile wallet" }),
+          amountText ? makeEl("span", { class: "sol-qr-amt", text: amountText }) : null,
+          makeEl("span", { class: "sol-qr-note", text: "QR encodes address only — enter exact amount in your wallet" })
+        )
       )
     );
   }
@@ -1915,7 +1925,7 @@
       { id: "swaps", label: "Active swaps", count: ui.swaps.length },
       { id: "new", label: "New Solana swap" },
       { id: "offers", label: "Solana offers" },
-      { id: "settings", label: "Settings & RPCs" },
+      { id: "settings", label: "Network" },
     ];
     return makeEl(
       "nav",
@@ -2197,12 +2207,12 @@
     return makeEl(
       "section",
       { class: "sol-card", id: "sol-adv" },
-      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Solana RPCs & network settings" }), checkBtn),
+      makeEl("div", { class: "sol-card-head" }, makeEl("h3", { text: "Solana network & connection" }), checkBtn),
       makeEl("p", { class: "sol-hint", text: mainnetNote }),
       makeEl("p", {
         id: "sol-session-note",
         class: "sol-hint",
-        text: "Solana RPC settings here apply for the current session only. To save a default Solana payout address across restarts, open Settings from the top menu.",
+        text: "Connection settings here apply for the current session only. To save a default Solana payout address across restarts, open Settings from the top menu.",
       }),
       makeEl(
         "div",
@@ -2462,13 +2472,14 @@
           ui.advTimingOpen = Boolean(ev && ev.target && ev.target.open);
         },
       },
-      makeEl("summary", { text: "Advanced timing" }),
+      makeEl("summary", { text: "Advanced timing & storage" }),
       makeEl(
         "div",
         { class: "sol-form-grid" },
         mkField("sol-create-hcreate", "h_create", "NOID block height (optional)", "Looked up for you if blank", "hCreate", { disabled: isBob }),
         mkField("sol-create-timelock", "timelock", "Refund time, as a Unix timestamp (optional)", "Only if you were given one", "timelock")
-      )
+      ),
+      makeEl("p", { class: "sol-hint", text: `Offline recovery data folder: ${SOL_DATA_FOLDER_SAY}` })
     );
 
     return makeEl(
@@ -2530,7 +2541,7 @@
       makeEl("label", { class: "sol-check" }, sealChk, "Make a fresh Solana address for this swap (its key stays sealed on this computer)"),
       makeEl(
         "p",
-        { id: "sol-create-key-warn", class: "sol-hint", role: "note", text: `${SOL_KEY_BACKUP_SAY} Data folder: ${SOL_DATA_FOLDER_SAY}` }
+        { id: "sol-create-key-warn", class: "sol-hint", role: "note", text: SOL_KEY_BACKUP_SAY }
       ),
       makeEl("div", { class: "sol-btn-row" }, createBtn)
     );
@@ -2797,7 +2808,12 @@
               })
             )
           : null,
-        walletAddr ? renderQrControl("noid-wallet", walletAddr, "Parano1d swap wallet QR", swap.id) : null,
+        walletAddr
+          ? renderQrControl("noid-wallet", walletAddr, "Parano1d swap wallet QR", swap.id, {
+              defaultOpen: isAliceInitial,
+              amountText: swap.noidAmount ? `Send at least ${swap.noidAmount} NOID (+ small fee buffer)` : "",
+            })
+          : null,
         payoutAddr
           ? makeEl(
               "div",
@@ -2843,7 +2859,14 @@
           text: "Copy",
         })
       ),
-      renderQrControl("noid-root", fn.contractRoot, "NOID contract deposit address", swap.id),
+      renderQrControl("noid-root", fn.contractRoot, "NOID contract deposit address", swap.id, {
+        defaultOpen: isAliceInitial,
+        amountText: fn.amountNoid
+          ? `Send exact amount: ${fn.amountNoid} NOID`
+          : swap.noidAmount
+            ? `Send exact amount: ${swap.noidAmount} NOID`
+            : "",
+      }),
       makeEl("div", { class: "sol-kv-k", text: `Exact NOID amount (${fn.amountNoid} NOID; max fee ${fn.maxFeeNoid} NOID)` }),
       makeEl(
         "div",
@@ -2977,7 +3000,7 @@
       class: "btn ghost sm",
       disabled: ui.busy || loading || isSwapMainnetBlocked(swap) ? true : null,
       onclick: () => onCheckDepositPlan(),
-      text: loading ? "Checking…" : "Check deposit & rent",
+      text: loading ? "Checking…" : "Check balance & fees",
     });
 
     const statusBadge = plan
@@ -2992,7 +3015,7 @@
       makeEl(
         "div",
         { class: "sol-plan-head" },
-        makeEl("div", { class: "sol-plan-title-row" }, makeEl("span", { class: "sol-deposit-title", text: "Deposit & Rent Readiness" }), statusBadge),
+        makeEl("div", { class: "sol-plan-title-row" }, makeEl("span", { class: "sol-deposit-title", text: "Solana deposit check" }), statusBadge),
         checkBtn
       ),
     ];
@@ -3092,7 +3115,7 @@
       kids.push(
         makeEl("p", {
           class: "sol-hint",
-          text: "Check your live Solana balance against exact escrow rent, token account rent, and transaction fee requirements.",
+          text: "Check whether your Solana address has enough balance for the swap amount, account setup, and network fees.",
         })
       );
     }
@@ -3527,7 +3550,7 @@
             class: "btn ghost sm",
             disabled: ui.busy ? true : null,
             onclick: () => onCopyBundle(),
-            text: "Copy swap file (.bundle.json)",
+            text: "Copy swap file",
           })
         : null;
 
@@ -3542,11 +3565,20 @@
               placeholder: "Public swap file (.bundle.json)",
             });
             exportArea.value = ui.bundleExport.text;
+            const bundleName = ui.bundleExport.filename || `${swap.id}.bundle.json`;
             return makeEl(
-              "div",
-              { id: "sol-bundle-export", class: "sol-field full" },
-              makeEl("label", { for: "sol-bundle-export-text", text: ui.bundleExport.filename || `${swap.id}.bundle.json` }),
-              exportArea
+              "details",
+              {
+                id: "sol-bundle-export",
+                class: "sol-adv sol-code-box",
+              },
+              makeEl("summary", { text: `View swap file (${bundleName})` }),
+              makeEl(
+                "div",
+                { class: "sol-field full" },
+                makeEl("label", { for: "sol-bundle-export-text", text: bundleName }),
+                exportArea
+              )
             );
           })()
         : null;
@@ -3970,7 +4002,16 @@
               text: "Copy",
             })
           ),
-          renderQrControl("sol-address", mySolAddr, swap.role === "bob" ? "Your Solana deposit address" : "Your Solana receiving address", swap.id)
+          renderQrControl("sol-address", mySolAddr, swap.role === "bob" ? "Your Solana deposit address" : "Your Solana receiving address", swap.id, {
+            defaultOpen: bobNeedsDepositHint,
+            amountText: bobNeedsDepositHint
+              ? swap.asset === "sol"
+                ? `Send ${swap.solAmount} SOL (+ SOL for fees)`
+                : `Send ${swap.solAmount} ${sym} (+ SOL for fees)`
+              : swap.role === "alice" && swap.solAmount
+                ? `Receiving ${swap.solAmount} ${sym}`
+                : "",
+          })
         )
       : null;
 
@@ -5071,17 +5112,17 @@
           { id: "sol-rpc-prompt", class: "sol-rpc-prompt", role: "status" },
           makeEl("span", {
             text: missingSolRpc && missingNoidRpc
-              ? "Solana and Parano1d RPC connections need setup before running live actions."
+              ? "Solana and Parano1d connections need setup before running live swaps."
               : missingSolRpc
-                ? (selectedIsMainnet && ui.config.rpc.trim() ? "A second Solana mainnet RPC connection is required." : "Solana RPC connection is not configured yet.")
-                : (selectedIsMainnet && ui.config.noidRpc.trim() ? "A second Parano1d mainnet RPC connection is required." : "Parano1d RPC connection is not configured yet."),
+                ? (selectedIsMainnet && ui.config.rpc.trim() ? "A second Solana mainnet connection is required." : "Solana connection is not configured yet.")
+                : (selectedIsMainnet && ui.config.noidRpc.trim() ? "A second Parano1d mainnet connection is required." : "Parano1d connection is not configured yet."),
           }),
           makeEl("button", {
             id: "sol-rpc-prompt-btn",
             type: "button",
             class: "btn ghost sm",
             onclick: () => setTab("settings"),
-            text: "Open Settings & RPCs",
+            text: "Set up Solana connection",
           })
         )
       : null;
@@ -5276,7 +5317,7 @@
     offerUi.on = false;
     ui.activeTab = "new";
     fillFromInvitePayload(payload);
-    setNotice("ok", "Loaded Solana v3 invitation into Create Swap form.");
+    setNotice("ok", "Loaded Solana invitation into the swap form.");
     setLog("ok", payload);
     ui.open = true;
     render();

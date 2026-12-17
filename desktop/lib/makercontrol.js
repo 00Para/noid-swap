@@ -113,6 +113,8 @@ const RPC_BALANCE_TIMEOUT_MS = 3_000;
 const MAX_VAULT_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_RETIRED_ENTRIES = 200;
 const RETIRED_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}\.json$/;
+const SAFE_WALLET_BASENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
+const COLD_HEX_RE = /^[0-9a-fA-F]{64}$/;
 // Exact IEEE-754 bounds for Parano1d native-asset carrier tag (bit 62 set, bit 63 clear)
 const NATIVE_TAG_MIN = 4611686018427387904; // 2^62
 const NATIVE_TAG_MAX = 9223372036854775808; // 2^63
@@ -257,6 +259,7 @@ function createMakerControl(depsIn) {
   let balanceCache = null; // { key, atMs, hotWalletBalanceMicro, vaultBalanceMicro, ethHotBalanceWei }
   const retiredBalanceCache = new Map(); // key -> { atMs, liveBalanceMicro }
   const retiredMetaCache = new Map(); // filename -> { size, mtimeMs, parsed } (bounded to MAX_RETIRED_ENTRIES)
+  const retiredMatchCache = new Map(); // key -> { atMs, hasMatchedLocalWallet, matchedWalletKind }
   const invalidateBalanceCache = () => {
     balanceCache = null;
   };
@@ -1477,6 +1480,7 @@ function createMakerControl(depsIn) {
       invalidateBalanceCache();
       retiredBalanceCache.clear();
       retiredMetaCache.clear();
+      retiredMatchCache.clear();
       onChange(atStake());
       return { ok: true, retired: `${base}.json` };
     });
@@ -1959,6 +1963,92 @@ function createMakerControl(depsIn) {
     return liveBalanceMicro;
   }
 
+  const MAX_RECOVERY_WALLET_BYTES = 1024 * 1024;
+
+  /** Resolves optional local Parano1d data directory, rejecting missing or symlinked directories. */
+  function resolveNoidDataDir() {
+    let raw = null;
+    try {
+      raw = typeof deps.noidDataDir === "function" ? deps.noidDataDir() : deps.noidDataDir;
+    } catch {
+      return null;
+    }
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const resolved = nodePath.resolve(raw);
+    let st;
+    try {
+      st = fs.lstatSync(resolved);
+    } catch {
+      return null;
+    }
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) return null;
+    return { dir: resolved, dirMtimeMs: st.mtimeMs };
+  }
+
+  /** Strictly resolves a safe basename inside baseDir and verifies it is a bounded regular non-symlink file. */
+  function resolveRegularWalletInside(baseDir, basename) {
+    if (typeof basename !== "string" || !SAFE_WALLET_BASENAME_RE.test(basename) || basename.includes("..")) {
+      throw new MakerControlError("matched wallet filename is invalid", 400);
+    }
+    const base = nodePath.resolve(baseDir);
+    const resolved = nodePath.resolve(base, basename);
+    const rel = nodePath.relative(base, resolved);
+    if (!rel || rel.startsWith("..") || nodePath.isAbsolute(rel) || rel.includes(nodePath.sep) || rel.includes("/") || rel.includes("\\")) {
+      throw new MakerControlError("matched wallet filename is invalid", 400);
+    }
+    let st;
+    try {
+      st = fs.lstatSync(resolved);
+    } catch {
+      throw new MakerControlError("matched wallet file not found", 400);
+    }
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_RECOVERY_WALLET_BYTES) {
+      throw new MakerControlError("matched wallet file must be a regular non-empty file", 400);
+    }
+    return resolved;
+  }
+
+  /** Probes noidDataDir for a local Parano1d wallet matching vaultResolvedPath's cold recovery address. Never exposes paths. */
+  async function probeMatchedLocalWallet(vaultResolvedPath) {
+    const empty = { ok: false, matches: [], unique: false, dir: null };
+    const info = resolveNoidDataDir();
+    if (!info) return empty;
+    const bin = deps.tools && Array.isArray(deps.tools.swapCli) ? deps.tools.swapCli[0] : null;
+    if (!bin || typeof deps.run !== "function") return empty;
+    let r;
+    try {
+      r = await deps.run(bin, ["mm-vault", "match-wallet", "--vault", vaultResolvedPath, "--dir", info.dir, "--json"], {});
+    } catch {
+      return empty;
+    }
+    if (!r || r.code !== 0) return empty;
+    let report = null;
+    try {
+      report = JSON.parse(String(r.stdout || "").trim());
+    } catch {
+      report = null;
+    }
+    if (!report || report.ok !== true || !Array.isArray(report.matches)) return empty;
+    const valid = [];
+    for (const m of report.matches) {
+      if (!m || typeof m !== "object") continue;
+      if (m.kind === "noid-key") {
+        if (m.filename !== "wallet.key") continue;
+        const idx = Number.isSafeInteger(m.index) && m.index >= 0 && m.index <= 64 ? m.index : null;
+        valid.push({ kind: "noid-key", filename: "wallet.key", index: idx });
+      } else if (m.kind === "wallet-file") {
+        if (typeof m.filename !== "string" || !SAFE_WALLET_BASENAME_RE.test(m.filename) || m.filename.includes("..")) continue;
+        valid.push({ kind: "wallet-file", filename: m.filename, index: null });
+      }
+    }
+    return {
+      ok: true,
+      matches: valid,
+      unique: report.unique === true && valid.length === 1,
+      dir: info.dir,
+    };
+  }
+
   /** Lists retired vaults under <data>/maker/vault/retired with cached live on-chain balance enrichment. Never returns paths or RPC URLs. */
   async function retiredVaults() {
     let dirSt;
@@ -2050,6 +2140,9 @@ function createMakerControl(depsIn) {
       const currentSlot = Number.isSafeInteger(v.current_slot) && v.current_slot >= 0 ? v.current_slot : null;
 
       parsed.push({
+        full,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
         openingHex,
         currentSlot,
         item: {
@@ -2068,6 +2161,8 @@ function createMakerControl(depsIn) {
           liveBalanceNoid: null,
           cachedBalanceMicro,
           cachedBalanceNoid: cachedBalanceMicro !== null ? microText(cachedBalanceMicro) : null,
+          hasMatchedLocalWallet: false,
+          matchedWalletKind: null,
         },
       });
     }
@@ -2079,6 +2174,44 @@ function createMakerControl(depsIn) {
         if (res.status === "fulfilled" && res.value !== null) {
           parsed[i].item.liveBalanceMicro = res.value;
           parsed[i].item.liveBalanceNoid = microText(res.value);
+        }
+      }
+    }
+
+    const noidInfo = resolveNoidDataDir();
+    const cliBin = deps.tools && Array.isArray(deps.tools.swapCli) ? deps.tools.swapCli[0] : null;
+    if (noidInfo && cliBin && typeof deps.run === "function") {
+      let keyMtimeMs = "";
+      try {
+        const ks = fs.lstatSync(nodePath.join(noidInfo.dir, "wallet.key"));
+        if (ks && !ks.isSymbolicLink() && ks.isFile()) keyMtimeMs = String(ks.mtimeMs);
+      } catch {
+        keyMtimeMs = "";
+      }
+      const tNow = now();
+      for (const p of parsed) {
+        if (p.item.closed || p.item.hasPendingTx || p.item.unlocked !== true) continue;
+        const mKey = `${p.full}|${p.size}|${p.mtimeMs}|${noidInfo.dir}|${noidInfo.dirMtimeMs}|${keyMtimeMs}`;
+        const hit = retiredMatchCache.get(mKey);
+        if (hit && tNow - hit.atMs >= 0 && tNow - hit.atMs < RETIRED_BALANCE_CACHE_TTL_MS) {
+          p.item.hasMatchedLocalWallet = hit.hasMatchedLocalWallet;
+          p.item.matchedWalletKind = hit.matchedWalletKind;
+          continue;
+        }
+        try {
+          const matched = await probeMatchedLocalWallet(p.full);
+          const uniqueMatch = matched.unique === true && matched.matches.length === 1;
+          const kind = uniqueMatch ? matched.matches[0].kind : null;
+          p.item.hasMatchedLocalWallet = uniqueMatch;
+          p.item.matchedWalletKind = kind;
+          if (retiredMatchCache.size >= 256) {
+            const oldestKey = retiredMatchCache.keys().next().value;
+            if (oldestKey !== undefined) retiredMatchCache.delete(oldestKey);
+          }
+          retiredMatchCache.set(mKey, { atMs: now(), hasMatchedLocalWallet: uniqueMatch, matchedWalletKind: kind });
+        } catch {
+          p.item.hasMatchedLocalWallet = false;
+          p.item.matchedWalletKind = null;
         }
       }
     }
@@ -2136,12 +2269,24 @@ function createMakerControl(depsIn) {
     return { ok: true };
   }
 
-  const MAX_RECOVERY_WALLET_BYTES = 1024 * 1024;
-
-  /** Recovers NOID from an unlocked retired vault via native file picker + isolated secret window (never exposes paths or passwords to the renderer). */
-  async function recoverRetiredVault(filename) {
+  /** Recovers NOID from an unlocked retired vault using auto-matched local Parano1d credentials, native file picker, or isolated 64-hex secret prompt. */
+  async function recoverRetiredVault(filename, opts = {}) {
+    if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+      throw new MakerControlError("invalid recovery options", 400);
+    }
+    const mode = opts && opts.mode !== undefined ? opts.mode : "auto";
+    if (mode !== "auto" && mode !== "file" && mode !== "cold-key" && mode !== "retry-pending") {
+      throw new MakerControlError("invalid recovery mode", 400);
+    }
     const resolved = resolveRetiredVaultPath(filename);
-    if (typeof deps.chooseRecoveryWallet !== "function" || typeof deps.askColdWalletPass !== "function") {
+    const hasFilePath = typeof deps.chooseRecoveryWallet === "function" && typeof deps.askColdWalletPass === "function";
+    const hasColdSecret = typeof deps.askColdRecoverySecret === "function";
+    const hasLocalConfirm = typeof deps.askColdKeyConfirm === "function";
+    if (
+      (mode === "cold-key" && !hasColdSecret) ||
+      (mode === "file" && !hasFilePath) ||
+      (mode === "auto" && !hasFilePath && !hasColdSecret && !hasLocalConfirm)
+    ) {
       throw new MakerControlError("In-app vault recovery is available in the desktop program only.", 501);
     }
     return serialized(async () => {
@@ -2149,58 +2294,139 @@ function createMakerControl(depsIn) {
       if (!noid || !noid.primary || !noid.secondary) {
         throw new MakerControlError("two Parano1d nodes are needed to recover a vault", 503);
       }
-      const chosen = await Promise.resolve(deps.chooseRecoveryWallet());
-      if (!chosen || typeof chosen !== "string") return { ok: false, cancelled: true };
-      let wst;
-      try {
-        wst = fs.lstatSync(chosen);
-      } catch {
-        throw new MakerControlError("selected wallet file not found", 400);
-      }
-      if (!wst || wst.isSymbolicLink() || !wst.isFile() || wst.size <= 0 || wst.size > MAX_RECOVERY_WALLET_BYTES) {
-        throw new MakerControlError("selected wallet file must be a regular non-empty file", 400);
-      }
-      const pass = await Promise.resolve(deps.askColdWalletPass());
-      if (!pass || typeof pass !== "string") return { ok: false, cancelled: true };
       const primaryNoid = String(noid.primary).trim();
       const secondaryNoid = String(noid.secondary).trim();
-      const args = [
-        "mm-vault", "recover",
-        "--vault", resolved,
-        "--recovery-wallet", chosen,
-        "--noid-rpc", primaryNoid,
-        "--noid-rpc-2", secondaryNoid,
-        "--submit-rpc", primaryNoid,
-      ];
-      if (secondaryNoid !== primaryNoid) args.push("--submit-rpc", secondaryNoid);
-      args.push("--require-dual-node", "--passphrase-stdin", "--json");
-      if ([primaryNoid, secondaryNoid].some((u) => /^https:/i.test(u))) args.push("--transport", "curl");
-      const r = await deps.run(swapCli(), args, { stdin: pass });
-      retiredBalanceCache.clear();
-      retiredMetaCache.delete(filename);
-      if (!r || r.code !== 0) {
-        const rawMsg = firstLine(r && r.stderr) || firstLine(r && r.stdout) || "swap-cli refused";
-        const msg = rawMsg
-          .split(resolved).join("<vault>")
-          .split(chosen).join("<wallet>")
-          .split(path.basename(chosen)).join("<wallet>")
-          .split(path.basename(resolved)).join("<vault>")
-          .replace(/(?:\/[A-Za-z0-9._-]+){2,}|[A-Za-z]:\\[^\s"']+/g, "<path>");
-        throw new MakerControlError(`recovery failed: ${msg}`, 502);
-      }
-      let report = null;
-      try {
-        report = JSON.parse(String(r.stdout || "").trim());
-      } catch {
-        report = null;
-      }
-      const sweptMicro = report && report.swept_micronoid != null ? String(report.swept_micronoid) : null;
-      return {
-        ok: true,
-        txid: report && typeof report.txid === "string" ? report.txid : null,
-        sweptNoid: sweptMicro ? microText(sweptMicro) : null,
-        recoveryRecipient: report && typeof report.recovery_recipient === "string" ? report.recovery_recipient : null,
+      const buildRecoverArgs = (credArgs, usePassStdin) => {
+        const args = [
+          "mm-vault", "recover",
+          "--vault", resolved,
+          ...credArgs,
+          "--noid-rpc", primaryNoid,
+          "--noid-rpc-2", secondaryNoid,
+          "--submit-rpc", primaryNoid,
+        ];
+        if (secondaryNoid !== primaryNoid) args.push("--submit-rpc", secondaryNoid);
+        args.push("--require-dual-node");
+        if (usePassStdin) args.push("--passphrase-stdin");
+        args.push("--json");
+        if ([primaryNoid, secondaryNoid].some((u) => /^https:/i.test(u))) args.push("--transport", "curl");
+        return args;
       };
+      const RECOVER_TIMEOUT_MS = 240_000;
+      const runRecoverCmd = async (credArgs, { stdinBuf = null, usePassStdin = false, usedPath = null, secretToScrub = null } = {}) => {
+        const args = buildRecoverArgs(credArgs, usePassStdin);
+        let r;
+        try {
+          const runOpts = stdinBuf ? { stdin: stdinBuf, timeoutMs: RECOVER_TIMEOUT_MS } : { timeoutMs: RECOVER_TIMEOUT_MS };
+          r = await deps.run(swapCli(), args, runOpts);
+        } finally {
+          if (Buffer.isBuffer(stdinBuf)) stdinBuf.fill(0);
+        }
+        retiredBalanceCache.clear();
+        retiredMetaCache.delete(filename);
+        retiredMatchCache.clear();
+        if (!r || r.code !== 0) {
+          const rawMsg = firstLine(r && r.stderr) || firstLine(r && r.stdout) || "swap-cli refused";
+          let msg = rawMsg.split(resolved).join("<vault>");
+          if (usedPath) {
+            msg = msg.split(usedPath).join("<wallet>").split(nodePath.basename(usedPath)).join("<wallet>");
+          }
+          if (secretToScrub) {
+            msg = msg.split(secretToScrub).join("<secret>");
+          }
+          msg = msg
+            .split(nodePath.basename(resolved)).join("<vault>")
+            .replace(/(?:\/[A-Za-z0-9._-]+){2,}|[A-Za-z]:\\[^\s"']+/g, "<path>");
+          throw new MakerControlError(`recovery failed: ${msg}`, 502);
+        }
+        let report = null;
+        try {
+          report = JSON.parse(String(r.stdout || "").trim());
+        } catch {
+          report = null;
+        }
+        const sweptMicro = report && report.swept_micronoid != null ? String(report.swept_micronoid) : null;
+        return {
+          ok: true,
+          txid: report && typeof report.txid === "string" ? report.txid : null,
+          sweptNoid: sweptMicro ? microText(sweptMicro) : null,
+          recoveryRecipient: report && typeof report.recovery_recipient === "string" ? report.recovery_recipient : null,
+        };
+      };
+      const recoverWithWalletFile = async (walletPath) => {
+        let wst;
+        try {
+          wst = fs.lstatSync(walletPath);
+        } catch {
+          throw new MakerControlError("selected wallet file not found", 400);
+        }
+        if (!wst || wst.isSymbolicLink() || !wst.isFile() || wst.size <= 0 || wst.size > MAX_RECOVERY_WALLET_BYTES) {
+          throw new MakerControlError("selected wallet file must be a regular non-empty file", 400);
+        }
+        if (typeof deps.askColdWalletPass !== "function") {
+          throw new MakerControlError("In-app vault recovery is available in the desktop program only.", 501);
+        }
+        const pass = await Promise.resolve(deps.askColdWalletPass());
+        if (!pass || typeof pass !== "string") return { ok: false, cancelled: true };
+        const passBuf = Buffer.from(pass, "utf8");
+        return await runRecoverCmd(["--recovery-wallet", walletPath], { stdinBuf: passBuf, usePassStdin: true, usedPath: walletPath, secretToScrub: pass });
+      };
+      const recoverWithPicker = async () => {
+        if (!hasFilePath) {
+          throw new MakerControlError("In-app vault recovery is available in the desktop program only.", 501);
+        }
+        const chosen = await Promise.resolve(deps.chooseRecoveryWallet());
+        if (!chosen || typeof chosen !== "string") return { ok: false, cancelled: true };
+        return await recoverWithWalletFile(chosen);
+      };
+      const recoverWithColdKeySecret = async () => {
+        if (!hasColdSecret) {
+          throw new MakerControlError("In-app vault recovery is available in the desktop program only.", 501);
+        }
+        const rawSecret = await Promise.resolve(deps.askColdRecoverySecret());
+        if (!rawSecret || typeof rawSecret !== "string") return { ok: false, cancelled: true };
+        const cleanHex = rawSecret.trim().replace(/^0x/i, "");
+        if (!COLD_HEX_RE.test(cleanHex)) {
+          throw new MakerControlError("recovery key must be 64 hex characters", 400);
+        }
+        const secBuf = Buffer.from(cleanHex, "utf8");
+        return await runRecoverCmd(["--recovery-secret-stdin"], { stdinBuf: secBuf, secretToScrub: cleanHex });
+      };
+      const recoverWithNoidKey = async (keyPath, index) => {
+        const confirmed = await Promise.resolve(deps.askColdKeyConfirm());
+        if (confirmed !== true) return { ok: false, cancelled: true };
+        const credArgs = ["--recovery-key-file", keyPath];
+        if (Number.isSafeInteger(index) && index >= 0) credArgs.push("--recovery-index", String(index));
+        return await runRecoverCmd(credArgs, { usedPath: keyPath });
+      };
+
+      if (mode === "retry-pending") return await runRecoverCmd(["--retry-pending"], {});
+      if (mode === "cold-key") return await recoverWithColdKeySecret();
+      if (mode === "file") return await recoverWithPicker();
+
+      // mode === "auto": probe ~/.parano1d/data first for zero-friction match
+      const probe = await probeMatchedLocalWallet(resolved);
+      if (probe.unique === true && probe.matches.length === 1 && probe.dir) {
+        const match = probe.matches[0];
+        if (match.kind === "noid-key" && match.filename === "wallet.key" && hasLocalConfirm) {
+          const keyPath = resolveRegularWalletInside(probe.dir, "wallet.key");
+          return await recoverWithNoidKey(keyPath, match.index);
+        }
+        if (match.kind === "wallet-file" && typeof deps.askColdWalletPass === "function") {
+          const walletPath = resolveRegularWalletInside(probe.dir, match.filename);
+          return await recoverWithWalletFile(walletPath);
+        }
+      }
+
+      if (typeof deps.chooseRecoveryMethod === "function" && hasColdSecret) {
+        const method = await Promise.resolve(deps.chooseRecoveryMethod());
+        if (method === "file") return await recoverWithPicker();
+        if (method === "cold-key") return await recoverWithColdKeySecret();
+        return { ok: false, cancelled: true };
+      }
+      if (hasFilePath) return await recoverWithPicker();
+      if (hasColdSecret) return await recoverWithColdKeySecret();
+      throw new MakerControlError("In-app vault recovery is available in the desktop program only.", 501);
     });
   }
 
@@ -2481,13 +2707,15 @@ function runProcess(spawn, platform, bin, args, o) {
     child.stderr.on("data", (c) => {
       if (err.length < RUN_MAX_OUT) err += c.toString("utf8");
     });
+    const timeoutMs = Number.isFinite(o && o.timeoutMs) && o.timeoutMs > 0 ? o.timeoutMs : RUN_TIMEOUT_MS;
     const t = setTimeout(() => {
       try {
         child.kill();
       } catch {
         /* gone */
       }
-    }, RUN_TIMEOUT_MS);
+    }, timeoutMs);
+    if (t && typeof t.unref === "function") t.unref();
     child.on("error", (e) => {
       clearTimeout(t);
       resolve({ code: -1, stdout: out, stderr: String((e && e.message) || "spawn failed") });
@@ -2496,6 +2724,7 @@ function runProcess(spawn, platform, bin, args, o) {
       clearTimeout(t);
       resolve({ code: code === null ? -1 : code, stdout: out, stderr: err });
     });
+    if (child.stdin && typeof child.stdin.on === "function") child.stdin.on("error", () => {});
     if (Buffer.isBuffer(o.stdin)) child.stdin.end(o.stdin);
     else child.stdin.end();
   });

@@ -1760,7 +1760,7 @@ test("retiredVaults() lists & enriches retired vaults (sorted unlocked-first, no
     (e) => e instanceof mc.MakerControlError && e.status === 501 && /desktop program only/i.test(e.message),
   );
 
-  // recoverRetiredVault: native picker + isolated secret window, passes passphrase on stdin only, never leaks paths
+  // recoverRetiredVault: native picker + isolated secret window, passes Buffer passphrase on stdin (zero-filled after), never leaks paths
   const coldFile = path.join(r.dataDir, "cold-test.wallet");
   fs.writeFileSync(coldFile, '{"wallet":1}');
   const runCalls = [];
@@ -1770,7 +1770,9 @@ test("retiredVaults() lists & enriches retired vaults (sorted unlocked-first, no
     askColdWalletPass: async () => "my-cold-password",
     noid: () => ({ primary: "https://rpc1.no1dwallet.tech", secondary: "https://rpc2.no1dwallet.tech", remote: true }),
     run: async (_bin, args, opts) => {
-      runCalls.push({ args, stdin: opts && opts.stdin });
+      const stdinIsBuf = !!(opts && Buffer.isBuffer(opts.stdin));
+      const stdinText = stdinIsBuf ? opts.stdin.toString("utf8") : opts && opts.stdin;
+      runCalls.push({ args, stdinIsBuf, stdinText, stdinBufRef: opts && opts.stdin });
       return { code: 0, stdout: JSON.stringify({ ok: true, txid: "c".repeat(64), swept_micronoid: 100000000, recovery_recipient: "o1cold" }), stderr: "" };
     },
   });
@@ -1780,7 +1782,9 @@ test("retiredVaults() lists & enriches retired vaults (sorted unlocked-first, no
   assert.equal(recOut.sweptNoid, "100");
   assert.ok(!JSON.stringify(recOut).includes(r.dataDir), "full host path must never leak to renderer");
   assert.equal(runCalls.length, 1);
-  assert.equal(runCalls[0].stdin, "my-cold-password");
+  assert.equal(runCalls[0].stdinIsBuf, true, "stdin passed as Buffer so runProcess writes it");
+  assert.equal(runCalls[0].stdinText, "my-cold-password");
+  assert.ok(runCalls[0].stdinBufRef.equals(Buffer.alloc(16, 0)), "stdin Buffer zero-filled after recovery");
   assert.ok(runCalls[0].args.includes("--passphrase-stdin"));
   assert.ok(runCalls[0].args.includes("--require-dual-node"));
   assert.ok(!runCalls[0].args.includes("my-cold-password"), "passphrase must never appear in argv");
@@ -2143,4 +2147,196 @@ test("Check settings refuses when all planned_quotes are suppressed by gas floor
   assert.equal(res.ok, false);
   assert.match(res.errors[0], /0 offers/i);
   assert.match(res.errors[1], /does not cover gas; suppressed/);
+});
+
+test("M1: retiredVaults() probes noidDataDir safely and recoverRetiredVault() handles real Buffer stdin, auto-match, cold-secret, and fallback picker", async (t) => {
+  const rBase = rig(t);
+  fs.mkdirSync(rBase.ctl.paths.vaultRetired, { recursive: true, mode: 0o700 });
+  const mkVault = (id, recoverAt, extra = {}) => ({
+    schema: "no1d-mm-vault-state-v1",
+    vault_id: id,
+    params: { start_height: recoverAt - 2880, period_blocks: 2880, recover_at: recoverAt, recovery_key_hex: COLD, spending_key_hex: HOT, budget_micronoid: 100_000_000, max_payout_micronoid: 10_000_000 },
+    initial_root_address: "o1" + "a".repeat(58),
+    current_root_address: "o1" + "b".repeat(58),
+    initial_opening_hex: "11".repeat(32),
+    current_opening_hex: "11".repeat(32),
+    current_balance_micronoid: 10_000_000,
+    closed: false,
+    pending_tx: null,
+    ...extra,
+  });
+  fs.writeFileSync(path.join(rBase.ctl.paths.vaultRetired, "unlocked.json"), JSON.stringify(mkVault("v-unlocked", TIP - 10)));
+  fs.writeFileSync(path.join(rBase.ctl.paths.vaultRetired, "locked.json"), JSON.stringify(mkVault("v-locked", TIP + 200)));
+  fs.writeFileSync(path.join(rBase.ctl.paths.vaultRetired, "closed.json"), JSON.stringify(mkVault("v-closed", TIP - 10, { closed: true })));
+
+  const noidDir = path.join(rBase.dataDir, "fake-parano1d-data");
+  fs.mkdirSync(noidDir, { recursive: true, mode: 0o700 });
+  const walletKeyPath = path.join(noidDir, "wallet.key");
+  fs.writeFileSync(walletKeyPath, Buffer.alloc(48, 9));
+  const matchedWalletFile = path.join(noidDir, "cold-match.wallet");
+  fs.writeFileSync(matchedWalletFile, '{"wallet":1}');
+
+  // 1. Default runProcess via mocked spawn receives Buffer stdin (not dropped string!) and zero-fills it
+  const spawnPipes = [];
+  const rSpawn = mc.createMakerControl({
+    ...rBase.deps,
+    run: undefined,
+    spawn: (bin, args) => {
+      const c = new EventEmitter();
+      c.stdout = new EventEmitter();
+      c.stderr = new EventEmitter();
+      let captured = null;
+      c.stdin = {
+        end(buf) {
+          captured = Buffer.isBuffer(buf) ? Buffer.from(buf) : null;
+          spawnPipes.push({ bin, args, captured, rawRef: buf });
+          setImmediate(() => {
+            c.stdout.emit("data", Buffer.from(JSON.stringify({ ok: true, txid: "d".repeat(64), swept_micronoid: 5_000_000 })));
+            c.emit("close", 0);
+          });
+        },
+      };
+      c.kill = () => {};
+      return c;
+    },
+    chooseRecoveryWallet: async () => matchedWalletFile,
+    askColdWalletPass: async () => "pipe-pass-99",
+  });
+  const spawnRes = await rSpawn.recoverRetiredVault("unlocked.json", { mode: "file" });
+  assert.equal(spawnRes.ok, true);
+  assert.equal(spawnPipes.length, 1);
+  assert.equal(spawnPipes[0].captured.toString("utf8"), "pipe-pass-99");
+  assert.ok(spawnPipes[0].rawRef.equals(Buffer.alloc(12, 0)), "runProcess stdin buffer zero-filled");
+
+  // 2. match-wallet with noid-key: retiredVaults() marks hasMatchedLocalWallet without probing locked/closed or leaking paths
+  let matchMode = "noid-key";
+  let confirmCalls = 0;
+  let pickerCalls = 0;
+  let passCalls = 0;
+  let methodCalls = 0;
+  let secretCalls = 0;
+  const cliCalls = [];
+  const rAuto = mc.createMakerControl({
+    ...rBase.deps,
+    noidDataDir: () => noidDir,
+    askColdKeyConfirm: async () => ((confirmCalls += 1), true),
+    askColdWalletPass: async () => ((passCalls += 1), "wallet-pass"),
+    chooseRecoveryWallet: async () => ((pickerCalls += 1), matchedWalletFile),
+    chooseRecoveryMethod: async () => ((methodCalls += 1), "cold-key"),
+    askColdRecoverySecret: async () => ((secretCalls += 1), "0x" + "ab".repeat(32)),
+    run: async (_bin, args, opts) => {
+      const stdinBuf = opts && opts.stdin;
+      cliCalls.push({
+        args: args.slice(),
+        stdinIsBuf: Buffer.isBuffer(stdinBuf),
+        stdinCopy: Buffer.isBuffer(stdinBuf) ? stdinBuf.toString("utf8") : null,
+        stdinRef: stdinBuf || null,
+      });
+      if (args[0] === "mm-vault" && args[1] === "match-wallet") {
+        if (matchMode === "noid-key") {
+          return { code: 0, stdout: JSON.stringify({ ok: true, recovery_address: COLD, unique: true, matches: [{ kind: "noid-key", filename: "wallet.key", index: 2 }], warnings: [] }), stderr: "" };
+        }
+        if (matchMode === "wallet-file") {
+          return { code: 0, stdout: JSON.stringify({ ok: true, recovery_address: COLD, unique: true, matches: [{ kind: "wallet-file", filename: "cold-match.wallet", index: null }], warnings: [] }), stderr: "" };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true, recovery_address: COLD, unique: false, matches: [], warnings: [] }), stderr: "" };
+      }
+      if (args[0] === "mm-vault" && args[1] === "recover") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, txid: "e".repeat(64), swept_micronoid: 9_000_000, recovery_recipient: COLD }), stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    },
+  });
+
+  const list = await rAuto.retiredVaults();
+  assert.equal(cliCalls.filter((c) => c.args[1] === "match-wallet").length, 1, "only unlocked non-closed non-pending vault is probed");
+  const uItem = list.vaults.find((v) => v.filename === "unlocked.json");
+  const lItem = list.vaults.find((v) => v.filename === "locked.json");
+  const cItem = list.vaults.find((v) => v.filename === "closed.json");
+  assert.equal(uItem.hasMatchedLocalWallet, true);
+  assert.equal(uItem.matchedWalletKind, "noid-key");
+  assert.equal(lItem.hasMatchedLocalWallet, false);
+  assert.equal(lItem.matchedWalletKind, null);
+  assert.equal(cItem.hasMatchedLocalWallet, false);
+  assert.ok(!JSON.stringify(list).includes(noidDir) && !JSON.stringify(list).includes("wallet.key"), "no directory path or wallet filename leaked");
+
+  // Auto-recover uses --recovery-key-file + --recovery-index 2, skips picker/password/passphrase-stdin
+  const autoKeyRes = await rAuto.recoverRetiredVault("unlocked.json");
+  assert.equal(autoKeyRes.ok, true);
+  assert.equal(confirmCalls, 1);
+  assert.equal(pickerCalls, 0);
+  assert.equal(passCalls, 0);
+  const recKeyCall = cliCalls.at(-1);
+  assert.ok(recKeyCall.args.includes("--recovery-key-file"));
+  assert.equal(recKeyCall.args[recKeyCall.args.indexOf("--recovery-key-file") + 1], walletKeyPath);
+  assert.equal(recKeyCall.args[recKeyCall.args.indexOf("--recovery-index") + 1], "2");
+  assert.equal(recKeyCall.args.includes("--passphrase-stdin"), false);
+
+  // 3. Unique wallet-file match skips picker, asks password, passes Buffer stdin
+  matchMode = "wallet-file";
+  const autoFileRes = await rAuto.recoverRetiredVault("unlocked.json");
+  assert.equal(autoFileRes.ok, true);
+  assert.equal(pickerCalls, 0, "skipped native picker on unique wallet-file match");
+  assert.equal(passCalls, 1);
+  const recFileCall = cliCalls.at(-1);
+  assert.equal(recFileCall.args[recFileCall.args.indexOf("--recovery-wallet") + 1], matchedWalletFile);
+  assert.ok(recFileCall.args.includes("--passphrase-stdin"));
+  assert.equal(recFileCall.stdinIsBuf, true);
+  assert.equal(recFileCall.stdinCopy, "wallet-pass");
+  assert.ok(recFileCall.stdinRef.equals(Buffer.alloc(11, 0)), "wallet password Buffer zero-filled");
+
+  // 4. Zero match -> chooseRecoveryMethod -> cold-key -> --recovery-secret-stdin with zero-filled Buffer
+  matchMode = "none";
+  const autoSecretRes = await rAuto.recoverRetiredVault("unlocked.json");
+  assert.equal(autoSecretRes.ok, true);
+  assert.equal(methodCalls, 1);
+  assert.equal(secretCalls, 1);
+  const recSecCall = cliCalls.at(-1);
+  assert.ok(recSecCall.args.includes("--recovery-secret-stdin"));
+  assert.equal(recSecCall.args.includes("--passphrase-stdin"), false);
+  assert.equal(recSecCall.stdinIsBuf, true);
+  assert.equal(recSecCall.stdinCopy, "ab".repeat(32));
+  assert.ok(recSecCall.stdinRef.equals(Buffer.alloc(64, 0)), "cold recovery secret Buffer zero-filled");
+
+  // 5. Direct mode: "cold-key" scrubs secret and paths on CLI failure, and invalid mode rejects with 400
+  const secretCanary = "cd".repeat(32);
+  const rFail = mc.createMakerControl({
+    ...rBase.deps,
+    askColdRecoverySecret: async () => secretCanary,
+    run: async () => ({ code: 1, stdout: "", stderr: `error opening ${rBase.ctl.paths.vaultRetired}/unlocked.json for ${secretCanary}` }),
+  });
+  await assert.rejects(
+    rFail.recoverRetiredVault("unlocked.json", { mode: "cold-key" }),
+    (e) => e instanceof mc.MakerControlError && e.status === 502 && !e.message.includes(secretCanary) && !e.message.includes(rBase.dataDir),
+  );
+  await assert.rejects(
+    rAuto.recoverRetiredVault("unlocked.json", { mode: "bogus" }),
+    (e) => e instanceof mc.MakerControlError && e.status === 400,
+  );
+
+  // 6. Symlinked noidDataDir fails soft in retiredVaults()
+  const linkDir = path.join(rBase.dataDir, "link-parano1d");
+  fs.symlinkSync(noidDir, linkDir, "dir");
+  const rSym = mc.createMakerControl({ ...rBase.deps, noidDataDir: () => linkDir });
+  const symList = await rSym.retiredVaults();
+  assert.equal(symList.vaults.find((v) => v.filename === "unlocked.json").hasMatchedLocalWallet, false);
+
+  // 7. Audit M1: mode="retry-pending" runs --retry-pending with 240_000 ms timeout and zero secret prompts
+  let retryCall = null;
+  const rRetry = mc.createMakerControl({
+    ...rBase.deps,
+    chooseRecoveryWallet: undefined,
+    askColdWalletPass: undefined,
+    askColdRecoverySecret: undefined,
+    askColdKeyConfirm: undefined,
+    run: async (_bin, args, opts) => {
+      retryCall = { args, opts };
+      return { code: 0, stdout: JSON.stringify({ txid: "ee".repeat(32), swept_micronoid: 10_000_000 }), stderr: "" };
+    },
+  });
+  const retryRes = await rRetry.recoverRetiredVault("unlocked.json", { mode: "retry-pending" });
+  assert.equal(retryRes.ok, true);
+  assert.ok(retryCall.args.includes("--retry-pending"));
+  assert.equal(retryCall.args.includes("--passphrase-stdin"), false);
+  assert.equal(retryCall.opts.timeoutMs, 240_000);
 });

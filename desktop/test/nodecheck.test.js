@@ -8,6 +8,8 @@ const {
   createNodeCheck,
   isLoopback,
   isSafeRpcUrl,
+  isPublicRelayHost,
+  probeRelays,
   activeMainnetProfiles,
   CHECKPOINT,
   CHECKPOINTS,
@@ -218,7 +220,7 @@ test("mainnet opening (2026-12-08): production is chain 1 in the node check, and
   const nc = require("../lib/nodecheck");
   assert.equal(nc.CHAIN_IDS.production, 1);
   assert.equal(nc.CHAIN_IDS.sepolia, 11155111);
-  assert.equal(require("../package.json").version, "0.8.0");
+  assert.equal(require("../package.json").version, "0.8.1");
 });
 
 // ---------------------------------------------------------------- the base fee (launch spec 5.1)
@@ -1083,4 +1085,252 @@ test("T12: multi-checkpoint list (dual-RPC remote mode): future checkpoint skipp
   assert.equal(sFork.noid.state, "disagree");
   assert.equal(sFork.noid.remote.agreement, "disagree");
   assert.equal(sFork.noid.remote.skew, 0);
+});
+
+// ---------------------------------------------------------------- M5-backend: On-demand bounded-timeout checkHealth() + SSRF-safe relay probe
+
+test("M5-backend: probeRelays enforces strict wss:// + public DNS SSRF guard and bounded timeouts", async () => {
+  const dialed = [];
+  const lookupPublic = async () => [{ address: "93.184.216.34", family: 4 }];
+  const lookupPrivate = async (host) => {
+    if (host.startsWith("rebind")) return [{ address: "127.0.0.1", family: 4 }];
+    if (host.startsWith("rfc1918")) return [{ address: "10.20.30.40", family: 4 }];
+    if (host.startsWith("linklocal")) return [{ address: "169.254.169.254", family: 4 }];
+    if (host.startsWith("v6loop")) return [{ address: "::1", family: 6 }];
+    if (host.startsWith("v6ula")) return [{ address: "fd12:3456::1", family: 6 }];
+    return [{ address: "93.184.216.34", family: 4 }];
+  };
+
+  assert.equal((await isPublicRelayHost("wss://relay.example.com", { lookup: lookupPublic })).ok, true);
+  assert.equal((await isPublicRelayHost("ws://relay.example.com", { lookup: lookupPublic })).ok, false);
+  assert.equal((await isPublicRelayHost("wss://127.0.0.1:8080", { lookup: lookupPublic })).ok, false);
+  assert.equal((await isPublicRelayHost("wss://rebind.example.com", { lookup: lookupPrivate })).ok, false);
+
+  // Empty list -> off
+  assert.deepEqual(
+    await probeRelays([], { now: () => NOW }),
+    { state: "off", reachable: 0, total: 0, checked_at: NOW },
+  );
+
+  // Unsafe schemes, literal IPs, userinfo, and DNS-rebinding private IPs must NEVER dial probeRelay
+  const relaysMixed = [
+    "ws://insecure.example.com",
+    "http://127.0.0.1:8080",
+    "wss://127.0.0.1",
+    "wss://[::1]",
+    "wss://localhost",
+    "wss://user:pw@relay.example.com",
+    "wss://rebind.example.com",
+    "wss://rfc1918.example.com",
+    "wss://linklocal.example.com",
+    "wss://v6loop.example.com",
+    "wss://v6ula.example.com",
+    "wss://good-one.example.com",
+    "wss://down-two.example.org",
+  ];
+  const resMixed = await probeRelays(relaysMixed, {
+    timeoutMs: 80,
+    now: () => NOW,
+    lookup: lookupPrivate,
+    probeRelay: async (url) => {
+      dialed.push(url);
+      return url === "wss://good-one.example.com";
+    },
+  });
+  assert.deepEqual(dialed, ["wss://good-one.example.com", "wss://down-two.example.org"]);
+  assert.deepEqual(resMixed, { state: "warn", reachable: 1, total: relaysMixed.length, checked_at: NOW });
+
+  // All reachable -> ok; all unreachable -> error; hanging relay times out cleanly within timeoutMs
+  const t0 = Date.now();
+  const resHang = await probeRelays(["wss://hang.example.com"], {
+    timeoutMs: 40,
+    now: () => NOW,
+    lookup: lookupPublic,
+    probeRelay: () => new Promise(() => {}),
+  });
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 500, `hanging relay probe must fail fast (${elapsed} ms)`);
+  assert.deepEqual(resHang, { state: "error", reachable: 0, total: 1, checked_at: NOW });
+});
+
+test("M5-backend: checkHealth() only runs on explicit call, bounds dead RPCs & relays in <=timeoutMs, and leaks zero URLs/errors", async () => {
+  const dialedRelays = [];
+  const rpcTimeoutsSeen = [];
+  let postCallCount = 0;
+
+  // autoStart: true must NEVER call probeRelay on boot or background ticks
+  const bootCheck = createNodeCheck({
+    post: async (_url, body, opts) => {
+      postCallCount += 1;
+      rpcTimeoutsSeen.push(opts && opts.timeoutMs);
+      if (body.method === "paranoid_blockCount") return { jsonrpc: "2.0", id: 1, result: 300000 };
+      if (body.method === "paranoid_getBlockHeader") return { jsonrpc: "2.0", id: 1, result: { height: body.params[0], hash: CHECKPOINT.hash, timestamp: NOW_S - 10 } };
+      if (body.method === "eth_chainId") return { jsonrpc: "2.0", id: 1, result: "0xaa36a7" };
+      return { jsonrpc: "2.0", id: 1, result: { number: "0x10", baseFeePerGas: "0x64", timestamp: "0x" + (NOW_S - 5).toString(16) } };
+    },
+    now: () => NOW,
+    settings: baseSettings,
+    autoStart: true,
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn: () => {},
+    probeRelay: async (url) => {
+      dialedRelays.push(url);
+      return true;
+    },
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(postCallCount > 0, "boot checkOnce ran");
+  assert.equal(dialedRelays.length, 0, "zero unsolicited relay probes at boot");
+
+  const healthOk = await bootCheck.checkHealth({
+    timeoutMs: 250,
+    relays: ["wss://relay-a.example.com", "wss://relay-b.example.org"],
+  });
+  assert.equal(healthOk.checked_at, NOW);
+  assert.equal(healthOk.noid.state, "ok");
+  assert.equal(healthOk.eth.state, "ok");
+  assert.equal(healthOk.solana.state, "off");
+  assert.deepEqual(healthOk.relays, { state: "ok", reachable: 2, total: 2, checked_at: NOW });
+  assert.deepEqual(dialedRelays, ["wss://relay-a.example.com", "wss://relay-b.example.org"]);
+  assert.ok(rpcTimeoutsSeen.includes(250), "timeoutMs forwarded cleanly to post(url, body, { timeoutMs })");
+  const serializedOk = JSON.stringify(healthOk);
+  for (const leak of ["relay-a", "relay-b", "example.invalid", "secret-api-key", "127.0.0.1"]) {
+    assert.ok(!serializedOk.includes(leak), `checkHealth result must never leak ${leak}`);
+  }
+
+  // Hanging RPCs + hanging relays fail fast within bounded timeoutMs without hanging
+  const hangCheck = createNodeCheck({
+    post: () => new Promise(() => {}),
+    now: () => NOW,
+    settings: baseSettings,
+    autoStart: false,
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    probeRelay: () => new Promise(() => {}),
+  });
+  const tStart = Date.now();
+  const healthTimeout = await hangCheck.checkHealth({
+    timeoutMs: 40,
+    relays: ["wss://relay-hang.example.com"],
+  });
+  const dt = Date.now() - tStart;
+  assert.ok(dt < 500, `checkHealth must fail fast when RPCs and relays hang (${dt} ms)`);
+  assert.equal(healthTimeout.noid.state, "error");
+  assert.equal(healthTimeout.eth.state, "unreachable");
+  assert.deepEqual(healthTimeout.relays, { state: "error", reachable: 0, total: 1, checked_at: NOW });
+});
+
+test("M1 & M5-backend shell.js wiring: exposes programNodeCheck.checkHealth and maker recovery dialogs", async () => {
+  const programPath = require.resolve("../lib/program");
+  const shellPath = require.resolve("../lib/shell");
+  const origProgramExports = require(programPath);
+  const savedShellModule = require.cache[shellPath];
+  let capturedProgramOpts = null;
+  require.cache[programPath].exports = {
+    ...origProgramExports,
+    createProgram: (opts) => {
+      capturedProgramOpts = opts;
+      return origProgramExports.createProgram(opts);
+    },
+  };
+  delete require.cache[shellPath];
+  const { createShell } = require("../lib/shell");
+  const { makeEnv, tick } = require("./shell-fixture");
+  let capturedMakerDeps = null;
+  const e = makeEnv({ electron: { messageBoxAnswers: [0, 1, 2] } });
+  const modules = {
+    ...e.modules,
+    makercontrol: {
+      createMakerControl(makerDeps) {
+        capturedMakerDeps = makerDeps;
+        return { attachPower() {}, checkUnsafe() {}, resumeOnLaunch() {}, stop: async () => {} };
+      },
+    },
+    server: {
+      startProgramServer: async () => {
+        return { scheme: "no1d", token: "tok", mark: () => {}, maxBody: 1024, handler: () => {}, stop: async () => {} };
+      },
+    },
+  };
+  const fsx = {
+    ...fs,
+    existsSync: (p) => (/curl(.exe)?$/.test(String(p)) ? true : fs.existsSync(p)),
+  };
+  const customHome = path.join(e.root, "custom-home");
+  const shell = createShell({
+    electron: e.electron,
+    argv: ["No1d Swap.exe"],
+    version: "0.8.1",
+    proc: e.proc,
+    modules,
+    deps: {
+      fs: fsx,
+      homedir: customHome,
+      now: () => NOW,
+      post: async (url, body) => {
+        if (url === NOID) {
+          if (body.method === "paranoid_blockCount") return { jsonrpc: "2.0", id: 1, result: 300000 };
+          return { jsonrpc: "2.0", id: 1, result: { height: body.params[0], hash: CHECKPOINT.hash, timestamp: NOW_S - 10 } };
+        }
+        return { jsonrpc: "2.0", id: 1, result: "0xaa36a7" };
+      },
+    },
+  });
+  try {
+    const started = await shell.start();
+    assert.equal(started.state, "running");
+    await tick();
+    assert.ok(capturedMakerDeps);
+    assert.equal(capturedMakerDeps.noidDataDir(), path.join(customHome, ".parano1d", "data"));
+    assert.equal(typeof capturedMakerDeps.askColdKeyConfirm, "function");
+    assert.equal(typeof capturedMakerDeps.askColdRecoverySecret, "function");
+    assert.equal(typeof capturedMakerDeps.chooseRecoveryMethod, "function");
+    assert.equal(await capturedMakerDeps.chooseRecoveryMethod(), "file");
+    assert.equal(await capturedMakerDeps.chooseRecoveryMethod(), "cold-key");
+    assert.equal(await capturedMakerDeps.chooseRecoveryMethod(), "cancel");
+    assert.ok(capturedProgramOpts && capturedProgramOpts.nodeCheck && typeof capturedProgramOpts.nodeCheck.checkHealth === "function");
+    const h = await capturedProgramOpts.nodeCheck.checkHealth({ timeoutMs: 100, relays: [] });
+    assert.equal(h.relays.state, "off");
+  } finally {
+    require.cache[programPath].exports = origProgramExports;
+    if (savedShellModule) require.cache[shellPath] = savedShellModule;
+    else delete require.cache[shellPath];
+    e.cleanup();
+  }
+});
+
+test("audit M5: checkHealth does NOT clobber healthy shared background status on short timeout", async () => {
+  let hangMode = false;
+  const nc = createNodeCheck({
+    settings: baseSettings,
+    autoStart: false,
+    now: () => NOW,
+    post: async (url, body) => {
+      if (hangMode) return new Promise(() => {});
+      if (body.method === "paranoid_blockCount") return { jsonrpc: "2.0", id: 1, result: 300000 };
+      if (body.method === "paranoid_getBlockHeader") return { jsonrpc: "2.0", id: 1, result: { height: body.params[0], hash: CHECKPOINT.hash, timestamp: NOW_S - 10 } };
+      if (body.method === "eth_chainId") return { jsonrpc: "2.0", id: 1, result: "0xaa36a7" };
+      return { jsonrpc: "2.0", id: 1, result: { number: "0x10", timestamp: "0x" + (NOW_S - 5).toString(16), baseFeePerGas: "0x3b9aca00" } };
+    },
+  });
+
+  // First background check establishes healthy shared status with tip 300000
+  await nc.checkOnce();
+  const before = nc.status();
+  assert.equal(before.noid.state, "ok");
+  assert.equal(before.noid.tip, 300000);
+  assert.equal(before.eth.state, "ok");
+
+  // Now simulate hanging RPCs during an explicit short-timeout checkHealth()
+  hangMode = true;
+  const health = await nc.checkHealth({ timeoutMs: 30, relays: [] });
+  assert.equal(health.noid.state, "error");
+  assert.equal(health.noid.tip, null);
+
+  // Shared background status MUST remain completely untouched
+  const after = nc.status();
+  assert.equal(after.noid.state, "ok");
+  assert.equal(after.noid.tip, 300000);
+  assert.equal(after.eth.state, "ok");
+  assert.deepEqual(after, before);
 });

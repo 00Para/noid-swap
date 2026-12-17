@@ -1623,8 +1623,11 @@ test("0.4.1 safety DOM: Sweep UI, backup warnings, maxPriorityFee override, Alic
   assert.equal(page.byId("sol-noid-rpc-secondary").value, "https://noid2.example");
   assert.match(page.byId("sol-noid-rpc-secondary").attrs.placeholder, /required on mainnet/i);
 
-  // 2. Backup warnings shown on Create Swap and Swap Inspector
-  assert.match(textOf(page.byId("sol-create-key-warn")), /NOT included in your backup file \(\.no1dbackup\)/);
+  // 2. Backup warnings shown on Create Swap and Swap Inspector (disk paths tucked out of primary form)
+  const createWarnText = textOf(page.byId("sol-create-key-warn"));
+  assert.match(createWarnText, /NOT included in your backup file \(\.no1dbackup\)/);
+  assert.doesNotMatch(createWarnText, /LOCALAPPDATA|Library\/Application Support|sol\/<swap>\.sol\.json/);
+  assert.match(textOf(page.byId("sol-create-adv-timing")), /Library\/Application Support/);
   assert.match(textOf(page.byId("sol-inspector-key-warn")), /sol\/safe-usdc-1\.sol\.json/);
   assert.match(textOf(page.byId("sol-inspector-key-warn")), /sol-passphrase safe-usdc-1/);
 
@@ -1807,12 +1810,14 @@ test("0.4.1 final polish DOM: renderFundNoidBox precedence fix, live balance box
   assert.match(swPrev, /0\.01202913 SOL \(12029130 lamports\)/);
   assert.match(swPrev, /0\.0000051 SOL \(5100 lamports\)/);
 
-  // 6. Alice .bundle.json copy button copies to clipboard & shows read-only textarea (and handles clipboard failure)
+  // 6. Alice .bundle.json copy button copies to clipboard & shows read-only textarea inside collapsed <details> (and handles clipboard failure)
   assert.ok(page.byId("sol-copy-bundle-btn"));
   await page.byId("sol-copy-bundle-btn").click();
   await page.flush();
   assert.equal(copied.length, 1);
   assert.equal(copied[0], bundleText);
+  assert.equal(page.byId("sol-bundle-export").tag, "details");
+  assert.equal(page.byId("sol-bundle-export").open, false, "raw bundle JSON must start collapsed inside <details>");
   assert.equal(page.byId("sol-bundle-export-text").value, bundleText);
 
   clipboardFail = true;
@@ -1873,8 +1878,10 @@ test("v0.5.0 UX leap: sub-view navigation, openSwap(id), missing-RPC inline prom
   assert.equal(page.byId("sol-view-settings").hidden, true);
   assert.equal(page.byId("sol-tab-swaps").attrs["aria-selected"], "true");
 
-  // Missing RPCs trigger inline prompt with 1-click jump to Settings & RPCs
+  // Missing RPCs trigger inline prompt with 1-click jump to Network tab
   assert.ok(page.byId("sol-rpc-prompt"));
+  assert.equal(textOf(page.byId("sol-rpc-prompt-btn")), "Set up Solana connection");
+  assert.equal(textOf(page.byId("sol-tab-settings")), "Network");
   await page.byId("sol-rpc-prompt-btn").click();
   await page.flush();
   assert.equal(page.window.No1dSol.getState().activeTab, "settings");
@@ -2080,6 +2087,10 @@ test("v0.5.0 UX leap: collapsed Details & Advanced, CSP-safe QR rendering/fallba
   const noidQr = page.byId("sol-qr-noid-root");
   assert.ok(solQr && solQr.tag === "details");
   assert.ok(noidQr && noidQr.tag === "details");
+  assert.equal(solQr.open, false, "Alice receiving address QR starts collapsed");
+  assert.equal(noidQr.open, true, "Active Alice NOID deposit QR expands by default");
+  assert.match(textOf(noidQr), /Send exact amount: 10 NOID/);
+  assert.match(textOf(noidQr), /QR encodes address only — enter exact amount in your wallet/);
   const solSvgs = solQr.all((n) => n.tag === "svg");
   const noidSvgs = noidQr.all((n) => n.tag === "svg");
   assert.equal(solSvgs.length, 1);
@@ -2213,10 +2224,10 @@ test("v0.5.0 Track 1 audit regressions (H-2, M-2, L-2): openSwap clears stale sw
   assert.equal(page.text("sol-review-open-btn"), "Review & Claim 0.1 SOL");
   assert.equal(page.byId("sol-review-open-btn").classList.contains("sol-btn-due"), true);
 
-  // L-2 (QR fold swap scoping): open QR fold on Swap A -> stays closed on Swap B, remembered on Swap A
+  // L-2 (QR fold swap scoping): independent per-swap toggle state alongside active-deposit default open
   const qrA = page.byId("sol-qr-sol-address");
   assert.ok(qrA);
-  assert.equal(qrA.open, false);
+  assert.equal(qrA.open, false, "receiving address QR starts collapsed on Swap A");
   qrA.open = true;
   await qrA.fire("toggle");
 
@@ -2229,11 +2240,19 @@ test("v0.5.0 Track 1 audit regressions (H-2, M-2, L-2): openSwap clears stale sw
   await page.flush();
   assert.equal(page.window.No1dSol.getState().selectedSwapId, "bob-b");
   assert.equal(page.byId("sol-sweep-to").value, "", "H-2: sweep destination address must reset on swap switch");
-  assert.equal(page.byId("sol-qr-sol-address").open, false, "L-2: QR fold open on Swap A must NOT open on Swap B");
+  const qrB = page.byId("sol-qr-sol-address");
+  assert.equal(qrB.open, true, "Active Bob deposit QR on Swap B expands by default");
+  qrB.open = false;
+  await qrB.fire("toggle");
+  assert.equal(qrB.open, false);
 
   await page.window.No1dSol.openSwap("alice-a");
   await page.flush();
-  assert.equal(page.byId("sol-qr-sol-address").open, true, "L-2: Swap A remembers its own QR fold open state");
+  assert.equal(page.byId("sol-qr-sol-address").open, true, "L-2: closing Swap B QR must NOT close Swap A QR (per-swap toggle remembered)");
+
+  await page.window.No1dSol.openSwap("bob-b");
+  await page.flush();
+  assert.equal(page.byId("sol-qr-sol-address").open, false, "L-2: Swap B remembers user closed its QR fold");
 
   // H-2 (stale selectedSwap cleared immediately on openSwap(unloaded) + catch fallback skips error entry)
   const pendingOpen = page.window.No1dSol.openSwap("unloaded-c");
@@ -2415,7 +2434,9 @@ test("v0.5.0 Track 2C: live Deposit & Rent Readiness calculator renders Deposit 
   await page.flush();
 
   assert.ok(page.byId("sol-deposit-plan-card"), "#sol-deposit-plan-card renders on active swap");
+  assert.match(textOf(page.byId("sol-deposit-plan-card")), /Solana deposit check/);
   assert.ok(page.byId("sol-deposit-plan-btn"), "#sol-deposit-plan-btn renders on active swap");
+  assert.equal(textOf(page.byId("sol-deposit-plan-btn")), "Check balance & fees");
   assert.equal(page.byId("sol-deposit-plan-btn").classList.contains("sol-btn-due"), false, "never steals amber --due");
 
   // Missing RPC shows inline error cleanly without firing POST
@@ -3367,6 +3388,9 @@ test("v0.5.0 Track 4C: managed Parano1d deposit box, QR, live NOID balance check
 
   const walletQr = page.byId("sol-qr-noid-wallet");
   assert.ok(walletQr && walletQr.tag === "details");
+  assert.equal(walletQr.open, true, "active built-in NOID swap wallet deposit QR expands by default");
+  assert.match(textOf(walletQr), /Send at least 10 NOID/);
+  assert.match(textOf(walletQr), /QR encodes address only — enter exact amount in your wallet/);
   const qrSvgs = walletQr.all((n) => n.tag === "svg");
   assert.equal(qrSvgs.length, 1);
   assert.equal(qrSvgs[0].attrs.style, undefined, "managed wallet QR SVG must be CSP-safe (no inline style)");

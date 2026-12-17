@@ -28,9 +28,10 @@ use swap_cli::maker::state::{MakerState, OpenMakerSwap};
 use swap_cli::mm_vault_cli::{
     create_vault, fund_htlc_from_vault, fund_htlc_from_vault_checked,
     fund_htlc_from_vault_classified, fund_htlc_from_vault_classified_with_preprove, fund_vault,
-    fund_vault_checked, offline_vault_status, recover_vault, recover_vault_checked,
-    run_mm_vault_cmd, sync_vault, sync_vault_checked, CreateVaultRequest, FundHtlcRequest,
-    FundVaultRequest, PeriodResetPreproveConfig, RecoverVaultRequest,
+    fund_vault_checked, load_noid_key_file, match_vault_wallets, offline_vault_status,
+    recover_vault, recover_vault_checked, run_mm_vault_cmd, sync_vault, sync_vault_checked,
+    CreateVaultRequest, FundHtlcRequest, FundVaultRequest, MatchWalletRequest,
+    PeriodResetPreproveConfig, RecoverVaultRequest,
 };
 use swap_cli::mm_vault_store::{
     read_successor_log, successor_log_path, MmVaultState, VaultTxKind, DEFAULT_MAX_EPOCH_WARN_BLOCKS, MAX_RETAINED_HISTORY,
@@ -43,7 +44,7 @@ use swap_cli::sol_params::{SolAsset, SolProfileName};
 use swap_cli::sol_swapfile::SolSwapPublic;
 use swap_cli::solkey::pubkey_b58;
 use swap_cli::swapfile::{EthParams, SwapPublic};
-use swap_cli::wallet::key::WalletKey;
+use swap_cli::wallet::key::{RecoveryAuthority, WalletFile, WalletKey};
 use swap_cli::wallet::send::verify_plain_intent_bytes;
 use swap_cli::watch::{RpcError, ScriptedRpc};
 
@@ -2577,7 +2578,7 @@ fn wave1_c8_f5_dual_node_preflight_and_header_timestamp_freshness() {
             dry_run: true,
             lock_timeout: Duration::from_secs(5),
         },
-        Some(&recovery_key),
+        Some(&RecoveryAuthority::from_wallet_key(&recovery_key)),
         &rpc1,
         Some(&rpc2),
         &PreflightOptions::default(),
@@ -4336,4 +4337,782 @@ fn v080_m2_post_wait_and_post_prove_f5_divergence_aborts_before_persisting_pendi
     );
     assert!(MmVaultState::load(&vault2_path).unwrap().pending_tx.is_none());
     assert!(ns3.lock().unwrap().submitted_intents.is_empty());
+}
+
+fn write_0600_file(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).unwrap();
+    f.write_all(bytes).unwrap();
+    f.sync_all().unwrap();
+}
+
+fn write_noid_wallet_key_file(path: &Path, master: &[u8; 32]) {
+    let mut raw = Vec::with_capacity(48);
+    raw.extend_from_slice(b"noid_plain_key_1");
+    raw.extend_from_slice(master);
+    write_0600_file(path, &raw);
+}
+
+fn write_recover_fixture(
+    path: &Path,
+    tip: u64,
+    opening_hex: &str,
+    owner_addr: &str,
+    slot: u32,
+    balance: u64,
+    creation_id: u64,
+) {
+    let ts = now_unix_secs().saturating_sub(5);
+    let best_hash = mock_block_hash_for(tip);
+    let fixture = json!({
+        "description": "mm-vault recover dry-run fixture",
+        "calls": [
+            { "method": "paranoid_blockCount", "result": tip },
+            { "method": "paranoid_getEpochAnchor", "result": hex::encode([0x42u8; 32]) },
+            {
+                "method": "paranoid_getContractProtocol",
+                "result": {
+                    "tip_height": tip,
+                    "activation_height": 100_000,
+                    "active_at_next_block": true,
+                    "runtime_available": true,
+                    "next_block_time_seconds": 30,
+                    "abi_version": 3,
+                    "instructions": 16,
+                    "persistent_registers": 2,
+                    "classes": [{
+                        "class": "standard",
+                        "pages": 8,
+                        "live_inputs": 64,
+                        "contract_calls": 4
+                    }]
+                }
+            },
+            { "method": "paranoid_getPeerCount", "result": 8 },
+            {
+                "method": "paranoid_getNodeStatus",
+                "result": {
+                    "synced": true,
+                    "sync_stage": "synced",
+                    "testnet": false,
+                    "mining": false,
+                    "mining_ready": false,
+                    "isolated_mining": false,
+                    "p2p_healthy": true,
+                    "p2p_connected_peers": 8,
+                    "p2p_dispatchable_peers": 8
+                }
+            },
+            {
+                "method": "paranoid_getChainInfo",
+                "result": {
+                    "height": tip,
+                    "best_hash": best_hash,
+                    "active_slot_count": 100_000,
+                    "log_slots": 24
+                }
+            },
+            {
+                "method": "paranoid_getBlockHeader",
+                "result": {
+                    "height": tip,
+                    "hash": best_hash,
+                    "timestamp": ts
+                }
+            },
+            {
+                "method": "paranoid_getObjectStatus",
+                "result": {
+                    "matches_opening": true,
+                    "active_authority": owner_addr,
+                    "tip_height": tip,
+                    "slot": {
+                        "slot_index": slot,
+                        "value": balance,
+                        "creation_id": creation_id,
+                        "owner": owner_addr,
+                        "empty": false
+                    }
+                }
+            },
+            {
+                "method": "paranoid_getObjectInstances",
+                "result": {
+                    "address": owner_addr,
+                    "height": tip,
+                    "tip_hash": best_hash,
+                    "slots": [{
+                        "slot_index": slot,
+                        "value": balance,
+                        "creation_id": creation_id,
+                        "owner": owner_addr,
+                        "empty": false
+                    }],
+                    "next_slot": Value::Null
+                }
+            },
+            {
+                "method": "paranoid_estimateFeeDetailed",
+                "result": {
+                    "fee_micronoid": 5_800,
+                    "n_inputs": 1,
+                    "n_outputs": 1,
+                    "breakdown": { "required_total": 5_800, "relay_floor": 5_800 }
+                }
+            },
+            { "method": "paranoid_getSlotHintsSalted", "result": [900, 901] },
+            { "method": "paranoid_getMempoolStats", "result": { "size": 0, "capacity": 4096, "fee_floor": 5_800 } }
+        ]
+    });
+    let _ = opening_hex;
+    std::fs::write(path, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+}
+
+#[test]
+fn m1_load_noid_key_file_validates_format_perms_and_test_vectors() {
+    let dir = TempDir::new().unwrap();
+    let master = htlc_harness::seq_bytes(0x5a);
+    let good = dir.path().join("wallet.key");
+    write_noid_wallet_key_file(&good, &master);
+
+    let loaded = load_noid_key_file(&good).unwrap();
+    assert_eq!(*loaded.master().bytes(), master);
+
+    // Wrong magic
+    let bad_magic = dir.path().join("bad-magic.key");
+    let mut bad = Vec::from(&b"wrong_magic_1234"[..]);
+    bad.extend_from_slice(&master);
+    write_0600_file(&bad_magic, &bad);
+    assert!(load_noid_key_file(&bad_magic)
+        .unwrap_err()
+        .contains("invalid Parano1d wallet.key format"));
+
+    // Wrong length (47 bytes)
+    let short = dir.path().join("short.key");
+    write_0600_file(&short, &bad[..47]);
+    assert!(load_noid_key_file(&short)
+        .unwrap_err()
+        .contains("invalid Parano1d wallet.key format"));
+
+    // Oversize (> 48 bytes)
+    let long = dir.path().join("long.key");
+    let mut over = Vec::from(&b"noid_plain_key_1"[..]);
+    over.extend_from_slice(&master);
+    over.push(0);
+    write_0600_file(&long, &over);
+    assert!(load_noid_key_file(&long)
+        .unwrap_err()
+        .contains("exceeds limit"));
+
+    // Public test vector and all-zero refused
+    let vec_key = dir.path().join("vec.key");
+    write_noid_wallet_key_file(&vec_key, &htlc_harness::seq_bytes(0));
+    assert!(load_noid_key_file(&vec_key)
+        .unwrap_err()
+        .contains("public test vector"));
+
+    let zero_key = dir.path().join("zero.key");
+    write_noid_wallet_key_file(&zero_key, &[0u8; 32]);
+    assert!(load_noid_key_file(&zero_key)
+        .unwrap_err()
+        .contains("public test vector"));
+
+    // Permissive mode 0644 refused on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let open_mode = dir.path().join("perm644.key");
+        write_noid_wallet_key_file(&open_mode, &master);
+        std::fs::set_permissions(&open_mode, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_noid_key_file(&open_mode)
+            .unwrap_err()
+            .contains("permissions"));
+
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(load_noid_key_file(&link)
+            .unwrap_err()
+            .contains("symlink"));
+    }
+}
+
+#[test]
+fn m1_match_wallet_matches_noid_key_indices_wallet_files_multi_symlinks_and_no_path_leaks() {
+    use swap_cli::swapfile::{KdfParams, Passphrase};
+
+    let dir = TempDir::new().unwrap();
+    let vault_dir = TempDir::new().unwrap();
+    let scan_dir = TempDir::new().unwrap();
+
+    let spending_key = test_wallet_key(0x21);
+    let master_bytes = htlc_harness::seq_bytes(0x73);
+    let recov_master = WalletKey::from_secret(Secret::from_bytes(master_bytes));
+
+    // 1. Vault with recovery_key at index 0 -> matches wallet.key at index 0.
+    let vault0_path = vault_dir.path().join("v0.mm-vault.json");
+    create_vault(&default_create_req(
+        vault0_path.clone(),
+        "v0",
+        &spending_key.address(),
+        &recov_master.address_at(0),
+    ))
+    .unwrap();
+    write_noid_wallet_key_file(&scan_dir.path().join("wallet.key"), &master_bytes);
+
+    let rep0 = match_vault_wallets(&MatchWalletRequest {
+        vault_path: vault0_path.clone(),
+        dir: scan_dir.path().to_path_buf(),
+        max_index: 20,
+    })
+    .unwrap();
+    assert!(rep0.ok);
+    assert!(rep0.unique);
+    assert_eq!(rep0.recovery_address, recov_master.address_at(0).to_bech32());
+    assert_eq!(rep0.matches.len(), 1);
+    assert_eq!(rep0.matches[0].kind, "noid-key");
+    assert_eq!(rep0.matches[0].filename, "wallet.key");
+    assert_eq!(rep0.matches[0].index, Some(0));
+
+    // 2. Non-zero active_index in wallet.meta (index 5) -> matches index 5.
+    let vault5_path = vault_dir.path().join("v5.mm-vault.json");
+    create_vault(&default_create_req(
+        vault5_path.clone(),
+        "v5",
+        &spending_key.address(),
+        &recov_master.address_at(5),
+    ))
+    .unwrap();
+    std::fs::write(
+        scan_dir.path().join("wallet.meta"),
+        serde_json::to_vec(&json!({ "active_index": 5, "next_index": 6 })).unwrap(),
+    )
+    .unwrap();
+
+    let rep5 = match_vault_wallets(&MatchWalletRequest {
+        vault_path: vault5_path.clone(),
+        dir: scan_dir.path().to_path_buf(),
+        max_index: 20,
+    })
+    .unwrap();
+    assert!(rep5.unique);
+    assert_eq!(rep5.matches.len(), 1);
+    assert_eq!(rep5.matches[0].kind, "noid-key");
+    assert_eq!(rep5.matches[0].filename, "wallet.key");
+    assert_eq!(rep5.matches[0].index, Some(5));
+
+    // Even with --max-index 2, wallet.meta active_index=5 (<= 100_000) is always checked directly and matches.
+    let rep_active_direct = match_vault_wallets(&MatchWalletRequest {
+        vault_path: vault5_path.clone(),
+        dir: scan_dir.path().to_path_buf(),
+        max_index: 2,
+    })
+    .unwrap();
+    assert!(rep_active_direct.unique);
+    assert_eq!(rep_active_direct.matches.len(), 1);
+    assert_eq!(rep_active_direct.matches[0].index, Some(5));
+
+    // Without active_index pointing to 5, --max-index 2 does NOT scan past index 2.
+    std::fs::write(
+        scan_dir.path().join("wallet.meta"),
+        r#"{"active_index": 0, "next_index": 6}"#,
+    )
+    .unwrap();
+    let rep_capped = match_vault_wallets(&MatchWalletRequest {
+        vault_path: vault5_path.clone(),
+        dir: scan_dir.path().to_path_buf(),
+        max_index: 2,
+    })
+    .unwrap();
+    assert!(!rep_capped.unique);
+    assert!(rep_capped.matches.is_empty());
+    assert!(!rep_capped.warnings.is_empty());
+
+    // 3. Encrypted .wallet WalletFile matches with index: null; combined with wallet.key gives unique: false.
+    let derived5_wallet = WalletKey::from_secret(Secret::from_bytes(*recov_master.spend_secret_at(5)));
+    // Wait: WalletFile::open checks key.address() == Addr(Derive(m, 0)); for encrypted WalletFile match,
+    // use a WalletKey whose index 0 equals vault0 recovery_address.
+    let _ = derived5_wallet;
+    let pass = Passphrase::new("correct horse battery staple");
+    let wf0 = WalletFile::create(&recov_master, &pass, &KdfParams::fast_for_tests()).unwrap();
+    wf0.save_new(&scan_dir.path().join("cold-backup.wallet")).unwrap();
+
+    // Another unrelated .json WalletFile should not match.
+    let other_key = test_wallet_key(0x88);
+    let wf_other = WalletFile::create(&other_key, &pass, &KdfParams::fast_for_tests()).unwrap();
+    wf_other.save_new(&scan_dir.path().join("unrelated.json")).unwrap();
+
+    let rep_multi = match_vault_wallets(&MatchWalletRequest {
+        vault_path: vault0_path.clone(),
+        dir: scan_dir.path().to_path_buf(),
+        max_index: 20,
+    })
+    .unwrap();
+    assert!(rep_multi.ok);
+    assert!(!rep_multi.unique);
+    assert_eq!(rep_multi.matches.len(), 2);
+    assert_eq!(rep_multi.matches[0].kind, "noid-key");
+    assert_eq!(rep_multi.matches[0].filename, "wallet.key");
+    assert_eq!(rep_multi.matches[0].index, Some(0));
+    assert_eq!(rep_multi.matches[1].kind, "wallet-file");
+    assert_eq!(rep_multi.matches[1].filename, "cold-backup.wallet");
+    assert_eq!(rep_multi.matches[1].index, None);
+
+    // Symlinked .wallet and symlinked wallet.key / directory are refused/skipped without leaking OS paths!
+    #[cfg(unix)]
+    {
+        let evil_link = scan_dir.path().join("symlink.wallet");
+        std::os::unix::fs::symlink(scan_dir.path().join("cold-backup.wallet"), &evil_link).unwrap();
+
+        let rep_sym = match_vault_wallets(&MatchWalletRequest {
+            vault_path: vault0_path.clone(),
+            dir: scan_dir.path().to_path_buf(),
+            max_index: 20,
+        })
+        .unwrap();
+        assert_eq!(rep_sym.matches.len(), 2, "symlink.wallet must not match");
+        assert!(rep_sym
+            .warnings
+            .iter()
+            .any(|w| w.contains("symlink.wallet") && w.contains("symlink")));
+
+        let sym_dir = dir.path().join("sym-scan-dir");
+        std::os::unix::fs::symlink(scan_dir.path(), &sym_dir).unwrap();
+        let err_dir = match_vault_wallets(&MatchWalletRequest {
+            vault_path: vault0_path.clone(),
+            dir: sym_dir,
+            max_index: 20,
+        })
+        .unwrap_err();
+        assert!(err_dir.contains("symlink"));
+
+        // Subdirectory with symlinked wallet.key alone -> skips wallet.key, matches nothing.
+        let key_sym_dir = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(scan_dir.path().join("wallet.key"), key_sym_dir.path().join("wallet.key"))
+            .unwrap();
+        let rep_key_sym = match_vault_wallets(&MatchWalletRequest {
+            vault_path: vault0_path.clone(),
+            dir: key_sym_dir.path().to_path_buf(),
+            max_index: 20,
+        })
+        .unwrap();
+        assert!(rep_key_sym.matches.is_empty());
+        assert!(rep_key_sym
+            .warnings
+            .iter()
+            .any(|w| w.contains("wallet.key") && w.contains("symlink")));
+    }
+
+    // Verify full paths and secret bytes never appear in serialized MatchWalletReport or CLI JSON output!
+    let json_text = serde_json::to_string_pretty(&rep_multi).unwrap();
+    assert!(!json_text.contains(scan_dir.path().to_str().unwrap()));
+    assert!(!json_text.contains(vault_dir.path().to_str().unwrap()));
+    assert!(!json_text.contains(&hex::encode(master_bytes)));
+    assert!(json_text.contains("\"index\": null"));
+
+    // End-to-end CLI invocation of `swap-cli mm-vault match-wallet --json`
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_swap-cli"))
+        .args([
+            "mm-vault",
+            "match-wallet",
+            "--vault",
+            vault0_path.to_str().unwrap(),
+            "--dir",
+            scan_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("spawn swap-cli match-wallet");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["unique"], false);
+    assert_eq!(parsed["matches"].as_array().unwrap().len(), 2);
+    assert!(!stdout.contains(scan_dir.path().to_str().unwrap()));
+    assert!(!stdout.contains(&hex::encode(master_bytes)));
+}
+
+#[test]
+fn m1_recover_supports_key_file_and_secret_stdin_with_non_zero_indices_and_strict_rejections() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let spending_key = test_wallet_key(0x21);
+    let master0_bytes = htlc_harness::seq_bytes(0x61);
+    let master0 = WalletKey::from_secret(Secret::from_bytes(master0_bytes));
+    let master3_bytes = htlc_harness::seq_bytes(0x62);
+    let master3 = WalletKey::from_secret(Secret::from_bytes(master3_bytes));
+    let wrong_bytes = htlc_harness::seq_bytes(0x63);
+
+    let key0_path = dir.path().join("recov0.key");
+    write_noid_wallet_key_file(&key0_path, &master0_bytes);
+    let key3_path = dir.path().join("recov3.key");
+    write_noid_wallet_key_file(&key3_path, &master3_bytes);
+    let wrong_key_path = dir.path().join("wrong.key");
+    write_noid_wallet_key_file(&wrong_key_path, &wrong_bytes);
+
+    let pass_file = dir.path().join("pass.txt");
+    write_0600_file(&pass_file, b"unused-passphrase\n");
+
+    let bin = env!("CARGO_BIN_EXE_swap-cli");
+
+    // Helper to create a funded vault at RECOVER_AT + 1 with matching fixture.
+    let setup_vault = |name: &str, recov_addr: &Address| -> (PathBuf, PathBuf) {
+        let vp = dir.path().join(format!("{name}.mm-vault.json"));
+        let created = create_vault(&default_create_req(
+            vp.clone(),
+            name,
+            &spending_key.address(),
+            recov_addr,
+        ))
+        .unwrap();
+        let mut st = MmVaultState::load(&vp).unwrap();
+        st.current_slot = Some(77);
+        st.current_creation_id = Some(101);
+        st.current_balance_micronoid = 50_000_000;
+        st.accounting.vault_balance_micronoid = 50_000_000;
+        st.accounting.last_noid_tip = RECOVER_AT;
+        st.save(&vp).unwrap();
+        let fp = dir.path().join(format!("{name}.fixture.json"));
+        write_recover_fixture(
+            &fp,
+            RECOVER_AT + 1,
+            &created.initial_opening_hex,
+            &created.root_address,
+            77,
+            50_000_000,
+            101,
+        );
+        (vp, fp)
+    };
+
+    let (v0_path, f0_path) = setup_vault("recov-idx0", &master0.address_at(0));
+    let (v3_path, f3_path) = setup_vault("recov-idx3", &master3.address_at(3));
+
+    // 1. CLI --recovery-key-file succeeds at index 0 (dry-run via fixture).
+    let args0: Vec<String> = [
+        "recover",
+        "--vault",
+        v0_path.to_str().unwrap(),
+        "--recovery-key-file",
+        key0_path.to_str().unwrap(),
+        "--noid-fixture",
+        f0_path.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    run_mm_vault_cmd(&args0).expect("recover with --recovery-key-file index 0");
+
+    // 2. CLI --recovery-key-file succeeds at non-zero index 3 (both with --recovery-index 3 and scan).
+    let args3_hint: Vec<String> = [
+        "recover",
+        "--vault",
+        v3_path.to_str().unwrap(),
+        "--recovery-key-file",
+        key3_path.to_str().unwrap(),
+        "--recovery-index",
+        "3",
+        "--noid-fixture",
+        f3_path.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    run_mm_vault_cmd(&args3_hint).expect("recover with --recovery-key-file --recovery-index 3");
+
+    let args3_scan: Vec<String> = [
+        "recover",
+        "--vault",
+        v3_path.to_str().unwrap(),
+        "--recovery-key-file",
+        key3_path.to_str().unwrap(),
+        "--noid-fixture",
+        f3_path.to_str().unwrap(),
+        "--dry-run",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    run_mm_vault_cmd(&args3_scan).expect("recover with --recovery-key-file scanning index 3");
+
+    // 3. Direct recover_vault_checked with non-zero RecoveryAuthority submits & verifies live proof!
+    let ns = Arc::new(Mutex::new(MockNodeState::new(RECOVER_AT + 1)));
+    let st3 = MmVaultState::load(&v3_path).unwrap();
+    ns.lock().unwrap().set_object_slot(
+        &st3.current_opening_hex,
+        &st3.current_root_address,
+        77,
+        50_000_000,
+        101,
+    );
+    let rpc = make_rpc(Arc::clone(&ns));
+    let sub = RpcSubmitter(&rpc);
+    let nodes: [(&str, &dyn IntentSubmitter); 1] = [("mock", &sub)];
+    let (auth3, idx3) = RecoveryAuthority::from_master_matching(
+        &master3,
+        &master3.address_at(3),
+        Some(3),
+        20,
+    )
+    .unwrap();
+    assert_eq!(idx3, 3);
+    let live_rep = recover_vault_checked(
+        &RecoverVaultRequest {
+            vault_path: v3_path.clone(),
+            retry_pending: false,
+            dry_run: false,
+            lock_timeout: Duration::from_secs(5),
+        },
+        Some(&auth3),
+        &rpc,
+        None,
+        &PreflightOptions::default(),
+        &nodes,
+    )
+    .expect("live recover_vault_checked at non-zero index 3");
+    assert!(live_rep.ok);
+    assert_eq!(live_rep.recovery_recipient, master3.address_at(3).to_bech32());
+    assert_eq!(live_rep.submit.as_ref().unwrap().verdict, "sent");
+
+    // Reset v3_path without pending_tx for CLI --recovery-secret-stdin tests below.
+    let (v3_cli_path, f3_cli_path) = setup_vault("recov-stdin-idx3", &master3.address_at(3));
+
+    // 4. Subprocess --recovery-secret-stdin succeeds at index 0 AND non-zero index 3 with whitespace padding!
+    let run_stdin = |args: &[&str], stdin_bytes: &[u8]| -> std::process::Output {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn swap-cli");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_bytes)
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let hex0 = hex::encode(master0_bytes);
+    let out0 = run_stdin(
+        &[
+            "mm-vault",
+            "recover",
+            "--vault",
+            v0_path.to_str().unwrap(),
+            "--recovery-secret-stdin",
+            "--noid-fixture",
+            f0_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        hex0.as_bytes(),
+    );
+    assert!(
+        out0.status.success(),
+        "stdin index 0 failed: {}",
+        String::from_utf8_lossy(&out0.stderr)
+    );
+    let rep0_json: Value = serde_json::from_slice(&out0.stdout).unwrap();
+    assert_eq!(rep0_json["ok"], true);
+    assert_eq!(
+        rep0_json["recovery_recipient"],
+        master0.address_at(0).to_bech32()
+    );
+    assert!(!String::from_utf8_lossy(&out0.stdout).contains(&hex0));
+
+    // Whitespace-padded 64-hex for index 3 (leading/trailing spaces, tabs, internal newline).
+    let hex3 = hex::encode(master3_bytes);
+    let padded_hex3 = format!("  \t{} \n  {} \r\n", &hex3[..32], &hex3[32..]);
+    let out3 = run_stdin(
+        &[
+            "mm-vault",
+            "recover",
+            "--vault",
+            v3_cli_path.to_str().unwrap(),
+            "--recovery-secret-stdin",
+            "--noid-fixture",
+            f3_cli_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        padded_hex3.as_bytes(),
+    );
+    assert!(
+        out3.status.success(),
+        "stdin index 3 failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let rep3_json: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(rep3_json["ok"], true);
+    assert_eq!(
+        rep3_json["recovery_recipient"],
+        master3.address_at(3).to_bech32()
+    );
+    assert!(!String::from_utf8_lossy(&out3.stdout).contains(&hex3));
+
+    // 5. Rejections:
+    // 5a. Wrong key file & wrong stdin secret
+    let wrong_key_err = run_mm_vault_cmd(&[
+        "recover".into(),
+        "--vault".into(),
+        v0_path.to_str().unwrap().into(),
+        "--recovery-key-file".into(),
+        wrong_key_path.to_str().unwrap().into(),
+        "--noid-fixture".into(),
+        f0_path.to_str().unwrap().into(),
+        "--dry-run".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        wrong_key_err.contains("does not derive"),
+        "{wrong_key_err}"
+    );
+
+    let wrong_hex = hex::encode(wrong_bytes);
+    let out_wrong_stdin = run_stdin(
+        &[
+            "mm-vault",
+            "recover",
+            "--vault",
+            v0_path.to_str().unwrap(),
+            "--recovery-secret-stdin",
+            "--noid-fixture",
+            f0_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+        wrong_hex.as_bytes(),
+    );
+    assert!(!out_wrong_stdin.status.success());
+    let wrong_stderr = String::from_utf8_lossy(&out_wrong_stdin.stderr);
+    assert!(wrong_stderr.contains("does not derive"), "{wrong_stderr}");
+    assert!(!wrong_stderr.contains(&wrong_hex));
+
+    // 5b. Reject --recovery-secret-stdin combined with --recovery-wallet (and --passphrase-*)
+    let wallet_dummy = dir.path().join("dummy.wallet");
+    let conflict_err = run_mm_vault_cmd(&[
+        "recover".into(),
+        "--vault".into(),
+        v0_path.to_str().unwrap().into(),
+        "--recovery-secret-stdin".into(),
+        "--recovery-wallet".into(),
+        wallet_dummy.to_str().unwrap().into(),
+    ])
+    .unwrap_err();
+    assert!(conflict_err.contains("at most one"), "{conflict_err}");
+
+    let pass_conflict_key = run_mm_vault_cmd(&[
+        "recover".into(),
+        "--vault".into(),
+        v0_path.to_str().unwrap().into(),
+        "--recovery-key-file".into(),
+        key0_path.to_str().unwrap().into(),
+        "--passphrase-file".into(),
+        pass_file.to_str().unwrap().into(),
+    ])
+    .unwrap_err();
+    assert!(
+        pass_conflict_key.contains("cannot be used with"),
+        "{pass_conflict_key}"
+    );
+
+    let pass_conflict_stdin = run_mm_vault_cmd(&[
+        "recover".into(),
+        "--vault".into(),
+        v0_path.to_str().unwrap().into(),
+        "--recovery-secret-stdin".into(),
+        "--passphrase-stdin".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        pass_conflict_stdin.contains("cannot be used with"),
+        "{pass_conflict_stdin}"
+    );
+
+    // 5c. Reject secret flags on argv (--recovery-key-hex, --master-secret, --seed, --seed-phrase, --mnemonic)
+    for flag in [
+        "--recovery-key-hex",
+        "--master-secret",
+        "--seed",
+        "--seed-phrase",
+        "--mnemonic",
+    ] {
+        let sentinel = "TOPSECRET_ARGV_VALUE_999";
+        let err_sep = run_mm_vault_cmd(&[
+            "recover".into(),
+            "--vault".into(),
+            v0_path.to_str().unwrap().into(),
+            flag.into(),
+            sentinel.into(),
+        ])
+        .unwrap_err();
+        assert!(err_sep.contains("never accepted on the command line"), "{flag}: {err_sep}");
+        assert!(!err_sep.contains(sentinel));
+
+        let err_eq = run_mm_vault_cmd(&[
+            "recover".into(),
+            "--vault".into(),
+            v0_path.to_str().unwrap().into(),
+            format!("{flag}={sentinel}"),
+        ])
+        .unwrap_err();
+        assert!(err_eq.contains("never accepted on the command line"), "{flag}=: {err_eq}");
+        assert!(!err_eq.contains(sentinel));
+    }
+
+    // 5d. Reject public test vector & all-zero on --recovery-secret-stdin
+    let pub_vec_hex = hex::encode(htlc_harness::seq_bytes(0));
+    let out_pub_vec = run_stdin(
+        &[
+            "mm-vault",
+            "recover",
+            "--vault",
+            v0_path.to_str().unwrap(),
+            "--recovery-secret-stdin",
+            "--noid-fixture",
+            f0_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+        pub_vec_hex.as_bytes(),
+    );
+    assert!(!out_pub_vec.status.success());
+    let pub_vec_err = String::from_utf8_lossy(&out_pub_vec.stderr);
+    assert!(pub_vec_err.contains("public test vector"), "{pub_vec_err}");
+
+    let all_zero_hex = "00".repeat(32);
+    let out_zero = run_stdin(
+        &[
+            "mm-vault",
+            "recover",
+            "--vault",
+            v0_path.to_str().unwrap(),
+            "--recovery-secret-stdin",
+            "--noid-fixture",
+            f0_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+        all_zero_hex.as_bytes(),
+    );
+    assert!(!out_zero.status.success());
+    let zero_err = String::from_utf8_lossy(&out_zero.stderr);
+    assert!(zero_err.contains("public test vector"), "{zero_err}");
 }

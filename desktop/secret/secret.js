@@ -72,6 +72,24 @@ var TEXTS = {
     submit: "Recover NOID",
     cancel: "Cancel",
   },
+  "cold-key-confirm": {
+    title: "Recover with local Parano1d wallet",
+    lines: [
+      "Your local Parano1d wallet matches this retired vault's cold recovery address, so no password is needed.",
+      "Confirm to sweep the remaining NOID back to your cold recovery address.",
+    ],
+    submit: "Recover NOID",
+    cancel: "Cancel",
+  },
+  "cold-secret": {
+    title: "Parano1d recovery key",
+    lines: [
+      "Paste or type your 64-character Parano1d recovery key for the cold address on this vault. Sent only to the local recovery tool — never saved to disk or shown to the main app.",
+    ],
+    field: { name: "text", label: "Parano1d recovery key", type: "password" },
+    submit: "Recover NOID",
+    cancel: "Cancel",
+  },
   "backup-adopt": {
     title: "Use this recovery code?",
     lines: ["This computer will use the code you just typed from now on. The code it showed you earlier is no longer needed."],
@@ -116,15 +134,15 @@ function buildModel(payload) {
       cancel: g.cancel,
     };
   }
-  if (p.type === "text" && Object.prototype.hasOwnProperty.call(TEXTS, p.kind) && p.kind !== "say" && p.kind !== "groups" && p.kind !== "recovery-code" && p.kind !== "backup-adopt") {
+  if (p.type === "text" && Object.prototype.hasOwnProperty.call(TEXTS, p.kind) && TEXTS[p.kind] && TEXTS[p.kind].field) {
     var x = TEXTS[p.kind];
     if (p.kind === "fallback-new" && p.again === true) {
       return { type: "text", kind: p.kind, title: x.title, lines: ["Type the same passphrase a second time."], code: [], fields: [x.fieldAgain], submit: "Save", cancel: x.cancel };
     }
     return { type: "text", kind: p.kind, title: x.title, lines: x.lines, code: [], fields: [x.field], submit: x.submit, cancel: x.cancel };
   }
-  if (p.type === "confirm" && p.kind === "backup-adopt") {
-    var c = TEXTS["backup-adopt"];
+  if (p.type === "confirm" && (p.kind === "backup-adopt" || p.kind === "cold-key-confirm")) {
+    var c = TEXTS[p.kind];
     return { type: "confirm", kind: p.kind, title: c.title, lines: c.lines, code: [], fields: [], submit: c.submit, cancel: c.cancel };
   }
   if (p.type === "say") {

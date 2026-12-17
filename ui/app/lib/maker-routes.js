@@ -104,7 +104,11 @@ function createMakerRoutes({ getMaker, unsafe }) {
         case "/api/maker/recover-retired-vault": {
           const fn = body && typeof body.filename === "string" && /^[A-Za-z0-9._-]{1,120}\.json$/.test(body.filename) && !body.filename.includes("..") ? body.filename : null;
           if (!fn) return Promise.resolve({ status: 400, body: { error: "filename: a retired vault file name" } });
-          return guarded((m) => m.recoverRetiredVault(fn));
+          const rawMode = body.mode;
+          if (rawMode !== undefined && rawMode !== "auto" && rawMode !== "file" && rawMode !== "cold-key" && rawMode !== "retry-pending") {
+            return Promise.resolve({ status: 400, body: { error: "mode: auto, file, cold-key, or retry-pending" } });
+          }
+          return guarded((m) => (rawMode ? m.recoverRetiredVault(fn, { mode: rawMode }) : m.recoverRetiredVault(fn)));
         }
         case "/api/maker/clear-halt": {
           const h = hashOf(body);

@@ -1326,3 +1326,261 @@ test("H4 & M12 re-audit: INSUFFICIENT_CLAIM_GAS downgrades green Live hero to am
   assert.ok(step3Card, "Step 3 Go live card exists");
   assert.equal(step3Card.className.split(/\s+/).includes("done"), false, "Step 3 Go live must NOT be marked done when halted");
 });
+
+test("M1 UI: cold recovery tip, matched local wallet pill, Use recovery key button, and plain-English retired vault copy", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const recoverPosts = [];
+  const retired = {
+    vaults: [
+      {
+        filename: "vault-matched.json",
+        vaultId: "maker-mainnet-2001",
+        currentRoot: "o1" + "a".repeat(58),
+        recoveryAddress: "o1" + "c".repeat(58),
+        recoverAt: 3000,
+        blocksLeft: 0,
+        unlocked: true,
+        closed: false,
+        hasPendingTx: false,
+        liveBalanceNoid: "25",
+        cachedBalanceNoid: "25",
+        hasMatchedLocalWallet: true,
+        matchedWalletKind: "noid-key",
+      },
+    ],
+  };
+  const status = {
+    draft: null, configHash: null, liveHash: null, armed: false, live: false, engineRunning: false, quoting: false,
+    paused: [], halted: false, haltReasons: [], activeSwaps: [], needsYou: [], budgetNote: "",
+  };
+  const page = await loadPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: { hotWallet: "o1" + "q".repeat(58), ethHotWallet: "0x" + "12".repeat(20) } }),
+      "GET /api/maker/retired-vaults": () => ({ status: 200, body: retired }),
+      "POST /api/maker/recover-retired-vault": (_u, body) => {
+        recoverPosts.push(body);
+        return { status: 200, body: { ok: true, txid: "f".repeat(64), sweptNoid: "25" } };
+      },
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+
+  const root = page.byId("lp-root");
+  assert.match(
+    textOf(root),
+    /Tip: use an address from your official Parano1d wallet on this computer for 1-click recovery when the vault expires, or a separate wallet for cold storage\./,
+  );
+  const card = root.querySelector(".lp-retired-card");
+  assert.ok(card);
+  const txt = textOf(card);
+  assert.match(txt, /Old vaults stay listed here until their remaining NOID returns to your cold wallet\./);
+  assert.match(txt, /Local wallet matched/);
+
+  const recoverBtn = card.all((n) => n.tag === "button" && textOf(n).trim() === "Recover 25 NOID…")[0];
+  const keyBtn = card.all((n) => n.tag === "button" && textOf(n).trim() === "Use recovery key…")[0];
+  assert.ok(recoverBtn && keyBtn, "both primary recover button and secondary Use recovery key button render");
+
+  await recoverBtn.click();
+  await page.flush();
+  await keyBtn.click();
+  await page.flush();
+  assert.deepEqual(recoverPosts, [{ filename: "vault-matched.json" }, { filename: "vault-matched.json", mode: "cold-key" }]);
+});
+
+test("M2-LP: Step 2 renders inline CSP-safe SVG QR cards only on Send funds here addresses, never on vaultRoot or coldRecoveryAddress", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const qrSrc = fs.readFileSync(path.join(APP, "lib", "qr.js"), "utf8");
+  const HOT_NOID = "o1" + "q".repeat(58);
+  const HOT_ETH = "0x" + "12".repeat(20);
+  const VAULT_ROOT = "o1" + "r".repeat(58);
+  const COLD_REC = "o1" + "z".repeat(58);
+  const status = {
+    draft: { network: "mainnet", assets: ["ETH"], budgetNoid: "100", perSwapCapNoid: "10", spreadBps: 75, coldRecoveryAddress: COLD_REC, priceUrl: "", vaultWindowDays: 7 },
+    configHash: null, liveHash: null, armed: false, live: false, engineRunning: false, quoting: false,
+    paused: [], halted: false, haltReasons: [], activeSwaps: [], needsYou: [], budgetNote: "",
+  };
+  let addrs = { hotWallet: HOT_NOID, ethHotWallet: HOT_ETH, vaultRoot: VAULT_ROOT, vaultFunded: false };
+  const page = await loadPage({
+    patch(ctx) {
+      vm.runInContext(qrSrc, ctx, { filename: "lib/qr.js" });
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: addrs }),
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+
+  const root = page.byId("lp-root");
+  const sendTier = root.querySelector(".lp-tier-send");
+  const managedTier = root.querySelector(".lp-tier-managed");
+  const hasClass = (n, cls) => String(n.className || "").split(/\s+/).includes(cls);
+  const sendQrs = sendTier.all((n) => hasClass(n, "deposit-qr"));
+  const managedQrs = managedTier.all((n) => hasClass(n, "deposit-qr"));
+  assert.equal(sendQrs.length, 2, "Send funds here renders 2 SVG QR cards (NOID + ETH)");
+  assert.equal(managedQrs.length, 0, "Managed by vault (vaultRoot + coldRecoveryAddress) MUST never render QRs");
+  assert.equal(sendQrs[0].getAttribute("data-qr-addr"), HOT_NOID);
+  assert.equal(sendQrs[1].getAttribute("data-qr-addr"), HOT_ETH);
+  for (const qr of sendQrs) {
+    const svg = qr.querySelector("svg.qr-svg");
+    assert.ok(svg, "inline SVG QR rendered");
+    assert.equal(svg.getAttribute("style"), null, "zero inline styles on SVG QR");
+    assert.match(textOf(qr), /QR encodes address only — enter exact amount in your wallet/);
+  }
+
+  // Empty hotWallet omits its QR cleanly
+  addrs = { hotWallet: null, ethHotWallet: HOT_ETH, vaultRoot: VAULT_ROOT, vaultFunded: false };
+  await page.intervals.find((i) => i.ms === 5000).f();
+  await page.flush();
+  const sendQrsAfter = root.querySelector(".lp-tier-send").all((n) => hasClass(n, "deposit-qr"));
+  assert.equal(sendQrsAfter.length, 1);
+  assert.equal(sendQrsAfter[0].getAttribute("data-qr-addr"), HOT_ETH);
+});
+
+test("M3-LP: NoidErrorTranslate surfaces calm plain-English guidance + auto-retry + fail-closed alerts across hero, banners, activeSwaps, and retired recovery", async () => {
+  const { loadPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const etSrc = fs.readFileSync(path.join(APP, "lib", "errortranslate.js"), "utf8");
+  const LIVE = "ab".repeat(32);
+  let status = {
+    draft: { network: "mainnet", assets: ["ETH"], budgetNoid: "100", perSwapCapNoid: "10", spreadBps: 75, coldRecoveryAddress: "o1" + "z".repeat(58), priceUrl: "", vaultWindowDays: 7 },
+    liveConfig: { network: "mainnet", assets: ["ETH"], budgetNoid: "100", perSwapCapNoid: "10", spreadBps: 75, vaultWindowDays: 7 },
+    configHash: LIVE, liveHash: LIVE, armed: true, live: true, engineRunning: true, quoting: false,
+    paused: [], halted: true, haltReasons: ["curl: (28) Operation timed out after 10000 ms"],
+    lastError: "MAY_HAVE_SENT: transaction timed out here and may still settle",
+    lastErrorAt: Date.now(),
+    activeSwaps: [
+      {
+        swap_id: "1122334455667788",
+        asset: "ETH",
+        network: "sepolia",
+        phase: "created",
+        noid: "5",
+        needs_you: false,
+        funding_refusal_count: 1,
+        funding_last_refusal: "FUNDING_REFUSED",
+      },
+    ],
+    needsYou: [],
+    budgetNote: "",
+  };
+  const retired = {
+    vaults: [
+      {
+        filename: "vault-err.json",
+        vaultId: "maker-mainnet-5000",
+        recoveryAddress: "o1" + "c".repeat(58),
+        recoverAt: 3000,
+        blocksLeft: 0,
+        unlocked: true,
+        closed: false,
+        hasPendingTx: false,
+        liveBalanceNoid: "10",
+        cachedBalanceNoid: "10",
+      },
+    ],
+  };
+  const page = await loadPage({
+    patch(ctx) {
+      vm.runInContext(etSrc, ctx, { filename: "lib/errortranslate.js" });
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: status }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: { hotWallet: "o1" + "q".repeat(58), ethHotWallet: "0x" + "12".repeat(20), vaultFunded: true } }),
+      "GET /api/maker/retired-vaults": () => ({ status: 200, body: retired }),
+      "POST /api/maker/recover-retired-vault": () => ({ status: 502, body: { error: "recovery failed: curl: (7) Failed to connect to node" } }),
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+
+  const root = page.byId("lp-root");
+  // Halted engine hero translates raw curl timeout cleanly, NEVER claims "Retrying automatically",
+  // ALWAYS preserves "Your offers were withdrawn", and keeps raw curl in .lp-hero-tech
+  const hero = root.querySelector(".lp-hero");
+  assert.match(textOf(hero), /Could not reach a blockchain node just now\./);
+  assert.match(textOf(hero), /Your offers were withdrawn/);
+  assert.doesNotMatch(textOf(hero), /retrying automatically/i);
+  assert.match(textOf(hero.querySelector(".lp-hero-tech")), /curl: \(28\) Operation timed out/);
+
+  // Banners translated fail-closed MAY_HAVE_SENT as red alert banner (no auto-retry) with raw error in .lp-tech
+  const badBanner = root.querySelector(".lp-live").querySelector(".lp-banner.bad");
+  assert.ok(badBanner, "MAY_HAVE_SENT renders fail-closed bad alert banner");
+  assert.match(textOf(badBanner), /Do not send this step again until you verify the transaction on chain in Details\./);
+  assert.match(textOf(badBanner.querySelector(".lp-tech")), /MAY_HAVE_SENT/);
+
+  // Active swaps refusal translated raw FUNDING_REFUSED while keeping raw code in .lp-tech
+  const refBox = root.querySelector(".lp-swap-refusal");
+  assert.match(textOf(refBox), /Funding check refused — nothing was sent/);
+  assert.match(textOf(refBox.querySelector(".lp-tech")), /FUNDING_REFUSED/);
+
+  // One-shot retired vault recovery translates curl error cleanly, NEVER claims "Retrying automatically",
+  // and keeps raw error in .lp-tech
+  const recBtn = root.querySelector(".lp-retired-card").all((n) => n.tag === "button" && textOf(n).trim() === "Recover 10 NOID…")[0];
+  await recBtn.click();
+  await page.flush();
+  const recCard = root.querySelector(".lp-retired-card");
+  const recBanner = recCard.querySelector(".lp-banner.bad");
+  assert.ok(recBanner);
+  assert.match(textOf(recBanner), /Could not reach a blockchain node just now\./);
+  assert.doesNotMatch(textOf(recBanner), /retrying automatically/i);
+  assert.match(textOf(recBanner.querySelector(".lp-tech")), /curl: \(7\) Failed to connect/);
+
+  // Details also preserves full lastError
+  const detailsBox = root.querySelector(".lp-details");
+  assert.match(textOf(detailsBox), /Last error.*MAY_HAVE_SENT/);
+});
+
+test("audit M1: retired vault with hasPendingTx shows Retry pending recovery button wired to mode='retry-pending'", async () => {
+  const { loadPage: loadLpPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const posted = [];
+  const page = await loadLpPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: { live: false, halted: false, haltReasons: [] } }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: { hotWallet: "o1" + "q".repeat(58), ethHotWallet: "0x" + "12".repeat(20), vaultFunded: false } }),
+      "GET /api/maker/retired-vaults": () => ({
+        status: 200,
+        body: {
+          vaults: [
+            {
+              filename: "pending-vault.json",
+              vaultId: "v-pending",
+              recoveryAddress: "o1" + "r".repeat(58),
+              recoverAt: 100,
+              unlocked: true,
+              closed: false,
+              hasPendingTx: true,
+              liveBalanceNoid: "10",
+            },
+          ],
+        },
+      }),
+      "POST /api/maker/recover-retired-vault": (_url, body) => {
+        posted.push(body);
+        return { status: 200, body: { ok: true, txid: "ff".repeat(32), sweptNoid: "10" } };
+      },
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+  const card = page.byId("lp-root").querySelector(".lp-retired-card");
+  const retryBtn = card.all((n) => n.tag === "button" && textOf(n).trim() === "Retry pending recovery")[0];
+  assert.ok(retryBtn, "hasPendingTx retired vault must render Retry pending recovery button");
+  await retryBtn.click();
+  await page.flush();
+  assert.deepEqual(posted, [{ filename: "pending-vault.json", mode: "retry-pending" }]);
+});

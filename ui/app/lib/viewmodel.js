@@ -8,10 +8,28 @@
  * spending action whose parameters were withheld (read-only tick) is never turned into a command.
  */
 (function (root, factory) {
-  if (typeof module === "object" && module.exports) module.exports = factory(require("./phases"), require("./enginetext"));
-  else root.NoidView = factory(root.NoidPhases, root.NoidEngineText);
-})(typeof self !== "undefined" ? self : this, function (P, E) {
+  if (typeof module === "object" && module.exports) {
+    let et = null;
+    try {
+      et = require("./errortranslate");
+    } catch {
+      et = null;
+    }
+    module.exports = factory(require("./phases"), require("./enginetext"), et);
+  } else root.NoidView = factory(root.NoidPhases, root.NoidEngineText, root.NoidErrorTranslate || null);
+})(typeof self !== "undefined" ? self : this, function (P, E, ET) {
   "use strict";
+
+  const getET = () => {
+    if (ET && typeof ET.translate === "function") return ET;
+    const g = typeof window !== "undefined" ? window : typeof self !== "undefined" ? self : typeof globalThis !== "undefined" ? globalThis : null;
+    return g && g.NoidErrorTranslate && typeof g.NoidErrorTranslate.translate === "function" ? g.NoidErrorTranslate : null;
+  };
+  const makeAlarm = (level, id, text) => {
+    const et = getET();
+    const translated = et ? et.translate(text, { alarmId: id, level }) : null;
+    return translated ? { level, id, text, raw_text: text, translated } : { level, id, text };
+  };
 
   const BLOCK_S = 30; // Parano1d nominal block time; shown as "≈"
   const FINAL_BLOCKS = 19; // claim target margin: final at inclusion + 18 and the recovery opens at D, so include by D − 19
@@ -779,14 +797,17 @@
   }
 
   // ------------------------------------------------------------ alarms
+  const TICK_ERR_RE = /error|refus|fail|timed?\s*out|timeout|curl|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|HTTP\s*(?:429|502|503|504)|4444|pruned|not known to (?:this|the) node|revert/i;
+
   function alarmsFor(role, tick, loop, tickAge, errText, tickError, terms, deadlines, now, finished, tickWriting, restored) {
     const al = [];
-    const add = (level, id, text) => al.push({ level, id, text });
+    const add = (level, id, text) => al.push(makeAlarm(level, id, text));
     if (tickError) add("danger", "tick-unreadable", `The last tick file cannot be read: ${tickError}`);
     // The loop's helper empties the tick file and writes it again 10 to 20 s later: the server then keeps the last complete tick. Not a fault.
     if (tickWriting) add("info", "tick-writing", tick ? "The tick file is being rewritten right now. This page shows the last complete tick (see its age above); a spend waits for the new one." : "The tick file is being rewritten right now and no complete tick has been read yet: wait a few seconds.");
     if (!tick) {
       if (!tickError && !tickWriting) add("attn", "no-tick", "No tick file yet. The engine has not run, or the run folder is wrong.");
+      if (errText && TICK_ERR_RE.test(errText)) add("attn", "tick-err", `The tick's stderr says: ${errText.split("\n")[0].slice(0, 200)}`);
       return al;
     }
     if (tickAge !== null) {
@@ -858,7 +879,7 @@
       const last = loop.entries[loop.entries.length - 1];
       if (last.exit_code !== 0) add("attn", "loop-exit", `The last loop tick exited with code ${last.exit_code}.`);
     }
-    if (errText && /error|refus|fail/i.test(errText)) add("attn", "tick-err", `The tick's stderr says: ${errText.split("\n")[0].slice(0, 200)}`);
+    if (errText && TICK_ERR_RE.test(errText)) add("attn", "tick-err", `The tick's stderr says: ${errText.split("\n")[0].slice(0, 200)}`);
     // deadlines
     for (const d of deadlines || []) {
       if (d.state === "closing" && (d.id === "reveal_cutoff" || d.id === "d" || d.id === "claim_target")) add("warn", "closing-" + d.id, `${d.label}: closing (${d.kind === "height" ? "≈ " + fmtDur(d.seconds_left) : fmtDur(d.seconds_left)} left).`);
@@ -1379,17 +1400,17 @@
     const otherRole = role === "alice" ? "bob" : "alice";
     const note = (r) => (machines.inferred ? "There are no tick or loop files for " + nameOf(r) + " in this run folder, so " + nameOf(r) + " probably runs on another machine. That is not a problem. If this machine drives both roles, start the watch loop." : nameOf(r) + " runs on another machine: this console does not tick or spend for " + nameOf(r) + ", and what is missing here for that role is not a problem.");
     if (machines && machines[role] === "other" && !tick) {
-      alarms = [{ level: "info", id: "other-machine", text: note(role) }];
+      alarms = [makeAlarm("info", "other-machine", note(role))];
       status = "remote";
     } else if (machines && machines[otherRole] === "other") {
-      alarms = alarms.concat([{ level: "info", id: "other-machine", text: "The other role (" + nameOf(otherRole) + ") " + (machines.inferred ? "probably runs on another machine (no tick or loop files for it here)" : "runs on another machine") + ": its file and ticks are not used here, and nothing it is missing is a problem." }]);
+      alarms = alarms.concat([makeAlarm("info", "other-machine", "The other role (" + nameOf(otherRole) + ") " + (machines.inferred ? "probably runs on another machine (no tick or loop files for it here)" : "runs on another machine") + ": its file and ticks are not used here, and nothing it is missing is a problem.")]);
     }
 
     if (tick && coins.instances.length && (phaseId === "aborted" || (role === "alice" && phaseId === "created" && act && act.kind === "abort"))) {
-      alarms = alarms.concat([{ level: "attn", id: "coins-after-abort", text: `Aborted with coins at the contract: the last tick lists ${coins.instances.length} instance${coins.instances.length === 1 ? "" : "s"} (${coins.instances.map((i) => i.amount_text + " NOID").join(", ")}). See "Coins at the contract" below and the engine's notes.` }]);
+      alarms = alarms.concat([makeAlarm("attn", "coins-after-abort", `Aborted with coins at the contract: the last tick lists ${coins.instances.length} instance${coins.instances.length === 1 ? "" : "s"} (${coins.instances.map((i) => i.amount_text + " NOID").join(", ")}). See "Coins at the contract" below and the engine's notes.`)]);
     }
-    if (terms.custodian_warning) alarms = alarms.concat([{ level: "warn", id: "bsc-custodian-risk", text: terms.custodian_warning }]);
-    if (production) alarms = [{ level: "danger", id: "production", text: PRODUCTION_TEXT }].concat(alarms);
+    if (terms.custodian_warning) alarms = alarms.concat([makeAlarm("warn", "bsc-custodian-risk", terms.custodian_warning)]);
+    if (production) alarms = [makeAlarm("danger", "production", PRODUCTION_TEXT)].concat(alarms);
     const heldParams = intent && intent.intent && intent.intent.params ? intent.intent.params : null;
     const timeline = phaseId ? timelineFor(role, phaseId, copyCtx) : null;
     const clock = clockFor(dl.rows, commandKind);

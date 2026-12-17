@@ -486,6 +486,7 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
       },
       invalidate: () => nodeCheck.invalidate(),
       recheck: () => nodeCheck.recheck(),
+      checkHealth: (opts) => nodeCheck.checkHealth(opts),
     };
     const program = createProgram({
       version,
@@ -593,6 +594,7 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
         }
       };
       const makerWindow = () => (windowCtl && !windowCtl.isDestroyed() ? windowCtl.window : null);
+      const resolveHome = () => (typeof deps.homedir === "function" ? deps.homedir() : deps.homedir) || os.homedir();
       program.maker = mod("makercontrol").createMakerControl({
         dataDir,
         tools: program.tools,
@@ -605,10 +607,11 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
         withSettings: withMakerSettings,
         rpcPost: deps.post || httpPost,
         revealFile: electron.shell && typeof electron.shell.showItemInFolder === "function" ? (p) => electron.shell.showItemInFolder(p) : undefined,
+        noidDataDir: () => path.join(resolveHome(), ".parano1d", "data"),
         chooseRecoveryWallet: async () => {
-          const home = nodeos.homedir();
+          const home = resolveHome();
           const noidData = path.join(home, ".parano1d", "data");
-          const defaultPath = nodefs.existsSync(noidData) ? noidData : home;
+          const defaultPath = fs.existsSync(noidData) ? noidData : home;
           const parent = makerWindow();
           const opts = {
             title: "Select your Parano1d cold recovery wallet file",
@@ -620,6 +623,24 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
           return r.filePaths[0];
         },
         askColdWalletPass: secretUi ? () => secretUi.askText({ kind: "cold-wallet" }) : undefined,
+        askColdKeyConfirm: secretUi ? () => secretUi.askConfirm({ kind: "cold-key-confirm" }) : undefined,
+        askColdRecoverySecret: secretUi ? () => secretUi.askText({ kind: "cold-secret" }) : undefined,
+        chooseRecoveryMethod: async () => {
+          const parent = makerWindow();
+          const opts = {
+            type: "question",
+            title: "Recover NOID",
+            message: "How would you like to recover NOID?",
+            buttons: ["Select wallet file…", "Enter recovery key", "Cancel"],
+            defaultId: 0,
+            cancelId: 2,
+            noLink: true,
+          };
+          const r = await (parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts));
+          if (r && r.response === 0) return "file";
+          if (r && r.response === 1) return "cold-key";
+          return "cancel";
+        },
         dialog: {
           // the confirmation is the main process's own dialog: the page cannot answer it
           confirm: async (o) => {

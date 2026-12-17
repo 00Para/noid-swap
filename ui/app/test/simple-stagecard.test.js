@@ -1109,3 +1109,201 @@ test("M10 & H3: unstarted abort has zero green milestones, pre-reveal refund doe
   assert.equal(lostPlan.kind, "look");
   assert.equal(lostPlan.stage, -1);
 });
+
+// ---------------------------------------------------------------- M3: Plain-English error translation + Details preservation
+
+async function openSwapWithET(id, payloadFn, extra = {}) {
+  const vm = require("node:vm");
+  const etSrc = fs.readFileSync(path.join(__dirname, "..", "lib", "errortranslate.js"), "utf8");
+  const page = await loadPage({
+    patch(sb) {
+      vm.runInContext(etSrc, sb, { filename: "lib/errortranslate.js" });
+    },
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog() }),
+      "GET /api/run": () => ({ status: 200, body: payloadFn(id === F.SWAP_B ? "bob" : "alice") }),
+      ...extra,
+    }),
+  });
+  const rows = page.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"));
+  await rows[id === F.SWAP_B ? 1 : 0].click();
+  await page.flush();
+  return page;
+}
+
+test("M3: stage card translates raw curl/RPC/watcher/job errors to calm 1-line guidance + auto-retry chip while Details preserves raw stderr", async () => {
+  // 1. tick-err with raw curl: (7) + credential URL -> calm card + Retrying automatically chip, raw verbatim stderr in Details (#op-view / #alarms)
+  const rawCurl = "curl: (7) Failed to connect to http://alice:secret123@127.0.0.1:8545: Connection refused";
+  const tickErrPage = await openSwapWithET(F.SWAP_A, (r) => {
+    const p = cardPayload(r, { phase: "funding_final", line_match: { hex: HEX, at: NOW }, autopilot: { alice: ON("alice"), bob: null }, status: status("alice") });
+    p.roles.alice.err_text = rawCurl;
+    return p;
+  });
+  assert.equal(head(tickErrPage), "Something needs a look");
+  assert.equal(detailsOpen(tickErrPage), true);
+  assert.match(card(tickErrPage), /Could not reach a blockchain node just now/);
+  assert.doesNotMatch(card(tickErrPage), /curl: \(7\)|secret123|The tick's stderr says:/);
+  const retryChip = tickErrPage.byId("pg-card").querySelector(".sc-retry-chip");
+  assert.ok(retryChip, "renders auto-retry badge on card");
+  assert.equal(retryChip.textContent, "Retrying automatically");
+  assert.match(squash(tickErrPage.text("alarms")), /The tick's stderr says: curl: \(7\) Failed to connect to http:\/\/alice:secret123@127\.0\.0\.1:8545: Connection refused/);
+
+  // 2. second-Ethereum with /usr/bin/curl timeout -> calm backup-node message + Checking nodes automatically chip, raw text preserved in Details
+  const secErr = "eth watcher (second node): transport: /usr/bin/curl failed with exit code 28: Operation timed out";
+  const secPage = await openSwapWithET(F.SWAP_B, (r) => cardPayload(r, { phase: "locked", line_match: { hex: HEX, at: NOW }, tick: { eth: { second_error: secErr } } }));
+  assert.equal(head(secPage), "Something needs a look");
+  assert.match(card(secPage), /Waiting for both backup nodes to agree on the same chain state/);
+  assert.doesNotMatch(card(secPage), /\/usr\/bin\/curl|exit code 28/);
+  assert.equal(secPage.byId("pg-card").querySelector(".sc-retry-chip").textContent, "Checking nodes automatically");
+  assert.match(squash(secPage.text("alarms")), /The second Ethereum node could not be read: eth watcher \(second node\): transport: \/usr\/bin\/curl failed with exit code 28/);
+
+  // 3. lastSendJob with nothing_sent: true + raw 4444 pruned history j.error + explicit next_retry_s countdown
+  const jobPage = await openSwapWithET(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "funding_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: null, bob: ON("bob") },
+      status: status("bob"),
+      jobs: [
+        F.job("setup"),
+        F.job("wallet-setup-bob"),
+        F.job("send-lock", { ok: false, exit_code: 3, nothing_sent: true, label: "Lock the ETH", error: "eth watcher: 4444 pruned history on getLock", next_retry_s: 15 }),
+      ],
+    }),
+  );
+  assert.match(above(jobPage), /Refused, nothing sent \(exit 3\)\./);
+  assert.match(above(jobPage), /Waiting for the Ethereum node to index the latest block/);
+  assert.doesNotMatch(above(jobPage), /4444 pruned history/);
+  assert.equal(jobPage.byId("pg-card").querySelector(".sc-retry-chip").textContent, "Retrying in 15 s");
+  assert.match(squash(jobPage.text("actions")), /4444 pruned history on getLock/);
+
+  // 4. waiting_reason with node lag -> calm status + Auto-retrying chip
+  const waitLag = await openSwapWithET(F.SWAP_A, (r) =>
+    cardPayload(r, {
+      phase: "funding_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice", { waiting_reason: "NODE_LAG: parano1d tip block is 900 s old" }), bob: null },
+      status: status("alice"),
+    }),
+  );
+  assert.match(card(waitLag), /Waiting for your chain node to finish syncing/);
+  assert.doesNotMatch(card(waitLag), /NODE_LAG/);
+  assert.equal(waitLag.byId("pg-card").querySelector(".sc-retry-chip").textContent, "Auto-retrying");
+});
+
+test("M3: fail-closed alerts (SECRET_PUBLIC_REVERTED, MAY_HAVE_SENT, ALERT:, held, hashlock-mismatch) NEVER downgrade or show auto-retry", async () => {
+  // 1. SECRET_PUBLIC_REVERTED in send-reveal job
+  const secretPub = await openSwapWithET(F.SWAP_A, (r) =>
+    cardPayload(r, {
+      phase: "lock_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice"), bob: null },
+      status: status("alice"),
+      jobs: [
+        F.job("setup"),
+        F.job("wallet-setup-alice"),
+        F.job("send-reveal", { ok: false, exit_code: 3, label: "Reveal the secret", error: "the claim was MINED AND REVERTED: it paid nobody and the SECRET IS PUBLIC", next_retry_s: 10 }),
+      ],
+    }),
+  );
+  assert.match(above(secretPub), /MINED AND REVERTED.*SECRET IS PUBLIC/);
+  assert.equal(secretPub.byId("pg-card").querySelector(".sc-retry-chip"), null);
+
+  // 2. MAY_HAVE_SENT / timed_out send job with raw curl error -> stays fail-closed, NO auto-retry chip
+  const timed = await openSwapWithET(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "funding_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: null, bob: ON("bob") },
+      status: status("bob"),
+      jobs: [
+        F.job("setup"),
+        F.job("wallet-setup-bob"),
+        F.job("send-lock", { ok: false, exit_code: null, timed_out: true, label: "Lock the ETH", error: "curl: (28) Operation timed out", next_retry_s: 5 }),
+      ],
+    }),
+  );
+  assert.match(above(timed), /may still have sent the transaction\. Do not send it again/);
+  assert.doesNotMatch(above(timed), /curl: \(28\)/);
+  assert.equal(timed.byId("pg-card").querySelector(".sc-retry-chip"), null);
+
+  // 3. ALERT: + hashlock-mismatch -> fail-closed look, Details open, zero auto-retry chip
+  const alertPage = await openSwapWithET(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "locked",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: null, bob: ON("bob") },
+      status: status("bob"),
+      tick: {
+        lock: { ...mkLock(), hashlock: "0x" + "11".repeat(32) },
+        notes: ["ALERT: a reorg removed your claim; send it again before D"],
+      },
+    }),
+  );
+  assert.equal(head(alertPage), "Something needs a look");
+  assert.equal(detailsOpen(alertPage), true);
+  assert.match(above(alertPage), /A reorg removed your claim; send it again before the deadline/);
+  assert.match(above(alertPage), /hashlock differs from the bundle's/);
+  assert.equal(alertPage.byId("pg-card").querySelector(".sc-retry-chip"), null);
+
+  // 4. Held step with do NOT send it -> stays held fail-closed
+  const held = { status: "held", intent: { action: "lock_eth", decided_at: NOW - 40, params: { amount_wei: "1000000000000000" }, phase_at_decision: "funding_final" } };
+  const heldPage = await openSwapWithET(F.SWAP_B, (r) =>
+    cardPayload(r, {
+      phase: "funding_final",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: null, bob: ON("bob") },
+      status: status("bob"),
+      tick: { intent: held, action: { action: "wait", reason: "the lock was decided earlier; do NOT send it: the producer screen refuses it now" }, notes: ["held: fresh decision was wait"] },
+    }),
+  );
+  assert.equal(head(heldPage), "Something needs a look");
+  assert.match(above(heldPage), /do not send it/i);
+  assert.match(above(heldPage), /do NOT send it: the producer screen refuses it now/);
+  assert.equal(heldPage.byId("pg-card").querySelector(".sc-retry-chip"), null);
+
+  // 5. Bare MAY_HAVE_SENT on send-reveal MUST NOT falsely claim "secret is public" (mined and reverted)
+  const revealMaySentPage = await openSwapWithET(F.SWAP_A, (r) =>
+    cardPayload(r, {
+      phase: "locked",
+      line_match: { hex: HEX, at: NOW },
+      autopilot: { alice: ON("alice"), bob: null },
+      status: status("alice"),
+      jobs: [{ id: "send-reveal", label: "Claim ETH", state: "done", ok: false, exit_code: 1, nothing_sent: false, error: "MAY_HAVE_SENT" }],
+    }),
+  );
+  assert.equal(head(revealMaySentPage), "Something needs a look");
+  assert.match(above(revealMaySentPage), /may have been sent/i);
+  assert.doesNotMatch(above(revealMaySentPage), /mined and reverted|secret is public/i);
+  assert.equal(revealMaySentPage.byId("pg-card").querySelector(".sc-retry-chip"), null);
+});
+
+test("M3: graceful fallback without NoidErrorTranslate and zero CSP violations", async () => {
+  // Without NoidErrorTranslate loaded, stagecard + viewmodel still work cleanly
+  const fallback = await loadPage({
+    skipErrorTranslate: true,
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog() }),
+      "GET /api/run": () => ({
+        status: 200,
+        body: cardPayload("bob", {
+          phase: "locked",
+          line_match: { hex: HEX, at: NOW },
+          tick: { eth: { second_error: "connection refused" } },
+        }),
+      }),
+    }),
+  });
+  const rows = fallback.byId("pg-root").all((n) => n.tag === "button" && n.className.includes("pg-row"));
+  await rows[1].click();
+  await fallback.flush();
+  assert.equal(head(fallback), "Something needs a look");
+  assert.match(card(fallback), /The second Ethereum node could not be read: connection refused/);
+
+  // Zero CSP sinks in errortranslate.js, viewmodel.js, stagecard.js
+  for (const rel of ["lib/errortranslate.js", "lib/viewmodel.js", "stagecard.js"]) {
+    const src = fs.readFileSync(path.join(__dirname, "..", rel), "utf8");
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+    assert.doesNotMatch(code, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|setAttribute\(\s*["']style|\bon\w+\s*=\s*["']|XMLHttpRequest/, rel);
+  }
+});

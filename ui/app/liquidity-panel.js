@@ -46,7 +46,9 @@
     for (const [k, v] of Object.entries(attrs || {})) {
       if (v === null || v === undefined || v === false) continue;
       if (k === "class") node.className = v;
-      else if (k === "text") node.textContent = String(v);
+      else if (k === "dataset" && v && typeof v === "object") {
+        if (node.dataset && typeof node.dataset === "object") Object.assign(node.dataset, v);
+      } else if (k === "text") node.textContent = String(v);
       else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
       else if (k === "checked") node.checked = true;
       else if (k === "disabled") {
@@ -495,16 +497,45 @@
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   }
 
+  function etApi() {
+    return typeof window !== "undefined" && window.NoidErrorTranslate && typeof window.NoidErrorTranslate.translate === "function"
+      ? window.NoidErrorTranslate
+      : null;
+  }
+
+  const CRITICAL_ET_CATEGORIES = new Set([
+    "secret_public_reverted",
+    "may_have_sent",
+    "engine_alert",
+    "engine_anomaly",
+    "engine_alarm",
+    "held_intent",
+    "node_lag_persistent",
+    "opening_mismatch",
+    "hashlock_mismatch",
+    "chain_mismatch",
+    "many_instances",
+    "many_locks",
+    "file_behind_chain",
+    "deadline_passed",
+    "permanent_refusal",
+    "tick_unreadable",
+    "production_readonly",
+    "chain_event",
+    "loop_stopped",
+  ]);
+
   /**
-   * An engine or program message made readable: { text, details }. text: one sentence in plain words; details: the technical lines, each once
-   * (the engine joins reasons with "; " and repeats them; the program cuts a message at 200 characters, so a cut repeat is dropped too), without
-   * the "swap-cli failed: error:" prefixes, a unix time shown as a clock time. The page shows text and folds the details away.
+   * An engine or program message made readable: { text, details, guidance, autoRetry, retryLabel, failClosed, tone, category, translated }.
+   * text: one sentence in plain words; details: deduplicated technical lines (unix times shown as clock times).
    */
-  function errorView(raw) {
+  function errorView(raw, opts = {}) {
     const t = String(raw || "").replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+    const et = etApi();
     const details = [];
     for (let part of t.split(/;\s+|\s+\|\s+/)) {
       part = part.replace(/^(?:(?:swap-cli failed|error|Error)\s*:\s*)+/, "").replace(/\b1[6-9]\d{8}\b/g, (x) => clockOf(Number(x))).trim();
+      if (et && typeof et.sanitizeErrorText === "function") part = et.sanitizeErrorText(part);
       if (!part) continue;
       const low = part.toLowerCase();
       if (details.some((d) => d.toLowerCase().startsWith(low) || d.toLowerCase() === low)) continue;
@@ -517,7 +548,26 @@
     else if (LAG_RE.test(t)) text = `${cap1(plain)}. Offers wait for the next ${EVM_LAG_RE.test(t) ? evmNameOf() : "NOID"} block and come back by themselves.`;
     else if (/^ALERT\b/.test(t)) text = "A swap needs your attention: see Active swaps.";
     else if (plain === "a safety check failed") text = /refused|not allowed|forbidden|409|403/i.test(t) ? "The program refused this." : "Something went wrong. The details below say what failed.";
-    return { text, details: details.length === 1 && details[0] === text ? [] : details };
+
+    const tr = et ? et.translate(t, opts) : null;
+    const critical = Boolean(tr && tr.failClosed === true && CRITICAL_ET_CATEGORIES.has(tr.category));
+    const useEt = Boolean(tr && (critical || (plain === "a safety check failed" && tr.category && tr.category !== "unknown")));
+    if (useEt && tr.summary) text = tr.summary;
+    const ctx = opts && opts.context && typeof opts.context === "object" ? opts.context : {};
+    const noAutoRetry = Boolean(ctx.halted || ctx.oneShot);
+    const failClosed = Boolean(tr && tr.failClosed);
+    const autoRetry = failClosed || noAutoRetry ? false : Boolean(tr && tr.autoRetry);
+    return {
+      text,
+      details: !useEt && details.length === 1 && details[0] === text ? [] : details,
+      guidance: useEt && tr.guidance ? tr.guidance : null,
+      autoRetry,
+      retryLabel: autoRetry && tr && tr.retryLabel ? tr.retryLabel : null,
+      failClosed,
+      tone: tr && tr.tone ? tr.tone : "warn",
+      category: tr && tr.category ? tr.category : "unknown",
+      translated: useEt,
+    };
   }
 
   /** A banner: the plain sentence, then (folded) the technical lines. */
@@ -525,7 +575,14 @@
     return el(
       "div",
       { class: `lp-banner ${kind}`, role: kind === "bad" ? "alert" : "status" },
-      el("p", { class: "lp-banner-text", text: when ? `${view.text} (${when})` : view.text }),
+      el(
+        "p",
+        { class: "lp-banner-text" },
+        when ? `${view.text} (${when})` : view.text,
+        view.translated && view.autoRetry && view.retryLabel ? " " : null,
+        view.translated && view.autoRetry && view.retryLabel ? el("span", { class: "lp-pill warn", text: view.retryLabel }) : null,
+      ),
+      view.translated && view.guidance ? el("p", { class: "lp-muted lp-small lp-banner-guidance", text: view.guidance }) : null,
       view.details.length ? el("details", { class: "lp-tech" }, el("summary", { text: "Technical details" }), el("ul", {}, view.details.map((d) => el("li", { text: d })))) : null,
     );
   }
@@ -595,6 +652,7 @@
       ui._waitCode = null;
     }
     const showTransientWait = Boolean(s.live && s.waiting && ui._waitFirstAt > 0 && nowMs - ui._waitFirstAt >= 25_000);
+    let heroRetryPill = null;
     if (ui.pollFailures >= 6) {
       tone = "bad";
       title = "Lost connection to maker engine";
@@ -603,11 +661,20 @@
       tone = "bad";
       title = "Stopped for safety";
       const rawHalt = (s.haltReasons || []).filter((x) => typeof x === "string" && x.trim());
-      const ev = errorView(rawHalt.join("; "));
+      const ev = errorView(rawHalt.join("; "), { context: { halted: true } });
       const mapped = bestReason(rawHalt);
       const firstClean = ev.details.find((x) => !/^[A-Z0-9_]+$/.test(x.trim())) || ev.details[0] || "";
-      const why = mapped === "a safety check failed" && firstClean ? cap1(firstClean.slice(0, 180)) : cap1(mapped);
-      line = `${why}${/[.!?]$/.test(why) ? "" : "."} Your offers were withdrawn; active swaps go on.`;
+      const why = mapped !== "a safety check failed"
+        ? cap1(mapped)
+        : ev.translated
+          ? ev.text
+          : firstClean
+            ? cap1(firstClean.slice(0, 180))
+            : cap1(mapped);
+      const withdrawnNote = "Your offers were withdrawn; active swaps go on.";
+      line = ev.translated && ev.guidance
+        ? `${why}${/[.!?]$/.test(why) ? "" : "."} ${withdrawnNote} ${ev.guidance}`
+        : `${why}${/[.!?]$/.test(why) ? "" : "."} ${withdrawnNote}`;
     } else if (ui.pollFailures >= 3) {
       tone = "warn";
       title = "Connection interrupted";
@@ -649,8 +716,12 @@
     } else if (s.live && showTransientWait) {
       tone = "warn";
       title = "Waiting";
-      const why = cap1(bestReason([s.waiting.code, ...(s.waiting.reasons || [])]));
+      const rawWait = [s.waiting.code, ...(s.waiting.reasons || [])].filter((x) => typeof x === "string" && x.trim());
+      const mappedWait = bestReason(rawWait);
+      const waitEv = mappedWait === "a safety check failed" ? errorView(rawWait.join("; ")) : null;
+      const why = waitEv && waitEv.translated ? waitEv.text : cap1(mappedWait);
       line = `${why}${/[.!?]$/.test(why) ? "" : "."} Your offers come back by themselves when it clears.`;
+      if (waitEv && waitEv.translated && waitEv.autoRetry && waitEv.retryLabel) heroRetryPill = waitEv.retryLabel;
     } else if (s.live && isLowClaimGas(s)) {
       tone = "warn";
       title = "Low ETH gas";
@@ -698,7 +769,12 @@
         "div",
         { class: "lp-hero-main" },
         el("span", { class: "lp-dot", "aria-hidden": "true" }),
-        el("div", { class: "lp-hero-text" }, el("div", { class: "lp-hero-title", text: title }), el("p", { class: "lp-hero-line" }, line)),
+        el(
+          "div",
+          { class: "lp-hero-text" },
+          el("div", { class: "lp-hero-title", text: title }, heroRetryPill ? " " : null, heroRetryPill ? el("span", { class: "lp-pill warn", text: heroRetryPill }) : null),
+          el("p", { class: "lp-hero-line" }, line),
+        ),
         stepper(),
       ),
       s.live && d
@@ -794,8 +870,14 @@
     if (s.lastError) {
       const v = errorView(s.lastError);
       // the status line already says it (a halt or the NOID-block wait for the same reason): no second banner
-      const said = (s.halted && plainReason(s.lastError) === bestReason(s.haltReasons)) || (lagWait(s) && LAG_RE.test(s.lastError));
-      if (!said) out.push(messageBanner("warn", v, Number.isSafeInteger(s.lastErrorAt) ? `at ${clockOf(Math.floor(s.lastErrorAt / 1000)).slice(0, 5)}` : null));
+      const lastPlain = plainReason(s.lastError);
+      const haltPlain = bestReason(s.haltReasons);
+      const sameHalt = lastPlain !== "a safety check failed"
+        ? lastPlain === haltPlain
+        : v.text === errorView((s.haltReasons || []).join("; ")).text;
+      const said = (s.halted && sameHalt) || (lagWait(s) && LAG_RE.test(s.lastError));
+      const bannerKind = v.failClosed && v.tone === "danger" ? "bad" : "warn";
+      if (!said) out.push(messageBanner(bannerKind, v, Number.isSafeInteger(s.lastErrorAt) ? `at ${clockOf(Math.floor(s.lastErrorAt / 1000)).slice(0, 5)}` : null));
     } else if (isLowClaimGas(s)) {
       out.push(el("p", { class: "lp-banner warn", role: "status", text: plainReason("INSUFFICIENT_CLAIM_GAS") }));
     }
@@ -821,6 +903,38 @@
   function balancePill(amount, asset, coin) {
     if (amount === null || amount === undefined || amount === "") return null;
     return el("span", { class: `lp-bal-pill lp-bal-${coin}` }, el("span", { class: "lp-bal-num", text: String(amount) }), " ", el("span", { class: `lp-bal-unit lp-c-${coin}`, text: asset }));
+  }
+
+  /** CSP-safe inline SVG QR card via window.No1dQr.renderSvgElement (address-only). No-ops cleanly when unavailable. */
+  function fundingQrCard(coin, address) {
+    const raw = typeof address === "string" ? address.trim() : "";
+    if (!raw) return null;
+    if (typeof window === "undefined" || !window.No1dQr || typeof window.No1dQr.renderSvgElement !== "function") return null;
+    if (typeof document === "undefined" || !document) return null;
+    let svg = null;
+    try {
+      svg = window.No1dQr.renderSvgElement(document, raw, { label: `${String(coin || "").toUpperCase()} deposit address QR` });
+    } catch {
+      return null;
+    }
+    if (!svg) return null;
+    const coinLow = String(coin || "").toLowerCase();
+    return el(
+      "div",
+      {
+        class: "deposit-qr lp-deposit-qr",
+        dataset: { qrCoin: coinLow, qrAddr: raw },
+        "data-qr-coin": coinLow,
+        "data-qr-addr": raw,
+      },
+      el("div", { class: "deposit-qr-svg" }, svg),
+      el(
+        "div",
+        { class: "deposit-qr-meta" },
+        el("span", { class: "deposit-qr-title", text: "Scan from mobile wallet" }),
+        el("span", { class: "deposit-qr-note", text: "QR encodes address only — enter exact amount in your wallet" }),
+      ),
+    );
   }
 
   /** One address as a key-value row: what it is (badge + live balance) on the left, the address and clean Copy button on the right. */
@@ -857,6 +971,7 @@
           value && typeof H.copyButton === "function" ? H.copyButton(value, text, "Copy", { icon: true }) : null,
         ),
         hint ? el("div", { class: opts.warnHint ? "lp-kv-warn-hint lp-small" : "lp-muted lp-small", text: hint }) : null,
+        opts.qr === true ? fundingQrCard(coin, value) : null,
       ),
     );
   }
@@ -915,6 +1030,7 @@
             "noid",
             a.hotWallet ? ["send-noid", "Send NOID here"] : ["pending", "Not made yet"],
             balancePill(a.hotWalletBalanceNoid, "NOID", "noid"),
+            { qr: true },
           ),
           addressRow(
             ["ETH", " fee address"],
@@ -923,6 +1039,7 @@
             "eth",
             a.ethHotWallet ? ["send-eth", "Send ETH for gas"] : ["pending", "Not made yet"],
             balancePill(a.ethHotBalanceEth, "ETH", "eth"),
+            { qr: true },
           ),
         ),
       ),
@@ -1055,6 +1172,7 @@
         attrs.unit ? el("span", { class: `lp-unit${attrs.unit === "NOID" ? " lp-c-noid" : ""}`, "aria-hidden": "true", text: attrs.unit }) : null,
       ),
       attrs.hint ? el("span", { class: "lp-hint", text: attrs.hint }) : null,
+      attrs.tip ? el("span", { class: "lp-hint lp-cold-tip", text: attrs.tip }) : null,
     );
   }
 
@@ -1269,7 +1387,12 @@
         ),
       ),
       durationBlock,
-      input("lp-cold", "Return address (Parano1d)", "coldRecoveryAddress", { placeholder: "o1…", wide: true, hint: "Unsold NOID can only be swept here after the vault ends." }),
+      input("lp-cold", "Return address (Parano1d)", "coldRecoveryAddress", {
+        placeholder: "o1…",
+        wide: true,
+        hint: "Unsold NOID can only be swept here after the vault ends.",
+        tip: "Tip: use an address from your official Parano1d wallet on this computer for 1-click recovery when the vault expires, or a separate wallet for cold storage.",
+      }),
       priceFold,
       s.autoSecondNode
         ? el(
@@ -1437,12 +1560,22 @@
               const sev = w.needs_you ? "bad" : "warn";
               const phaseInfo = swapPhaseView(w, isFunded, refused);
               const view = refused && w.funding_last_refusal ? errorView(w.funding_last_refusal) : null;
+              const plain = refused && w.funding_last_refusal ? plainReason(w.funding_last_refusal) : null;
+              const reasonPart = plain === "a safety check failed" && view && view.translated
+                ? view.text
+                : plain
+                  ? `${plain}.`
+                  : "";
               const summary = refused
                 ? w.funding_last_refusal
-                  ? `Vault refused funding${w.funding_refusal_count > 1 ? ` (${w.funding_refusal_count}×)` : ""}: ${plainReason(w.funding_last_refusal)}.`
+                  ? `Vault refused funding${w.funding_refusal_count > 1 ? ` (${w.funding_refusal_count}×)` : ""}: ${reasonPart}`
                   : `Vault refused funding (${w.funding_refusal_count}×).`
                 : null;
-              const retryNote = refused && !w.needs_you && Number.isSafeInteger(w.funding_retry_after) ? ` Next retry at ${clockOf(w.funding_retry_after)}.` : "";
+              const retryNote = refused && !w.needs_you && Number.isSafeInteger(w.funding_retry_after)
+                ? ` Next retry at ${clockOf(w.funding_retry_after)}.`
+                : refused && view && view.translated && view.autoRetry && view.retryLabel
+                  ? ` ${view.retryLabel}.`
+                  : "";
               return el(
                 "li",
                 { class: `lp-swap-item ${phaseInfo.tone}` },
@@ -1479,6 +1612,7 @@
                       "div",
                       { class: `lp-swap-refusal ${sev}`, role: sev === "bad" ? "alert" : "status" },
                       el("p", { class: "lp-banner-text", text: `${summary}${retryNote}` }),
+                      view && view.translated && view.guidance ? el("p", { class: "lp-muted lp-small lp-banner-guidance", text: view.guidance }) : null,
                       view && view.details.length
                         ? el("details", { class: "lp-tech" }, el("summary", { text: "Technical details" }), el("ul", {}, view.details.map((d) => el("li", { text: d }))))
                         : null,
@@ -1494,7 +1628,9 @@
             "ul",
             { class: "lp-list" },
             needs.map((n) => {
-              const reasonText = cap1(plainReason(n.reason));
+              const pr = plainReason(n.reason);
+              const ev = pr === "a safety check failed" ? errorView(n.reason) : null;
+              const reasonText = cap1(ev && ev.translated ? ev.text : pr);
               return el(
                 "li",
                 {},
@@ -1524,6 +1660,7 @@
       if (v !== null && v !== undefined && v !== "") rows.push(el("dt", { text: k }), el("dd", { text: String(v) }));
     };
     if (s.halted) add("Halt reasons", errorView((s.haltReasons || []).join("; ")).details.join("; "));
+    if (s.lastError) add("Last error", errorView(s.lastError).details.join("; "));
     if (s.waiting) add("Waiting on", errorView([s.waiting.code, ...(s.waiting.reasons || [])].join("; ")).details.join("; "));
     if (s.nodeLag) add(`${lagNode(s).name} node behind since`, `${clockOf(s.nodeLag.since)}${s.nodeLag.reason ? ` (${errorView(s.nodeLag.reason).details.join("; ")})` : ""}`);
     add("Prices", s.priceSource === "built-in" ? "built-in: SafeTrade NOID/USDT (via api.noidium.com) and Kraken" : s.priceSource);
@@ -1538,6 +1675,25 @@
     ];
   }
 
+  async function startRetiredRecovery(filename, mode = null) {
+    ui.recover = { filename, busy: true, error: null, result: null };
+    render();
+    try {
+      const body = mode ? { filename, mode } : { filename };
+      const res = await api("POST", "/api/maker/recover-retired-vault", body);
+      if (res && res.cancelled) {
+        ui.recover = null;
+      } else {
+        ui.recover = { filename, busy: false, error: null, result: res || { ok: true } };
+        toast("Vault recovery transaction sent.");
+        await refresh();
+      }
+    } catch (e) {
+      ui.recover = { filename, busy: false, error: (e && e.message) || "Vault recovery failed.", result: null };
+    }
+    render();
+  }
+
   function retiredVaultsCard() {
     const list = ui.retiredVaults || [];
     if (!list.length) return null;
@@ -1548,7 +1704,7 @@
         "div",
         { class: "lp-retired-head" },
         el("h3", { id: "lp-h-retired", text: `Retired vaults (${list.length})` }),
-        el("p", { class: "lp-muted lp-small", text: "Previous vaults remain tracked here until their remaining NOID is swept back to your cold recovery address." }),
+        el("p", { class: "lp-muted lp-small", text: "Old vaults stay listed here until their remaining NOID returns to your cold wallet." }),
       ),
       ui.retiredVaultsFailures >= 3 ? el("p", { class: "lp-banner warn", role: "status", text: "Retired vault balances could not be refreshed — displayed balances may be stale." }) : null,
       el(
@@ -1568,8 +1724,9 @@
           const recoverCmd = `swap-cli mm-vault recover --vault "<retired-folder>/${safeFile}" --recovery-wallet "<cold.wallet>" --noid-rpc <url> --noid-rpc-2 <url> --transport curl`;
           const canRecover = !v.closed && !v.hasPendingTx && v.unlocked === true && (bal == null || Number(bal) > 0);
           const rec = ui.recover && ui.recover.filename === v.filename ? ui.recover : null;
-          const recBanner = rec && rec.error
-            ? el("p", { class: "lp-banner bad", role: "alert", text: rec.error })
+          const recErrView = rec && rec.error ? errorView(rec.error, { context: { oneShot: true } }) : null;
+          const recBanner = recErrView
+            ? messageBanner("bad", recErrView, null)
             : rec && rec.result
               ? el(
                   "div",
@@ -1592,6 +1749,7 @@
                   ? balancePill(bal, "NOID", "noid")
                   : el("span", { class: "lp-pill muted", text: "Balance unavailable" }),
               el("span", { class: `lp-badge ${statusBadge[0]}`, text: statusBadge[1] }),
+              !v.closed && v.hasMatchedLocalWallet === true ? el("span", { class: "lp-pill ok lp-retired-match", text: "Local wallet matched" }) : null,
               v.hasPendingTx && !v.closed ? el("span", { class: "lp-badge info", text: "Recovery tx pending" }) : null,
             ),
             el(
@@ -1612,24 +1770,26 @@
                       type: "button",
                       class: "btn primary sm",
                       disabled: ui.busy || (ui.recover && ui.recover.busy) || !v.filename ? true : null,
-                      onclick: async () => {
-                        ui.recover = { filename: v.filename, busy: true, error: null, result: null };
-                        render();
-                        try {
-                          const res = await api("POST", "/api/maker/recover-retired-vault", { filename: v.filename });
-                          if (res && res.cancelled) {
-                            ui.recover = null;
-                          } else {
-                            ui.recover = { filename: v.filename, busy: false, error: null, result: res || { ok: true } };
-                            toast("Vault recovery transaction sent.");
-                            await refresh();
-                          }
-                        } catch (e) {
-                          ui.recover = { filename: v.filename, busy: false, error: (e && e.message) || "Vault recovery failed.", result: null };
-                        }
-                        render();
-                      },
+                      onclick: () => startRetiredRecovery(v.filename, null),
                       text: rec && rec.busy ? "Proving & sending…" : `Recover ${bal != null ? `${bal} ` : ""}NOID…`,
+                    })
+                  : null,
+                canRecover
+                  ? el("button", {
+                      type: "button",
+                      class: "btn ghost sm lp-outline",
+                      disabled: ui.busy || (ui.recover && ui.recover.busy) || !v.filename ? true : null,
+                      onclick: () => startRetiredRecovery(v.filename, "cold-key"),
+                      text: "Use recovery key…",
+                    })
+                  : null,
+                !v.closed && v.hasPendingTx
+                  ? el("button", {
+                      type: "button",
+                      class: "btn primary sm",
+                      disabled: ui.busy || (ui.recover && ui.recover.busy) || !v.filename ? true : null,
+                      onclick: () => startRetiredRecovery(v.filename, "retry-pending"),
+                      text: rec && rec.busy ? "Retrying…" : "Retry pending recovery",
                     })
                   : null,
                 el("button", {

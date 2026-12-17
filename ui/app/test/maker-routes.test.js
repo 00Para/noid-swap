@@ -29,7 +29,7 @@ function fakeMaker() {
     renewVault: async () => (calls.push(["renew"]), { ok: true }),
     retiredVaults: async () => (calls.push(["retired"]), { vaults: [{ filename: "v1.json" }] }),
     revealRetiredVault: async (fn) => (calls.push(["reveal", fn]), { ok: true }),
-    recoverRetiredVault: async (fn) => (calls.push(["recover", fn]), { ok: true, txid: "b".repeat(64), sweptNoid: "100" }),
+    recoverRetiredVault: async (fn, opts) => (calls.push(opts !== undefined ? ["recover", fn, opts] : ["recover", fn]), { ok: true, txid: "b".repeat(64), sweptNoid: "100" }),
   };
 }
 
@@ -110,6 +110,16 @@ test("retired-vaults GET and reveal-retired-vault POST route cleanly and enforce
   const recRes = await r.post("/api/maker/recover-retired-vault", { filename: "v1.json" });
   assert.equal(recRes.status, 200);
   assert.equal(recRes.body.txid, "b".repeat(64));
+  assert.deepEqual(m.calls.at(-1), ["recover", "v1.json"], "omitted mode keeps 1-arg call");
+
+  for (const mode of ["auto", "file", "cold-key", "retry-pending"]) {
+    const modeRes = await r.post("/api/maker/recover-retired-vault", { filename: "v1.json", mode });
+    assert.equal(modeRes.status, 200);
+    assert.deepEqual(m.calls.at(-1), ["recover", "v1.json", { mode }]);
+  }
+  for (const badMode of ["bogus", "", null, 123, {}]) {
+    assert.equal((await r.post("/api/maker/recover-retired-vault", { filename: "v1.json", mode: badMode })).status, 400);
+  }
 });
 
 test("programPayload exposes lightweight maker summary and fails soft when maker is absent or throws", () => {

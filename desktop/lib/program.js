@@ -734,6 +734,16 @@ function createProgram(o) {
     folderGuardFresh: (dir) => folderGuard(dir, { fresh: true }),
     makeOwnerOnlyDir: (dir) => o.makeOwnerOnlyDir(dir),
     nodeStatus: () => o.nodeCheck.status(),
+    checkHealth: (opts) => {
+      try {
+        if (!o.nodeCheck || typeof o.nodeCheck.checkHealth !== "function") return null;
+        const res = o.nodeCheck.checkHealth(opts);
+        if (res && typeof res.then === "function") return res.catch(() => null);
+        return res;
+      } catch {
+        return null;
+      }
+    },
     invalidateNodeCheck: () => {
       try {
         if (typeof o.nodeCheck.invalidate === "function") o.nodeCheck.invalidate();

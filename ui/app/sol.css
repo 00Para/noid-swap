@@ -13,15 +13,11 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-root h1, .sol-root h2, .sol-root h3, .sol-root h4, .sol-root p, .sol-root pre { margin: 0; }
 
 .sol-shell {
-  background: var(--panel);
-  border: 1px solid var(--edge);
-  border-radius: var(--r-panel);
-  padding: var(--s4);
+  background: transparent;
+  border: 0;
+  padding: var(--s2) 0;
   display: grid;
   gap: var(--s4);
-}
-@media (min-width: 720px) {
-  .sol-shell { padding: var(--s5); }
 }
 
 .sol-head {
@@ -55,14 +51,14 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   gap: var(--s2);
 }
 
-/* Sub-view navigation bar (Active swaps / New Solana swap / Solana offers / Settings & RPCs) */
+/* Sub-view navigation bar (Active swaps / New Solana swap / Solana offers / Network) */
 .sol-subnav {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 4px;
-  background: var(--bg);
+  background: var(--panel);
   border: 1px solid var(--rule-2);
   border-radius: 8px;
   width: fit-content;
@@ -84,7 +80,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 }
 .sol-tab:hover {
   color: var(--text);
-  background: var(--panel);
+  background: var(--raise);
 }
 .sol-tab[aria-selected="true"] {
   background: var(--raise);
@@ -118,18 +114,28 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 
 /* Inline prompt when RPCs are missing on Active swaps */
 .sol-rpc-prompt {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--s3);
-  padding: var(--s3) var(--s4);
-  background: var(--bg);
+  padding: var(--s3) var(--s4) var(--s3) calc(var(--s4) + 3px);
+  background: var(--panel);
   border: 1px solid var(--rule-2);
-  border-left: 3px solid var(--edge);
   border-radius: var(--r-ctl, 6px);
   font-size: 13px;
   color: var(--quiet);
+}
+.sol-rpc-prompt::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--edge);
 }
 
 /* Badges and pills */
@@ -158,21 +164,34 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-banners { display: grid; gap: var(--s2); }
 .sol-banners:empty { display: none; }
 .sol-banner {
-  background: var(--raise);
+  position: relative;
+  background: var(--panel);
   border: 1px solid var(--rule-2);
-  border-left: 3px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
-  padding: 10px var(--s4);
+  padding: 10px var(--s4) 10px calc(var(--s4) + 3px);
   display: grid;
   gap: 2px;
   font-size: 13px;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
+.sol-banner::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--rule-2);
+}
 .sol-banner[hidden] { display: none; }
-.sol-banner.danger { border-color: var(--alarm-rule); border-left-color: var(--alarm); background: var(--alarm-bg); }
-.sol-banner.warn { border-color: var(--due-rule); border-left-color: var(--due); background: var(--due-bg); }
-.sol-banner.ok { border-color: var(--safe-rule); border-left-color: var(--safe); background: var(--safe-bg); }
+.sol-banner.danger { border-color: var(--alarm-rule); background: var(--alarm-bg); }
+.sol-banner.danger::before { background: var(--alarm); }
+.sol-banner.warn { border-color: var(--due-rule); background: var(--due-bg); }
+.sol-banner.warn::before { background: var(--due); }
+.sol-banner.ok { border-color: var(--safe-rule); background: var(--safe-bg); }
+.sol-banner.ok::before { background: var(--safe); }
 .sol-banner-title { font-weight: 600; color: var(--text); font-size: 13px; }
 .sol-banner.danger .sol-banner-title { color: var(--alarm); }
 .sol-banner.warn .sol-banner-title { color: var(--due); }
@@ -180,20 +199,32 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 
 /* Compact inline alert strip inside Active Swap Stage Card */
 .sol-alert-strip {
+  position: relative;
   display: grid;
   gap: 6px;
-  padding: 10px var(--s3);
+  padding: 10px var(--s3) 10px calc(var(--s3) + 3px);
   background: var(--bg);
   border: 1px solid var(--rule-2);
-  border-left: 3px solid var(--edge);
   border-radius: var(--r-ctl, 6px);
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--quiet);
 }
+.sol-alert-strip::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--edge);
+}
 .sol-alert-strip.has-risk {
   border-color: var(--due-rule);
-  border-left-color: var(--due);
+}
+.sol-alert-strip.has-risk::before {
+  background: var(--due);
 }
 .sol-alert-item {
   display: flex;
@@ -218,10 +249,10 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-alert-tag.freeze-usdt { color: var(--usdt); border-color: var(--usdt-rule); background: var(--usdt-bg); }
 .sol-alert-tag.backup { color: var(--quiet); border-color: var(--rule-2); }
 
-/* Sections and layout */
+/* Sections and layout (--panel on --bg, matching operator.css .sc-in) */
 .sol-card {
-  background: var(--bg);
-  border: 1px solid var(--rule);
+  background: var(--panel);
+  border: 1px solid var(--rule-2);
   border-radius: var(--r-panel);
   padding: var(--s4);
   display: grid;
@@ -272,16 +303,30 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 /* Active Swap Stage Card (aligned with operator.css .sc-in) */
 .sol-stage {
   position: relative;
-  background: var(--bg);
+  background: var(--panel);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-panel);
   padding: var(--s5);
   display: grid;
   gap: var(--s4);
 }
-.sol-stage.is-due { border-color: var(--due-rule); border-left: 4px solid var(--due); }
-.sol-stage.is-done { border-color: var(--safe-rule); border-left: 4px solid var(--safe); }
-.sol-stage.is-danger { border-color: var(--alarm-rule); border-left: 4px solid var(--alarm); }
+.sol-stage.is-due { border-color: var(--due-rule); }
+.sol-stage.is-done { border-color: var(--safe-rule); }
+.sol-stage.is-danger { border-color: var(--alarm-rule); }
+.sol-stage.is-due::before,
+.sol-stage.is-done::before,
+.sol-stage.is-danger::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 16px;
+  bottom: 16px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+}
+.sol-stage.is-due::before { background: var(--due); }
+.sol-stage.is-done::before { background: var(--safe); }
+.sol-stage.is-danger::before { background: var(--alarm); }
 @media (max-width: 559px) {
   .sol-stage { padding: var(--s4); }
 }
@@ -320,89 +365,87 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   gap: var(--s2);
 }
 
-/* 4-step horizontal stepper (aligned with operator.css .sc-progress) */
+/* 4-step milestone stepper (aligned with operator.css .sc-stepper pill cards) */
 .sol-stepper {
   list-style: none;
   margin: 0;
-  padding: 0 0 var(--s3);
-  border-bottom: 1px solid var(--rule);
+  padding: 6px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-ctl, 6px);
+  background: var(--bg);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--s1);
+  gap: 6px;
 }
 .sol-step {
-  position: relative;
-  padding-top: 22px;
-  text-align: center;
-  font: 500 12.5px/1.25 var(--sans);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 7px;
+  border-radius: 6px;
+  font: 500 12px/1.25 var(--sans);
   color: var(--faint);
-  overflow-wrap: anywhere;
+  min-width: 0;
 }
-.sol-step::before {
-  content: "";
-  position: absolute;
-  top: 6px;
-  right: 50%;
-  width: 100%;
-  height: 2px;
-  background: var(--rule-2);
-}
-.sol-step:first-child::before { display: none; }
-.sol-step::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 50%;
-  width: 14px;
-  height: 14px;
-  margin-left: -7px;
+.sol-step-num {
+  flex: none;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
-  border: 2px solid var(--rule-2);
-  background: var(--bg);
+  display: grid;
+  place-items: center;
+  font: 700 11px/1 var(--sans);
+  border: 1px solid var(--rule-2);
+  color: var(--faint);
+}
+.sol-step-label {
+  white-space: normal;
+  line-height: 1.25;
+  font-size: 12px;
+  overflow-wrap: break-word;
 }
 .sol-step.done { color: var(--quiet); }
-.sol-step.done::before,
-.sol-step.current::before { background: var(--safe); }
-.sol-step.done::after {
-  border-color: var(--safe);
-  background: var(--safe) center / 10px 10px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 10 10'%3E%3Cpath d='M2.2 5.2l1.9 1.9 3.7-4' fill='none' stroke='%2304110d' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+.sol-step.done .sol-step-num {
+  background: var(--safe);
+  color: #08110c;
+  border-color: transparent;
 }
 .sol-step.current {
+  background: var(--raise);
   color: var(--text);
   font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--rule-2);
 }
-.sol-step.current::after {
-  border-color: var(--text);
-  background: var(--bg);
-  box-shadow: 0 0 0 3px rgba(230, 237, 234, .14);
+.sol-step.current .sol-step-num {
+  background: var(--due);
+  color: #161108;
+  border-color: transparent;
 }
-.sol-stage.is-due .sol-step.current { color: var(--due); }
-.sol-stage.is-due .sol-step.current::after {
-  border-color: var(--due);
-  box-shadow: 0 0 0 3px rgba(240, 180, 76, .2);
+.sol-step.halted {
+  background: var(--alarm-bg);
+  color: var(--alarm);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--alarm-rule);
 }
-.sol-step.halted { color: var(--alarm); font-weight: 600; }
-.sol-step.halted::before { background: var(--alarm-rule); }
-.sol-step.halted::after { border-color: var(--alarm); background: var(--alarm-bg); }
+.sol-step.halted .sol-step-num {
+  background: var(--alarm);
+  color: #140909;
+  border-color: transparent;
+}
 .sol-step.skipped { color: var(--ghost); text-decoration: line-through; }
-.sol-step-num {
-  display: block;
-  font: 500 11px/1.2 var(--mono);
-  color: var(--faint);
-  margin-bottom: 2px;
+@media (max-width: 720px) {
+  .sol-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-.sol-step.done .sol-step-num { color: var(--safe); }
-.sol-step.current .sol-step-num { color: inherit; }
-@media (max-width: 559px) {
-  .sol-step { font-size: 11px; }
+@media (min-width: 900px) and (max-width: 1059px) {
+  body.program.on-swap .sol-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-/* Main stage action focus area */
+/* Main stage action focus area (recessed --bg inside --panel stage card) */
 .sol-stage-action {
   display: grid;
   gap: var(--s3);
   padding: var(--s4);
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--rule);
   border-radius: var(--r-ctl, 6px);
 }
@@ -427,12 +470,12 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   border-top: 1px solid var(--rule);
 }
 
-/* Deposit & Funding Box + CSP-safe QR toggle */
+/* Deposit & Funding Box + CSP-safe QR card (aligned with operator.css .deposit-qr) */
 .sol-deposit-box {
   display: grid;
   gap: var(--s2);
   padding: var(--s3) var(--s4);
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
 }
@@ -454,34 +497,72 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   padding: 0 var(--s2);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
-  background: var(--bg);
+  background: var(--panel);
   color: var(--quiet);
   font: 500 12.5px/1 var(--sans);
   cursor: pointer;
 }
 .sol-qr-fold > summary::-webkit-details-marker { display: none; }
+.sol-qr-fold > summary::before {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  background: center / 14px 14px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 16 16'%3E%3Cpath d='M6 3.5L10.5 8 6 12.5' fill='none' stroke='%23b8c5c0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  transition: transform var(--t-fast, 120ms) var(--ease, ease);
+}
+.sol-qr-fold[open] > summary { color: var(--text); }
+.sol-qr-fold[open] > summary::before { transform: rotate(90deg); }
 .sol-qr-fold > summary:hover { color: var(--text); border-color: var(--quiet); }
 .sol-qr-box {
-  display: inline-grid;
-  justify-items: center;
-  gap: 6px;
-  width: fit-content;
-  padding: 10px;
-  background: #ffffff;
-  color: #050908;
-  border: 1px solid var(--edge);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--rule);
   border-radius: var(--r-ctl, 6px);
+  background: var(--panel);
 }
-.sol-qr-box svg {
+.sol-qr-svg {
+  flex: none;
+  width: 112px;
+  height: 112px;
+  padding: 6px;
+  border-radius: 6px;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+}
+.sol-qr-svg svg {
+  width: 100%;
+  height: 100%;
   display: block;
-  width: 148px;
-  height: 148px;
+  shape-rendering: crispEdges;
 }
 .sol-qr-box .qr-bg { fill: #ffffff; }
-.sol-qr-box .qr-fg { fill: #050908; }
-.sol-qr-caption {
-  font: 500 11.5px/1.2 var(--sans);
-  color: #1c2927;
+.sol-qr-box .qr-fg { fill: #0a0c10; }
+.sol-qr-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.sol-qr-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.sol-qr-amt {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.sol-qr-note {
+  font-size: 12px;
+  color: var(--faint);
+  line-height: 1.4;
 }
 
 /* Form controls */
@@ -501,7 +582,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-select,
 .sol-textarea {
   width: 100%;
-  background: var(--panel);
+  background: var(--bg);
   color: var(--text);
   border: 1px solid var(--edge);
   border-radius: var(--r-ctl, 6px);
@@ -628,7 +709,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-code-box {
   display: grid;
   gap: var(--s2);
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
   padding: var(--s3);
@@ -648,28 +729,42 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   gap: var(--s2);
 }
 .sol-swap-item {
+  position: relative;
   width: 100%;
   text-align: left;
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--rule);
-  border-left: 3px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
-  padding: 10px var(--s3);
+  padding: 10px var(--s3) 10px calc(var(--s3) + 3px);
   color: var(--text);
   cursor: pointer;
   display: grid;
   gap: 5px;
   transition: border-color 90ms var(--ease, ease), background-color 90ms var(--ease, ease);
 }
+.sol-swap-item::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--rule-2);
+}
 .sol-swap-item:hover { border-color: var(--edge); background: var(--raise); }
 .sol-swap-item.selected {
   border-color: var(--text);
-  border-left-color: var(--text);
   background: var(--raise);
+}
+.sol-swap-item.selected::before {
+  background: var(--text);
 }
 .sol-swap-item.selected.needs-you {
   border-color: var(--due-rule);
-  border-left-color: var(--due);
+}
+.sol-swap-item.selected.needs-you::before {
+  background: var(--due);
 }
 .sol-swap-item-top {
   display: flex;
@@ -709,17 +804,29 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 
 /* FundNoid instruction box */
 .sol-fundnoid {
-  background: var(--panel);
+  position: relative;
+  background: var(--bg);
   border: 1px solid var(--due-rule);
-  border-left: 4px solid var(--due);
   border-radius: var(--r-ctl, 6px);
-  padding: var(--s3) var(--s4);
+  padding: var(--s3) var(--s4) var(--s3) calc(var(--s4) + 3px);
   display: grid;
   gap: var(--s2);
 }
+.sol-fundnoid::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--due);
+}
 .sol-fundnoid.reference {
   border-color: var(--rule-2);
-  border-left-color: var(--edge);
+}
+.sol-fundnoid.reference::before {
+  background: var(--edge);
 }
 .sol-fundnoid[hidden] { display: none; }
 .sol-copy-row {
@@ -730,7 +837,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 }
 .sol-mono-val {
   font: 500 12.5px/1.4 var(--mono);
-  background: var(--bg);
+  background: var(--panel);
   border: 1px solid var(--rule-2);
   border-radius: 4px;
   padding: 7px 9px;
@@ -754,7 +861,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 }
 
 .sol-sweep-card {
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-panel);
   padding: var(--s3) var(--s4);
@@ -762,11 +869,25 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   gap: var(--s3);
 }
 .sol-sweep-card > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  list-style: none;
   cursor: pointer;
   font: 600 14px/1.3 var(--display);
   color: var(--text);
   padding: 2px 0;
 }
+.sol-sweep-card > summary::-webkit-details-marker { display: none; }
+.sol-sweep-card > summary::before {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  background: center / 14px 14px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 16 16'%3E%3Cpath d='M6 3.5L10.5 8 6 12.5' fill='none' stroke='%23b8c5c0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  transition: transform var(--t-fast, 120ms) var(--ease, ease);
+}
+.sol-sweep-card[open] > summary::before { transform: rotate(90deg); }
 .sol-sweep-card[open] > summary {
   padding-bottom: var(--s2);
   border-bottom: 1px solid var(--rule);
@@ -816,7 +937,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   overflow-wrap: anywhere;
 }
 
-/* Collapsed Details & Advanced section */
+/* Collapsed Details & Advanced section (chevron matches operator.css .pg-details) */
 .sol-adv,
 .sol-advanced {
   border-top: 1px solid var(--rule);
@@ -824,12 +945,39 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   display: grid;
   gap: var(--s3);
 }
+.sol-adv.sol-code-box {
+  border: 1px solid var(--rule-2);
+  padding: var(--s3);
+}
 .sol-adv > summary,
 .sol-advanced > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  list-style: none;
   cursor: pointer;
   color: var(--quiet);
   font: 500 13.5px/1.3 var(--sans);
   padding: 4px 0;
+}
+.sol-adv > summary::-webkit-details-marker,
+.sol-advanced > summary::-webkit-details-marker { display: none; }
+.sol-adv > summary::before,
+.sol-advanced > summary::before {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  background: center / 14px 14px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 16 16'%3E%3Cpath d='M6 3.5L10.5 8 6 12.5' fill='none' stroke='%23b8c5c0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  transition: transform var(--t-fast, 120ms) var(--ease, ease);
+}
+.sol-adv[open] > summary,
+.sol-advanced[open] > summary {
+  color: var(--text);
+}
+.sol-adv[open] > summary::before,
+.sol-advanced[open] > summary::before {
+  transform: rotate(90deg);
 }
 .sol-adv > summary:hover,
 .sol-advanced > summary:hover {
@@ -860,7 +1008,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 
 /* Sanitized action output / log (inside Details & Advanced) */
 .sol-log {
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
   padding: var(--s3);
@@ -890,13 +1038,23 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-offer-facts dd { margin: 0; font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
 .sol-offer-facts dd.mono { font: 500 12.5px var(--mono); }
 .sol-offer-keybox {
+  position: relative;
   border: 1px solid var(--due-rule);
-  border-left: 4px solid var(--due);
   border-radius: var(--r-ctl, 6px);
-  background: var(--panel);
-  padding: var(--s3) var(--s4);
+  background: var(--bg);
+  padding: var(--s3) var(--s4) var(--s3) calc(var(--s4) + 3px);
   display: grid;
   gap: var(--s2);
+}
+.sol-offer-keybox::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--due);
 }
 .sol-offer-board, .sol-offer-swap {
   border-top: 1px solid var(--rule);
@@ -907,12 +1065,12 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-offer-board h4, .sol-offer-swap h4, .sol-offer-list-head { margin: 0; font-size: 15px; }
 .sol-offer-list { display: grid; gap: var(--s4); }
 
-/* Deposit & Rent Readiness calculator card (v0.5.0 Track 2C) */
+/* Deposit readiness calculator card */
 .sol-deposit-plan-card {
   display: grid;
   gap: var(--s3);
   padding: var(--s3) var(--s4);
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
 }
@@ -930,15 +1088,25 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   gap: var(--s2);
 }
 .sol-plan-shortfall {
-  padding: 8px var(--s3);
+  position: relative;
+  padding: 8px var(--s3) 8px calc(var(--s3) + 3px);
   background: var(--due-bg);
   border: 1px solid var(--due-rule);
-  border-left: 3px solid var(--due);
   border-radius: var(--r-ctl, 6px);
   font-size: 13px;
   font-weight: 500;
   color: var(--due);
   overflow-wrap: anywhere;
+}
+.sol-plan-shortfall::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--due);
 }
 .sol-plan-table {
   width: 100%;
@@ -969,25 +1137,41 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 
 /* Solana Autopilot controls card (v0.5.0 Track 2C) */
 .sol-autopilot-card {
+  position: relative;
   display: grid;
   gap: var(--s3);
-  padding: var(--s3) var(--s4);
-  background: var(--panel);
+  padding: var(--s3) var(--s4) var(--s3) calc(var(--s4) + 3px);
+  background: var(--bg);
   border: 1px solid var(--rule-2);
-  border-left: 3px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
+}
+.sol-autopilot-card::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--rule-2);
 }
 .sol-autopilot-card.is-armed {
   border-color: var(--safe-rule);
-  border-left-color: var(--safe);
+}
+.sol-autopilot-card.is-armed::before {
+  background: var(--safe);
 }
 .sol-autopilot-card.is-needs-you {
   border-color: var(--due-rule);
-  border-left-color: var(--due);
+}
+.sol-autopilot-card.is-needs-you::before {
+  background: var(--due);
 }
 .sol-autopilot-card.is-stopped {
   border-color: var(--alarm-rule);
-  border-left-color: var(--alarm);
+}
+.sol-autopilot-card.is-stopped::before {
+  background: var(--alarm);
 }
 .sol-ap-head {
   display: flex;
@@ -1003,11 +1187,25 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
   padding-top: var(--s2);
 }
 .sol-ap-setup > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  list-style: none;
   cursor: pointer;
   font: 600 13.5px/1.3 var(--sans);
   color: var(--text);
   padding: 2px 0;
 }
+.sol-ap-setup > summary::-webkit-details-marker { display: none; }
+.sol-ap-setup > summary::before {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  background: center / 14px 14px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 16 16'%3E%3Cpath d='M6 3.5L10.5 8 6 12.5' fill='none' stroke='%23b8c5c0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  transition: transform var(--t-fast, 120ms) var(--ease, ease);
+}
+.sol-ap-setup[open] > summary::before { transform: rotate(90deg); }
 .sol-ap-setup-body {
   display: grid;
   gap: var(--s3);
@@ -1023,7 +1221,7 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 .sol-ap-expected {
   font: 600 12.5px var(--mono);
   color: var(--text);
-  background: var(--bg);
+  background: var(--panel);
   border: 1px solid var(--rule-2);
   border-radius: 4px;
   padding: 6px 9px;
@@ -1059,19 +1257,29 @@ body.program.on-swap .sol-root { grid-column: 1 / -1; }
 
 /* Managed Parano1d swap wallet opt-in & live NOID balance box (v0.5.0 Track 4C) */
 .sol-noid-wallet-opt {
+  position: relative;
   display: grid;
   gap: var(--s2);
-  padding: var(--s3);
-  background: var(--panel);
+  padding: var(--s3) var(--s3) var(--s3) calc(var(--s3) + 3px);
+  background: var(--bg);
   border: 1px solid var(--rule-2);
-  border-left: 3px solid var(--safe);
   border-radius: var(--r-ctl, 6px);
+}
+.sol-noid-wallet-opt::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--safe);
 }
 .sol-noid-balance-box {
   display: grid;
   gap: var(--s2);
   padding: var(--s3);
-  background: var(--bg);
+  background: var(--panel);
   border: 1px solid var(--rule-2);
   border-radius: var(--r-ctl, 6px);
 }

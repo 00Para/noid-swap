@@ -1274,13 +1274,15 @@ test("frontend DOM: lazy boot invariant, #pg-btc-toggle, Program Mode v4 invite 
   assert.equal(btcCalls[btcCalls.length - 1][1].requireDual, true);
   assert.match(page.text("btc-notice-banner"), /330077/);
 
-  // Generate Signet WIF File (auto-fills pubkey & signerFile without ever displaying WIF)
+  // Generate Signet WIF File (auto-fills pubkey & signerFile without ever displaying WIF; folds technical pubkey/filename)
   page.byId("btc-wif-name").value = "alice-sig.wif";
   await page.byId("btc-wif-name").fire("input");
   await page.byId("btc-keygen-btn").click();
   await page.flush();
   assert.equal(page.byId("btc-op-signer-file").value, "alice-sig.wif");
   assert.equal(page.byId("btc-create-alice-pubkey").value, PUB_ALICE);
+  assert.match(textOf(page.byId("btc-keygen-result")), /Bitcoin swap wallet ready/);
+  assert.equal(page.byId("btc-keygen-details").open, false, "keygen technical details start collapsed");
   assert.doesNotMatch(textOf(page.byId("btc-root")), new RegExp(WIF_CANARY));
 
   // Alice active swap: FundNoid display + copy buttons
@@ -1290,10 +1292,17 @@ test("frontend DOM: lazy boot invariant, #pg-btc-toggle, Program Mode v4 invite 
   await page.flush();
   assert.equal(copiedTexts[copiedTexts.length - 1], TEST_CONTRACT_ROOT);
 
-  // Alice claim_noid label is "Refund NOID (Alice external wallet)" and confirm is SEND REFUND_NOID.
+  // Alice claim_noid label uses plain-English "Refund NOID" (keeping option values unchanged) and confirm is SEND REFUND_NOID.
   // M-8: Without a sealed wallet AND walletConfigured=false, warning banner is shown and buttons are disabled!
-  const aliceClaimNoidOpt = page.byId("btc-action-kind").children.find((o) => o.attrs.value === "claim_noid");
-  assert.equal(aliceClaimNoidOpt.textContent, "Refund NOID (Alice external wallet)");
+  assert.deepEqual(
+    page.byId("btc-action-kind").children.map((o) => [o.attrs.value, o.textContent]),
+    [
+      ["lock", "Lock Bitcoin"],
+      ["claim", "Claim Bitcoin"],
+      ["refund", "Refund Bitcoin"],
+      ["claim_noid", "Refund NOID"],
+    ]
+  );
   page.byId("btc-action-kind").value = "claim_noid";
   await page.byId("btc-action-kind").fire("change");
   assert.equal(page.text("btc-expected-confirm"), "SEND REFUND_NOID 10 NOID ON SIGNET");
@@ -1314,7 +1323,7 @@ test("frontend DOM: lazy boot invariant, #pg-btc-toggle, Program Mode v4 invite 
   await page.byId("btc-noid-rpc").fire("input");
   await page.byId("btc-action-dryrun-btn").click();
   await page.flush();
-  assert.match(page.text("btc-notice-banner"), /Refund NOID \(Alice external wallet\) \(dry-run\) succeeded/);
+  assert.match(page.text("btc-notice-banner"), /Refund NOID \(dry-run\) succeeded/);
   const aliceRefundCall = btcCalls[btcCalls.length - 1];
   assert.equal(aliceRefundCall[0], "POST /api/btc/swaps/action");
   assert.equal(aliceRefundCall[1].action, "claim_noid");
@@ -1392,7 +1401,7 @@ test("frontend DOM: lazy boot invariant, #pg-btc-toggle, Program Mode v4 invite 
   await page.byId("btc-create-submit").click();
   await page.flush();
   assert.equal(btcCalls.length, callsBeforeBob, "Bob create without bundle must be blocked client-side");
-  assert.match(page.text("btc-notice-banner"), /Bundle JSON is required/i);
+  assert.match(page.text("btc-notice-banner"), /swap file is required when buying NOID/i);
 
   page.byId("btc-create-bundle-json").value = JSON.stringify({ version: 1, contract_opening_hex: "11".repeat(40) });
   await page.byId("btc-create-bundle-json").fire("input");
@@ -1703,7 +1712,7 @@ test("frontend DOM audit regressions: H-1 lock --replace --txid, M-4 btcTo/noidT
   await page.flush();
   assert.equal(page.window.NoidBtcPanel.getState().createForm.role, "alice", "M-6: onParseV4 should set role to alice");
 
-  // L-5: Alice swap creation returns bundleJson -> renders #btc-copy-bundle-btn and copies sanitized bundle JSON
+  // L-5: Alice swap creation returns bundleJson -> renders #btc-copy-bundle-btn prominently while tucking raw JSON inside collapsed fold
   page.byId("btc-create-id").value = "alice-share-1";
   await page.byId("btc-create-id").fire("input");
   page.byId("btc-create-alice-noid").value = ALICE_NOID;
@@ -1712,10 +1721,14 @@ test("frontend DOM audit regressions: H-1 lock --replace --txid, M-4 btcTo/noidT
   await page.byId("btc-create-alice-pubkey").fire("input");
   page.byId("btc-create-locktime").value = "330100";
   await page.byId("btc-create-locktime").fire("input");
+  assert.equal(page.byId("btc-create-submit").classList.contains("btc-btn-primary"), true, "create submit stays neutral .btc-btn-primary");
+  assert.equal(page.byId("btc-create-submit").classList.contains("btc-btn-due"), false, "create submit never steals amber .btc-btn-due");
   await page.byId("btc-create-submit").click();
   await page.flush();
   const copyBundleBtn = page.byId("btc-copy-bundle-btn");
   assert.ok(copyBundleBtn, "L-5: #btc-copy-bundle-btn must render after Alice creates a swap");
+  assert.equal(page.byId("btc-created-bundle-fold").open, false, "raw created bundle JSON starts collapsed inside <details>");
+  assert.ok(page.byId("btc-created-bundle-fold").contains(page.byId("btc-created-bundle-text")));
   await copyBundleBtn.click();
   await page.flush();
   assert.equal(copied[copied.length - 1], sampleBundleJson, "L-5: clicking #btc-copy-bundle-btn must copy Alice's public bundleJson");
@@ -1961,16 +1974,122 @@ test("v0.6.1 consumer BTC UI: single-focus tabs, auto-ID/auto-keygen/auto-lockti
   assert.equal(createCall[1].aliceBtcPubkey, PUB_ALICE, "must populate auto-generated pubkey");
   assert.equal(createCall[1].locktime, "900024", "must auto-compute locktime as tipHeight + 24");
 
-  // After create, panel switches automatically to Active swaps with stepper, inline QR, and collapsed Advanced fold
+  // After create, panel switches automatically to Active swaps with stepper, expanded active-deposit QR, and collapsed Advanced fold
   assert.equal(page.window.NoidBtcPanel.getState().activeTab, "swaps");
   assert.equal(page.byId("btc-panel-swaps").hidden, false);
   assert.equal(page.byId("btc-panel-new").hidden, true);
   assert.ok(page.byId("btc-stepper-wrap"), "active swap must render 4-step visual stepper");
   assert.ok(page.byId("btc-step-progress"), "active swap must render <progress> bar");
-  assert.ok(page.byId("btc-qr-p2wsh"), "active swap must render inline SVG QR control for Bitcoin lock address");
+  assert.ok(page.byId("btc-p2wsh-addr"), "Alice swap still shows Bitcoin lock address reference");
+  assert.equal(page.byId("btc-qr-p2wsh"), null, "Alice must NOT see a Bitcoin deposit QR for P2WSH lock address");
   assert.ok(page.byId("btc-qr-noid-root"), "Alice swap must render inline SVG QR control for Parano1d deposit address");
+  assert.equal(page.byId("btc-qr-noid-root").open, true, "active Alice NOID deposit QR expands by default");
+  assert.match(textOf(page.byId("btc-qr-noid-root")), /Send exact amount: 10 NOID/);
+  assert.match(textOf(page.byId("btc-qr-noid-root")), /QR encodes address only — enter exact amount in your wallet/);
   assert.equal(Boolean(page.byId("btc-advanced-fold").open), false, "Advanced tools & raw log fold must start collapsed");
   assert.ok(page.byId("btc-consumer-refresh-btn"), "active swap must render single Refresh progress button");
+
+  // Regression: Bob's BTC P2WSH lock QR must stay collapsed with an explicit wait note in created, ready,
+  // unfinalized noid_funded, and unverified-equiv noid_funded; hidden in terminal states; and open ONLY
+  // when noid_funded && eqValid && noidFundedFinal.
+  const makeBobFixture = (id, opts) => {
+    const filePhase = opts.filePhase || opts.phase;
+    const p = path.join(tmpDir, `${id}.btc.json`);
+    fs.writeFileSync(
+      p,
+      JSON.stringify(
+        makeBtcSwapJson({
+          role: "bob",
+          profile: "btc-mainnet",
+          ...opts,
+          phase: filePhase,
+        })
+      ),
+      "utf8"
+    );
+    return {
+      ...btcOps.readBtcSwapPublic(p),
+      id,
+      phase: opts.phase,
+      noidFundedFinal: Boolean(opts.noidFundedFinal),
+      isTerminal: Boolean(opts.isTerminal),
+    };
+  };
+  const bobCreated = makeBobFixture("bob-created", { phase: "created", equivVerified: false, noidFundedFinal: false });
+  const bobReady = makeBobFixture("bob-ready", {
+    phase: "ready",
+    filePhase: "created",
+    equivVerified: true,
+    equivReceiptSha256: "ee".repeat(32),
+    equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
+    noidFundedFinal: false,
+  });
+  const bobUnfinal = makeBobFixture("bob-unfinal", {
+    phase: "noid_funded",
+    equivVerified: true,
+    equivReceiptSha256: "ee".repeat(32),
+    equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
+    noidFundedFinal: false,
+  });
+  const bobUnverified = makeBobFixture("bob-unverified", {
+    phase: "noid_funded",
+    equivVerified: false,
+    noidFundedFinal: true,
+  });
+  const bobTerminal = makeBobFixture("bob-terminal", {
+    phase: "settled",
+    equivVerified: true,
+    equivReceiptSha256: "ee".repeat(32),
+    equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
+    noidFundedFinal: true,
+    isTerminal: true,
+  });
+  const bobSwapDue = makeBobFixture("bob-due", {
+    phase: "noid_funded",
+    equivVerified: true,
+    equivReceiptSha256: "ee".repeat(32),
+    equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
+    noidFundedFinal: true,
+  });
+
+  capPayload.swaps = [aliceSwap, bobCreated, bobReady, bobUnfinal, bobUnverified, bobTerminal, bobSwapDue];
+  capPayload.count = capPayload.swaps.length;
+  await page.byId("btc-refresh-btn").click();
+  await page.flush();
+
+  for (const earlyId of ["bob-created", "bob-ready", "bob-unfinal", "bob-unverified"]) {
+    await page.window.NoidBtcPanel.openSwap(earlyId);
+    await page.flush();
+    const earlyQr = page.byId("btc-qr-p2wsh");
+    assert.ok(earlyQr, `${earlyId}: QR control exists but stays collapsed`);
+    assert.equal(earlyQr.open, false, `${earlyId}: BTC lock QR must NOT open before noid_funded && eqValid && noidFundedFinal`);
+    const waitNote = page.byId("btc-p2wsh-wait-note");
+    assert.ok(waitNote, `${earlyId}: must show explicit wait note before lock gate passes`);
+    assert.match(textOf(waitNote), /Wait until NOID is funded and final — do not send BTC yet/);
+  }
+
+  await page.window.NoidBtcPanel.openSwap("bob-terminal");
+  await page.flush();
+  assert.equal(page.byId("btc-qr-p2wsh"), null, "terminal swap must NOT render a BTC deposit QR");
+
+  await page.window.NoidBtcPanel.openSwap("bob-due");
+  await page.flush();
+  const bobP2wshQr = page.byId("btc-qr-p2wsh");
+  assert.equal(bobP2wshQr.open, true, "active Bob BTC deposit QR expands ONLY when noid_funded && eqValid && noidFundedFinal");
+  assert.equal(page.byId("btc-p2wsh-wait-note"), null, "wait note is hidden once lock gate passes");
+  assert.match(textOf(bobP2wshQr), /Lock exact amount: 0\.001 BTC/);
+  assert.equal(page.byId("btc-action-send-btn").classList.contains("btc-btn-due"), true, "active due Lock Bitcoin uses amber .btc-btn-due");
+  page.byId("btc-action-kind").value = "refund";
+  await page.byId("btc-action-kind").fire("change");
+  assert.equal(page.byId("btc-action-send-btn").classList.contains("btc-btn-danger"), true, "refund uses outlined .btc-btn-danger");
+  bobP2wshQr.open = false;
+  await bobP2wshQr.fire("toggle");
+  await page.window.NoidBtcPanel.openSwap(aliceSwap.id);
+  await page.flush();
+  assert.equal(page.byId("btc-qr-noid-root").open, true, "closing Bob QR does not affect Alice QR");
+  await page.window.NoidBtcPanel.openSwap("bob-due");
+  await page.flush();
+  assert.equal(page.byId("btc-qr-p2wsh").open, false, "Bob QR remembers per-swap closed toggle");
 
   // Tab navigation works cleanly
   await page.byId("btc-tab-settings").click();

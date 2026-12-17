@@ -464,3 +464,56 @@ test("audit M7: render-process-gone in ask() and probe() destroys window, settle
   await e2.ipcMain.invoke("no1d-secret", w3.webContents, { type: "submit", values: { text: "after-probe-crash" } });
   assert.equal(await p3, "after-probe-crash");
 });
+
+test("M1: cold-key-confirm and cold-secret modes validate strictly and never echo secrets", async () => {
+  const { electron, ui } = make();
+
+  // 1. cold-key-confirm: confirm-only model, returns true on ack and false on cancel
+  const pConf = ui.askConfirm({ kind: "cold-key-confirm" });
+  const wConf = await openWindow(electron, 0);
+  assert.deepEqual(wConf.webContents.sent[0].payload, { type: "confirm", kind: "cold-key-confirm" });
+  const mConf = page.buildModel({ type: "confirm", kind: "cold-key-confirm" });
+  assert.equal(mConf.type, "confirm");
+  assert.equal(mConf.title, "Recover with local Parano1d wallet");
+  assert.equal(mConf.submit, "Recover NOID");
+  assert.equal(mConf.cancel, "Cancel");
+  assert.deepEqual(mConf.fields, []);
+  assert.deepEqual(page.collect(mConf, {}), { ack: true });
+  // Ensure confirm-only kinds cannot be loaded via type: "text"
+  assert.equal(page.buildModel({ type: "text", kind: "cold-key-confirm" }).type, "none");
+  assert.equal(page.buildModel({ type: "text", kind: "backup-adopt" }).type, "none");
+  await electron.ipcMain.invoke("no1d-secret", wConf.webContents, { type: "submit", values: { ack: true } });
+  assert.equal(await pConf, true);
+
+  const pCancel = ui.askConfirm({ kind: "cold-key-confirm" });
+  const wCancel = await openWindow(electron, 1);
+  await electron.ipcMain.invoke("no1d-secret", wCancel.webContents, { type: "cancel" });
+  assert.equal(await pCancel, false);
+
+  // 2. cold-secret: validates 64-hex (allowing whitespace & 0x prefix), rejects invalid without closing or echoing
+  const mSec = page.buildModel({ type: "text", kind: "cold-secret" });
+  assert.equal(mSec.type, "text");
+  assert.equal(mSec.title, "Parano1d recovery key");
+  assert.equal(mSec.fields.length, 1);
+  assert.equal(mSec.fields[0].type, "password");
+  assert.equal(mSec.fields[0].label, "Parano1d recovery key");
+  assert.equal(mSec.submit, "Recover NOID");
+
+  const pSec = ui.askText({ kind: "cold-secret" });
+  const wSec = await openWindow(electron, 2);
+  assert.deepEqual(wSec.webContents.sent[0].payload, { type: "text", kind: "cold-secret" });
+  const send = (values) => electron.ipcMain.invoke("no1d-secret", wSec.webContents, { type: "submit", values });
+
+  for (const bad of ["deadbeef", "zz".repeat(32), "0x" + "12".repeat(31), "ab".repeat(33)]) {
+    const rBad = await send({ text: bad });
+    assert.equal(rBad.ok, false);
+    assert.equal(rBad.error, "Enter a valid 64-character hex recovery key.");
+    assert.ok(!rBad.error.includes(bad), "error never echoes rejected input");
+    assert.equal(wSec.isDestroyed(), false, "modal stays open on validation error");
+  }
+
+  const validHex = "aB".repeat(32);
+  const rOk = await send({ text: `  0x${validHex} \n` });
+  assert.deepEqual(rOk, { ok: true });
+  assert.equal(await pSec, validHex);
+});

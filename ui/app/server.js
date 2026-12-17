@@ -33,6 +33,7 @@
  */
 
 const http = require("http");
+const dns = require("node:dns");
 const fs = require("fs");
 const path = require("path");
 
@@ -101,6 +102,7 @@ const STATIC = {
   "/phases.js": ["lib/phases.js", "text/javascript; charset=utf-8"],
   "/viewmodel.js": ["lib/viewmodel.js", "text/javascript; charset=utf-8"],
   "/enginetext.js": ["lib/enginetext.js", "text/javascript; charset=utf-8"],
+  "/errortranslate.js": ["lib/errortranslate.js", "text/javascript; charset=utf-8"],
   "/programwords.js": ["lib/programwords.js", "text/javascript; charset=utf-8"],
   // the launch screens' shared pieces (figures, the limits card, the needs-you texts) and their stylesheet, linked after operator.css
   "/launchfacts.js": ["lib/launchfacts.js", "text/javascript; charset=utf-8"],
@@ -3918,6 +3920,449 @@ function listBtcAtStake(program, btcDeps, opts = {}) {
   return out.sort((a, b) => (a.swap_id < b.swap_id ? -1 : a.swap_id > b.swap_id ? 1 : 0));
 }
 
+const HEALTH_CHECK_TIMEOUT_MS = 3000;
+const HEALTH_OUTER_TIMEOUT_MS = 6000;
+const HEALTH_MAKER_TIMEOUT_MS = 2000;
+const HEALTH_PATH_RE = /(^|[\s"'=(])(?:\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)+|[A-Za-z]:\\[^\s"'<>]+)/g;
+const HEALTH_ETH_ADDR_RE = /\b0x[0-9a-fA-F]{16,}\b/g;
+const HEALTH_NOID_ADDR_RE = /\bo1[0-9a-zA-Z]{20,}\b/g;
+const HEALTH_SOL_ADDR_RE = /\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/g;
+
+/** Scrub any URLs, filesystem paths, wallet addresses, and control chars before returning health text to the UI. */
+function scrubHealthText(raw) {
+  if (typeof raw !== "string") return "";
+  let out = scrubClientErrorText(raw);
+  out = out
+    .replace(HEALTH_PATH_RE, "$1[redacted-path]")
+    .replace(HEALTH_ETH_ADDR_RE, "[redacted-address]")
+    .replace(HEALTH_NOID_ADDR_RE, "[redacted-address]")
+    .replace(HEALTH_SOL_ADDR_RE, "[redacted-address]")
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (out.length > 200) out = `${out.slice(0, 197).trimEnd()}...`;
+  return out;
+}
+
+/** Non-secret boolean readiness summary for payout addresses (zero addresses, paths, or URLs leave the server). */
+function payoutReadiness(program) {
+  let s = null;
+  try {
+    if (program && typeof program.dataDir === "string" && program.dataDir) {
+      const loaded = programsettings.loadSafe(program.dataDir);
+      if (loaded && loaded.settings) s = loaded.settings;
+    } else if (program && typeof program.settings === "function") {
+      s = program.settings();
+    }
+  } catch {
+    s = null;
+  }
+  const noidAddr = s && typeof s.noid_payout === "string" ? s.noid_payout.trim() : "";
+  const ethAddr = s && typeof s.eth_payout === "string" ? s.eth_payout.trim() : "";
+  const solAddr = s && typeof s.sol_payout === "string" ? s.sol_payout.trim() : "";
+  const noid = Boolean(noidAddr && !noidAddressProblem(noidAddr));
+  const eth = Boolean(ethAddr && !ethAddressProblem(ethAddr));
+  const ethProfile = s && typeof s.eth_payout_profile === "string" ? s.eth_payout_profile.trim() : null;
+  const eth_mainnet_usable = Boolean(eth && ethProfile && MAINNET_PROFILES.has(ethProfile));
+  const sol = Boolean(solAddr && !programsettings.solAddressProblem(solAddr));
+  return { noid, eth, eth_mainnet_usable, sol };
+}
+
+/** Bounded promise wrapper whose timeout timer unrefs and clears cleanly so dead checks never hang or keep the loop alive. */
+function withHealthTimeout(work, ms, onTimeout) {
+  let timer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true, value: onTimeout }), ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([
+    Promise.resolve()
+      .then(() => (typeof work === "function" ? work() : work))
+      .then((value) => ({ timedOut: false, value }))
+      .catch((e) => ({ timedOut: false, error: scrubHealthText((e && e.message) || "check failed"), value: null })),
+    timeoutPromise,
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/** Explicit on-demand relay reachability probe using RelayPool, bounded to timeoutMs and closed cleanly in finally. */
+async function probeRelaysBounded(urls, opts = {}) {
+  const list = Array.isArray(urls) ? urls.filter((u) => typeof u === "string" && u.trim()) : [];
+  const total = list.length;
+  if (total === 0) return { open: 0, total: 0, timedOut: false, error: null };
+  if (typeof opts.checkRelays === "function") {
+    const custom = await withHealthTimeout(() => opts.checkRelays(list, { timeoutMs: opts.timeoutMs }), opts.timeoutMs, null);
+    if (custom.timedOut) return { open: 0, total, timedOut: true, error: null };
+    const v = custom.value;
+    if (v && typeof v === "object") {
+      const open = Number.isSafeInteger(v.open) && v.open >= 0 ? Math.min(total, v.open) : v.ok ? total : 0;
+      const tot = Number.isSafeInteger(v.total) && v.total > 0 ? v.total : total;
+      return { open, total: tot, timedOut: Boolean(v.timedOut), error: v.error ? scrubHealthText(String(v.error)) : null };
+    }
+    return { open: 0, total, timedOut: false, error: custom.error || "relay probe unavailable" };
+  }
+  const WS = opts.WebSocket || globalThis.WebSocket;
+  if (typeof WS !== "function") return { open: 0, total, timedOut: false, error: "WebSocket client unavailable" };
+  let pool = null;
+  try {
+    pool = new RelayPool({
+      urls: list,
+      WebSocket: WS,
+      lookup: typeof opts.lookup === "function" ? opts.lookup : dns.promises.lookup,
+      fetchInfo: null,
+      connectTimeoutMs: opts.timeoutMs,
+      allowLocalTest: opts.allowLocalTest === true,
+    });
+    if (!pool.relays || pool.relays.size === 0) return { open: 0, total, timedOut: false, error: "No valid relay URLs configured" };
+    pool.start();
+    const allOpen = await withHealthTimeout(() => pool.ready(pool.relays.size, opts.timeoutMs), opts.timeoutMs + 25, false);
+    const open = pool.openCount();
+    const tot = pool.relays.size;
+    return { open, total: tot, timedOut: !allOpen.value && open === 0, error: null };
+  } catch (e) {
+    return { open: 0, total, timedOut: false, error: scrubHealthText((e && e.message) || "relay check failed") };
+  } finally {
+    if (pool && typeof pool.stop === "function") {
+      try {
+        pool.stop();
+      } catch {
+        /* ignore stop errors */
+      }
+    }
+  }
+}
+
+/** Explicit user-triggered health check for GET /api/program/health. Never called on boot or /api/program. */
+async function programHealthCheck(program, swapSet, opts = {}) {
+  const hasExplicitTimeout = Number.isSafeInteger(opts.timeoutMs) && opts.timeoutMs >= 50 && opts.timeoutMs <= 5000;
+  const timeoutMs = hasExplicitTimeout ? opts.timeoutMs : HEALTH_CHECK_TIMEOUT_MS;
+  const outerTimeoutMs =
+    Number.isSafeInteger(opts.outerTimeoutMs) && opts.outerTimeoutMs >= timeoutMs && opts.outerTimeoutMs <= 15000
+      ? opts.outerTimeoutMs
+      : hasExplicitTimeout
+        ? Math.min(HEALTH_OUTER_TIMEOUT_MS, timeoutMs + 50)
+        : HEALTH_OUTER_TIMEOUT_MS;
+  const makerTimeoutMs = Number.isSafeInteger(opts.makerTimeoutMs) && opts.makerTimeoutMs >= 50 && opts.makerTimeoutMs <= 3000 ? opts.makerTimeoutMs : HEALTH_MAKER_TIMEOUT_MS;
+  const checkedAt = Date.now();
+  const payout = payoutReadiness(program);
+  let ps = null;
+  try {
+    if (program && typeof program.dataDir === "string" && program.dataDir) {
+      ps = programsettings.loadSafe(program.dataDir).settings;
+    } else if (swapSet && typeof swapSet.programSettings === "function") {
+      ps = swapSet.programSettings();
+    }
+  } catch {
+    ps = null;
+  }
+  const boardRelays = ps && ps.board && Array.isArray(ps.board.relays) && ps.board.relays.length > 0 ? ps.board.relays : null;
+  const fallbackRelays = Array.isArray(offerpost.RELAYS) && offerpost.RELAYS.length ? offerpost.RELAYS : Array.isArray(orderbook.RELAYS) ? orderbook.RELAYS : [];
+  const psRelays = boardRelays || [...fallbackRelays];
+
+  // Start maker check in parallel (bounded strictly at <= makerTimeoutMs).
+  const makerPromise = (async () => {
+    if (!program || !program.maker || typeof program.maker.status !== "function") return null;
+    let ms = null;
+    try {
+      ms = program.maker.status();
+    } catch {
+      return null;
+    }
+    if (!ms || typeof ms !== "object") return null;
+    let addrRes = { timedOut: false, value: null };
+    if (typeof program.maker.addresses === "function") {
+      addrRes = await withHealthTimeout(() => program.maker.addresses(), makerTimeoutMs, null);
+    }
+    const addr = addrRes.value && typeof addrRes.value === "object" ? addrRes.value : null;
+    const ethBalWei = addr && typeof addr.ethHotBalanceWei === "string" && /^\d+$/.test(addr.ethHotBalanceWei) ? BigInt(addr.ethHotBalanceWei) : null;
+    const noidBalMicro = addr && typeof addr.vaultBalanceMicro === "string" && /^\d+$/.test(addr.vaultBalanceMicro) ? BigInt(addr.vaultBalanceMicro) : null;
+    const hotBalMicro = addr && typeof addr.hotWalletBalanceMicro === "string" && /^\d+$/.test(addr.hotWalletBalanceMicro) ? BigInt(addr.hotWalletBalanceMicro) : null;
+    const haltReason = Array.isArray(ms.haltReasons) && ms.haltReasons.length ? scrubHealthText(String(ms.haltReasons[0])) : null;
+    return {
+      live: Boolean(ms.live),
+      halted: Boolean(ms.halted),
+      haltReason,
+      hasEthFeeBalance: ethBalWei !== null && ethBalWei > 0n,
+      hasNoidBalance: Boolean((addr && addr.vaultFunded === true) || (noidBalMicro !== null && noidBalMicro > 0n) || (hotBalMicro !== null && hotBalMicro > 0n)),
+      ethFeeUnavailable: typeof program.maker.addresses === "function" && (addr === null || addrRes.timedOut),
+    };
+  })();
+
+  const nodePromise = (async () => {
+    let rawCheck = null;
+    let timedOut = false;
+    if (program && typeof program.checkHealth === "function") {
+      const res = await withHealthTimeout(() => program.checkHealth({ timeoutMs, relays: psRelays }), outerTimeoutMs, null);
+      timedOut = Boolean(res.timedOut);
+      if (!timedOut && res.value && typeof res.value === "object") rawCheck = res.value;
+    }
+    let node = programNodeStatus(program);
+    if (rawCheck) {
+      const srcNode = rawCheck.node && typeof rawCheck.node === "object" ? rawCheck.node : rawCheck;
+      if (srcNode && typeof srcNode === "object" && (srcNode.noid || srcNode.eth || srcNode.solana)) {
+        const merged = {
+          noid: srcNode.noid || node.noid,
+          eth: srcNode.eth || node.eth,
+          solana: srcNode.solana !== undefined ? srcNode.solana : node.solana,
+        };
+        const aged = withFeeAges(merged);
+        node = { ...aged, solana: sanitizeSolanaNode(merged.solana) };
+      }
+    }
+    let relays = null;
+    if (rawCheck && rawCheck.relays && typeof rawCheck.relays === "object") {
+      const r = rawCheck.relays;
+      const tot = Number.isSafeInteger(r.total) && r.total >= 0 ? r.total : psRelays.length;
+      const open = Number.isSafeInteger(r.reachable) && r.reachable >= 0
+        ? Math.min(tot, r.reachable)
+        : Number.isSafeInteger(r.open) && r.open >= 0
+          ? Math.min(tot, r.open)
+          : r.ok
+            ? tot
+            : 0;
+      relays = { open, total: tot, timedOut: Boolean(r.timedOut), error: r.error ? scrubHealthText(String(r.error)) : null };
+    } else if (timedOut) {
+      relays = { open: 0, total: psRelays.length, timedOut: true, error: null };
+    } else {
+      relays = await probeRelaysBounded(psRelays, {
+        timeoutMs,
+        WebSocket: opts.WebSocket,
+        lookup: opts.lookup,
+        checkRelays: opts.checkRelays,
+        allowLocalTest: false,
+      });
+    }
+    return { node, relays, timedOut };
+  })();
+
+  const [nodeBundle, makerSummary] = await Promise.all([nodePromise, makerPromise]);
+  const { node, relays, timedOut: nodeTimedOut } = nodeBundle;
+
+  let vaultReady = false;
+  let vaultWhy = "Vault cannot be read.";
+  let recoveryConfirmed = false;
+  try {
+    const r = program && program.vault && typeof program.vault.ready === "function" ? program.vault.ready() : null;
+    vaultReady = Boolean(r && r.ok);
+    if (r && r.why) vaultWhy = scrubHealthText(String(r.why));
+    recoveryConfirmed = Boolean(program && program.vault && typeof program.vault.recoveryConfirmed === "function" && program.vault.recoveryConfirmed() === true);
+  } catch {
+    vaultReady = false;
+  }
+
+  const items = [];
+  // 1. Parano1d node
+  const noid = node && node.noid && typeof node.noid === "object" ? node.noid : {};
+  const noidState = typeof noid.state === "string" ? noid.state : "error";
+  if (nodeTimedOut) {
+    items.push({ id: "noid", label: "Parano1d node", status: "error", summary: "Node check timed out after 3 s.", fix: "Start your Parano1d node or check Settings -> Parano1d node." });
+  } else if (noidState === "ok" && (noid.second_state === "error" || noid.second_state === "waiting" || noid.chain_checked === false)) {
+    items.push({ id: "noid", label: "Parano1d node", status: "warn", summary: "Primary connected; backup check pending.", fix: "Wait a few seconds or check your Parano1d node settings." });
+  } else if (noidState === "ok") {
+    const tipText = Number.isSafeInteger(noid.tip) ? ` (block ${noid.tip})` : "";
+    items.push({ id: "noid", label: "Parano1d node", status: "ok", summary: `Connected and synced${tipText}.`, fix: null });
+  } else {
+    const reason = scrubHealthText(noid.why || noid.reason || noid.error || "");
+    items.push({
+      id: "noid",
+      label: "Parano1d node",
+      status: noidState === "waiting" || noidState === "stale" ? "warn" : "error",
+      summary: reason || "Could not reach your Parano1d node.",
+      fix: "Start your Parano1d node or verify its connection in Settings.",
+    });
+  }
+
+  // 2. Ethereum & L2
+  const eth = node && node.eth && typeof node.eth === "object" ? node.eth : {};
+  const ethState = typeof eth.state === "string" ? eth.state : "error";
+  if (nodeTimedOut) {
+    items.push({ id: "eth", label: "Ethereum & L2", status: "error", summary: "Ethereum check timed out after 3 s.", fix: "Check your internet connection or switch RPC endpoints in Settings." });
+  } else if (ethState === "ok") {
+    items.push({
+      id: "eth",
+      label: "Ethereum & L2",
+      status: "ok",
+      summary: eth.fee ? "Connected; gas fee estimate ready." : "Connected.",
+      fix: null,
+    });
+  } else if (ethState === "waiting" || ethState === "stale") {
+    items.push({
+      id: "eth",
+      label: "Ethereum & L2",
+      status: "warn",
+      summary: "Waiting for fresh Ethereum and L2 block data.",
+      fix: "Wait a moment and re-check, or verify network settings in Settings.",
+    });
+  } else {
+    const reason = scrubHealthText(eth.why || eth.reason || eth.error || "");
+    items.push({
+      id: "eth",
+      label: "Ethereum & L2",
+      status: "error",
+      summary: reason || "Could not reach Ethereum and L2 endpoints.",
+      fix: "Check your internet connection or verify network settings in Settings.",
+    });
+  }
+
+  // 3. Solana
+  const sol = node && node.solana && typeof node.solana === "object" ? node.solana : DEFAULT_SOLANA_NODE;
+  if (sol.state === "off") {
+    items.push({ id: "solana", label: "Solana", status: "off", summary: "Not enabled (optional).", fix: null });
+  } else if (nodeTimedOut) {
+    items.push({
+      id: "solana",
+      label: "Solana",
+      status: "error",
+      summary: "Solana check timed out.",
+      fix: "Check your network connection or Solana settings if swapping SOL.",
+    });
+  } else if (sol.state === "ok") {
+    const slotText = Number.isSafeInteger(sol.slot) ? ` (slot ${sol.slot})` : "";
+    items.push({ id: "solana", label: "Solana", status: "ok", summary: `Connected${slotText}.`, fix: null });
+  } else {
+    items.push({
+      id: "solana",
+      label: "Solana",
+      status: "error",
+      summary: scrubHealthText(sol.why || "") || "Solana endpoint could not be reached.",
+      fix: "Check your network connection or Solana settings if swapping SOL.",
+    });
+  }
+
+  // 4. Offer relays
+  if (!relays || relays.total === 0) {
+    items.push({ id: "relays", label: "Offer relays", status: "off", summary: "No offer relays configured.", fix: "Configure offer relays in Settings to use the public board." });
+  } else if (relays.open >= Math.min(2, relays.total)) {
+    items.push({ id: "relays", label: "Offer relays", status: "ok", summary: `${relays.open} of ${relays.total} relays connected.`, fix: null });
+  } else if (relays.open >= 1) {
+    items.push({
+      id: "relays",
+      label: "Offer relays",
+      status: "warn",
+      summary: `${relays.open} of ${relays.total} relays connected.`,
+      fix: "Offers work, though some relays did not reply within 3 s.",
+    });
+  } else {
+    items.push({
+      id: "relays",
+      label: "Offer relays",
+      status: "error",
+      summary: relays.timedOut ? "Offer relays timed out after 3 s." : scrubHealthText(relays.error || "") || `0 of ${relays.total} relays connected.`,
+      fix: "Check your internet connection, VPN, or firewall if browsing Offers.",
+    });
+  }
+
+  // 5. Fee & payout readiness
+  if (!vaultReady) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "error",
+      summary: vaultWhy || "Key vault is locked or not set up.",
+      fix: "Unlock your key vault or complete setup before swapping.",
+    });
+  } else if (!recoveryConfirmed) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Recovery code confirmation still needed.",
+      fix: "Confirm your recovery code before starting a new swap.",
+    });
+  } else if (makerSummary && makerSummary.halted) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "error",
+      summary: makerSummary.haltReason || "Provide Liquidity stopped due to a safety check.",
+      fix: "Open Provide Liquidity to clear the safety pause.",
+    });
+  } else if (!payout.noid && !payout.eth) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Vault unlocked; payout addresses are not saved yet.",
+      fix: "Set up your NOID and EVM payout addresses in Settings.",
+    });
+  } else if (!payout.noid) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Parano1d (NOID) payout address is missing.",
+      fix: "Add your Parano1d payout address in Settings.",
+    });
+  } else if (!payout.eth) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Ethereum & L2 payout address is missing.",
+      fix: "Add your Ethereum & L2 payout address in Settings.",
+    });
+  } else if (!payout.eth_mainnet_usable) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Saved EVM payout came from a test network or needs mainnet confirmation.",
+      fix: "Verify or update your Ethereum & L2 payout address in Settings before mainnet swaps.",
+    });
+  } else if (makerSummary && makerSummary.live && makerSummary.ethFeeUnavailable) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Vault and payouts ready; liquidity gas balance check timed out.",
+      fix: "Re-check in a moment or view balances in Provide Liquidity.",
+    });
+  } else if (makerSummary && makerSummary.live && !makerSummary.hasEthFeeBalance) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Provide Liquidity is active with 0 EVM hot-wallet gas.",
+      fix: "Deposit EVM gas in Provide Liquidity before taking offers.",
+    });
+  } else if (eth.state === "ok" && eth.fee && eth.fee.stale) {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "warn",
+      summary: "Vault and payouts ready; gas fee estimate is stale.",
+      fix: "Re-check health or open New swap to refresh gas estimates.",
+    });
+  } else {
+    items.push({
+      id: "fees_payout",
+      label: "Fee & payout readiness",
+      status: "ok",
+      summary: "Vault unlocked, fees available, and payout addresses ready.",
+      fix: null,
+    });
+  }
+
+  const scrubbedItems = items.map((it) => ({
+    id: String(it.id),
+    label: scrubHealthText(String(it.label)),
+    status: it.status,
+    summary: scrubHealthText(String(it.summary || "")),
+    fix: it.fix ? scrubHealthText(String(it.fix)) : null,
+  }));
+  const hasError = scrubbedItems.some((it) => it.status === "error");
+  const hasWarn = scrubbedItems.some((it) => it.status === "warn");
+  const overall = hasError ? "issue" : hasWarn ? "attention" : "ready";
+  return {
+    ok: !hasError,
+    checked_at: checkedAt,
+    overall,
+    payout_ready: payout,
+    items: scrubbedItems,
+  };
+}
+
 /** The answer of GET /api/program (spec I9). Nothing secret: no key, no address, no node URL. */
 function programPayload(program, swapSet, solDeps, btcDeps) {
   swapSet.scanIfStale();
@@ -3984,6 +4429,7 @@ function programPayload(program, swapSet, solDeps, btcDeps) {
     maker,
     board: { enabled: !!(ps && ps.board.relays.length >= 2), slot: slot ? slot.id : null },
     update,
+    payout_ready: payoutReadiness(program),
     form: { profiles: formProfileView(ps), roles: ["alice", "bob"], assets: [...ASSETS] },
   };
 }
@@ -6966,6 +7412,10 @@ function programRequestHandler(program, swapSet, getServer, practiceCtx, market,
         }
         return send(res, 200, programPayload(program, swapSet, solDeps, btcDeps));
       }
+      if (p === "/api/program/health") {
+        const health = await programHealthCheck(program, swapSet, (practiceCtx && practiceCtx.health) || {});
+        return send(res, 200, health);
+      }
       if (p === "/api/practice") return send(res, 200, practice.get(practiceHost, practiceNow()));
       if (p === "/api/market") {
         // the market reference (display only): the cached reading, a read first when one is due; "off" when the person turned the update check off; nothing of the page or the swap is read or sent
@@ -7447,7 +7897,7 @@ async function startProgramServer(program, deps = {}) {
     deps,
   });
   handoverCtx.taker = takerService;
-  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now }, market, offers, orderbookRoutes, wiredProgramSolDeps, deps.btc || null, solOffers, handoffBox, handoverCtx);
+  const handler = programRequestHandler(program, swapSet, () => state, { host: practice.createHost(), now: deps.now, health: deps.health }, market, offers, orderbookRoutes, wiredProgramSolDeps, deps.btc || null, solOffers, handoffBox, handoverCtx);
   swapSet.scan();
   swapSet.emitStake();
   let timer = null;
@@ -7520,6 +7970,9 @@ module.exports = {
   withFeeAges,
   programNodeStatus,
   programPayload,
+  payoutReadiness,
+  programHealthCheck,
+  scrubHealthText,
   listBtcAtStake,
   createServer,
   parseArgs,

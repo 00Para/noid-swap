@@ -12,6 +12,8 @@
 //! - `fund-htlc` : preflight-gated, busy-shard-safe, cold-refund-guarded, deadline/lock_by/T9-guarded
 //!                 continuing spend (`prove_continuing_spend`) with crash-safe `pending_tx` persistence
 //!                 BEFORE `paranoid_submitTxIntent` and exact-window `--retry-pending`.
+//! - `match-wallet`: scan a directory (`wallet.key` + `wallet.meta` and `*.wallet`/`*.json`) for
+//!                 cold recovery credentials matching `params.recovery_key`.
 //! - `recover`   : strictly fail-closed before `recover_at`; terminal cold-key close (`prove_recovery_close`)
 //!                 sweeping `balance - fee` to `recovery_key`.
 
@@ -54,11 +56,13 @@ use crate::parano1d_ext::{
     normalize_fixed_hex, read_regular_file_bounded, read_secret_file_0600, redact_url,
     system_now_unix,
 };
-use crate::secret::sha256;
+use crate::secret::{sha256, Secret, SecretError};
 use crate::sol_swapfile::SolSwapPublic;
 use crate::swapfile::{detect_contract_version, Passphrase};
 use crate::wallet::chain::NodeReads;
-use crate::wallet::key::{WalletFile, WalletKey};
+use crate::wallet::key::{
+    RecoveryAuthority, WalletFile, WalletKey, MAX_WALLET_FILE_BYTES, WALLET_FILE_VERSION,
+};
 use crate::wallet::persist::{
     all_unspent, archive_record, next_step, submit_bytes, Next, SendKind, SendRecord, SubmitReport,
     SubmitVerdict,
@@ -74,6 +78,12 @@ const MAX_RPC_TIMEOUT_SECS: u64 = 600;
 const MAX_LOCK_TIMEOUT_SECS: u64 = 1800;
 const MAX_BUNDLE_FILE_BYTES: usize = 512 * 1024;
 const MAX_PASSPHRASE_FILE_BYTES: usize = 4 * 1024;
+const NOID_PLAIN_KEY_MAGIC: &[u8; 16] = b"noid_plain_key_1";
+const NOID_PLAIN_KEY_LEN: usize = 48;
+const DEFAULT_MATCH_MAX_INDEX: u32 = 64;
+const MAX_MATCH_MAX_INDEX: u32 = 256;
+const MAX_MATCH_DIR_ENTRIES: usize = 128;
+const MAX_RECOVERY_SECRET_STDIN_BYTES: usize = 4 * 1024;
 
 const MM_VAULT_USAGE: &str = "usage:
   swap-cli mm-vault create --out FILE --vault-id ID
@@ -108,11 +118,13 @@ const MM_VAULT_USAGE: &str = "usage:
                               [--allow-zero-peers] [--allow-testnet] [--allow-pre-v2-1]
                               [--dry-run] [--lock-timeout-secs 1..=1800] [--json-refusals]
                               [--allow-plain-http] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS] [--json]
-  swap-cli mm-vault recover --vault FILE (--recovery-wallet FILE | --retry-pending)
+  swap-cli mm-vault match-wallet --vault FILE --dir DIR [--max-index 0..=256] [--json]
+  swap-cli mm-vault recover --vault FILE
+                            (--recovery-wallet FILE | --recovery-key-file FILE [--recovery-index N] [--max-index 0..=256] | --recovery-secret-stdin [--max-index 0..=256] | --retry-pending)
                             (--noid-rpc URL [--noid-rpc-2 URL] | --noid-fixture FILE [--noid-fixture-2 FILE]) [--submit-rpc URL]...
                             [--single-node-ok] [--require-dual-node]
                             [--allow-zero-peers] [--allow-testnet] [--allow-pre-v2-1]
-                            [--passphrase-env VAR | --passphrase-file FILE]
+                            [--passphrase-env VAR | --passphrase-file FILE | --passphrase-stdin]
                             [--dry-run] [--lock-timeout-secs 1..=1800]
                             [--allow-plain-http] [--transport tcp|curl] [--curl-path PATH] [--rpc-timeout SECS] [--json]";
 
@@ -466,6 +478,32 @@ pub struct RecoverVaultReport {
     pub fee_micronoid: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit: Option<SubmitSummary>,
+    pub warnings: Vec<String>,
+}
+
+/// Request for `match_vault_wallets` (`mm-vault match-wallet`).
+#[derive(Clone, Debug)]
+pub struct MatchWalletRequest {
+    pub vault_path: PathBuf,
+    pub dir: PathBuf,
+    pub max_index: u32,
+}
+
+/// Matched wallet entry inside a scanned directory (basename only, never full paths).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletMatchEntry {
+    pub kind: String,
+    pub filename: String,
+    pub index: Option<u32>,
+}
+
+/// Result of `match_vault_wallets` (`mm-vault match-wallet`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchWalletReport {
+    pub ok: bool,
+    pub recovery_address: String,
+    pub matches: Vec<WalletMatchEntry>,
+    pub unique: bool,
     pub warnings: Vec<String>,
 }
 
@@ -3249,6 +3287,249 @@ fn fund_htlc_core(
     })
 }
 
+/// Load a Parano1d native 48-byte `wallet.key` (`noid_plain_key_1` + 32-byte master secret)
+/// enforcing `0600` ownership/symlink checks and refusing public test vectors or all-zero secrets.
+pub fn load_noid_key_file(path: &Path) -> Res<WalletKey> {
+    let raw = read_secret_file_0600(path, NOID_PLAIN_KEY_LEN)?;
+    if raw.len() != NOID_PLAIN_KEY_LEN || &raw[..16] != NOID_PLAIN_KEY_MAGIC {
+        return Err(format!(
+            "{}: invalid Parano1d wallet.key format (expected 48-byte noid_plain_key_1)",
+            path.display()
+        ));
+    }
+    let mut master = zeroize::Zeroizing::new([0u8; 32]);
+    master.copy_from_slice(&raw[16..NOID_PLAIN_KEY_LEN]);
+    let secret = Secret::from_bytes(*master);
+    if secret.is_public_test_vector() {
+        return Err("refusing public test vector or all-zero master secret".to_string());
+    }
+    Ok(WalletKey::from_secret(secret))
+}
+
+#[derive(Deserialize)]
+struct NoidWalletMeta {
+    #[serde(default)]
+    active_index: Option<u32>,
+    #[serde(default)]
+    next_index: Option<u32>,
+}
+
+fn describe_skipped_candidate(filename: &str, err: &str) -> String {
+    if err.contains("symlink") || err.contains("non-regular") {
+        format!("skipped {filename}: symlink or non-regular file")
+    } else if err.contains("permissions") || err.contains("owner uid") || err.contains("hardlinked") {
+        format!("skipped {filename}: unsafe file permissions or ownership")
+    } else if err.contains("exceeds limit") || err.contains("file size") {
+        format!("skipped {filename}: file size exceeds limit")
+    } else if err.contains("test vector") {
+        format!("skipped {filename}: public test vector refused")
+    } else {
+        format!("skipped {filename}: unreadable or invalid wallet file")
+    }
+}
+
+/// Inspect `req.dir` (refusing symlinks/non-directories, capped at 128 entries) for a Parano1d
+/// `wallet.key` or standalone encrypted `WalletFile` (`*.wallet` / `*.json`) matching the vault's
+/// `params.recovery_key`. Never exposes directory paths or secret bytes in output/warnings.
+pub fn match_vault_wallets(req: &MatchWalletRequest) -> Res<MatchWalletReport> {
+    if req.max_index > MAX_MATCH_MAX_INDEX {
+        return Err(format!(
+            "--max-index {} out of range 0..={MAX_MATCH_MAX_INDEX}",
+            req.max_index
+        ));
+    }
+
+    let state = MmVaultState::load(&req.vault_path)?;
+    let mm_params = state.params.validate()?;
+    let target = mm_params.recovery_key;
+
+    let dir_meta = std::fs::symlink_metadata(&req.dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "wallet directory does not exist".to_string()
+        } else {
+            "wallet directory could not be accessed".to_string()
+        }
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(
+            "wallet directory must be a regular directory (symlinks are refused)".to_string(),
+        );
+    }
+
+    let mut matches: Vec<WalletMatchEntry> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Optional wallet.meta (`{ active_index, next_index }`) to prioritize `active_index`.
+    let meta_path = req.dir.join("wallet.meta");
+    let mut preferred_index: Option<u32> = None;
+    match std::fs::symlink_metadata(&meta_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                warnings.push("ignored wallet.meta: symlink or non-regular file".to_string());
+            } else {
+                match read_regular_file_bounded(&meta_path, MAX_WALLET_FILE_BYTES) {
+                    Ok(bytes) => match std::str::from_utf8(&bytes)
+                        .map_err(|_| "wallet.meta is not valid UTF-8".to_string())
+                        .and_then(parse_strict_json)
+                        .and_then(|val| {
+                            serde_json::from_value::<NoidWalletMeta>(val)
+                                .map_err(|e| format!("wallet.meta parse error: {e}"))
+                        }) {
+                        Ok(wmeta) => {
+                            preferred_index = wmeta.active_index;
+                            if let Some(active) = wmeta.active_index {
+                                if active > WalletKey::MAX_PREFERRED_INDEX {
+                                    warnings.push(format!(
+                                        "wallet.meta active_index={active} exceeds maximum direct check bound {}",
+                                        WalletKey::MAX_PREFERRED_INDEX
+                                    ));
+                                }
+                            }
+                            if let Some(next_idx) = wmeta.next_index {
+                                if next_idx > req.max_index.saturating_add(1) {
+                                    warnings.push(format!(
+                                        "wallet.meta next_index={next_idx} exceeds --max-index {} scan bound",
+                                        req.max_index
+                                    ));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            warnings.push("ignored wallet.meta: invalid metadata JSON".to_string());
+                        }
+                    },
+                    Err(err) => {
+                        warnings.push(describe_skipped_candidate("wallet.meta", &err));
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            warnings.push("ignored wallet.meta: could not inspect metadata".to_string());
+        }
+    }
+
+    // Optional Parano1d native 48-byte `wallet.key`.
+    let key_path = req.dir.join("wallet.key");
+    match std::fs::symlink_metadata(&key_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                warnings.push("skipped wallet.key: symlink or non-regular file".to_string());
+            } else {
+                match load_noid_key_file(&key_path) {
+                    Ok(key) => {
+                        if let Some((idx, _spend_secret)) =
+                            key.find_index_for_address(&target, preferred_index, req.max_index)
+                        {
+                            matches.push(WalletMatchEntry {
+                                kind: "noid-key".to_string(),
+                                filename: "wallet.key".to_string(),
+                                index: Some(idx),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(describe_skipped_candidate("wallet.key", &err));
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            warnings.push("skipped wallet.key: could not inspect file".to_string());
+        }
+    }
+
+    // Scan `*.wallet` / `*.json` entries in `req.dir`, strictly capped at 128 directory entries.
+    let rd = std::fs::read_dir(&req.dir)
+        .map_err(|_| "failed to read wallet directory".to_string())?;
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen_entries: usize = 0;
+    for entry_res in rd {
+        if seen_entries >= MAX_MATCH_DIR_ENTRIES {
+            warnings.push(format!(
+                "directory scan capped at {MAX_MATCH_DIR_ENTRIES} entries; remaining entries were skipped"
+            ));
+            break;
+        }
+        seen_entries += 1;
+        let Ok(entry) = entry_res else {
+            warnings.push("skipped unreadable directory entry".to_string());
+            continue;
+        };
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            warnings.push("skipped non-utf8 directory entry".to_string());
+            continue;
+        };
+        if name.contains('/') || name.contains('\\') {
+            continue;
+        }
+        let is_candidate = Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("wallet") || ext.eq_ignore_ascii_case("json")
+            });
+        if is_candidate {
+            candidates.push(name.to_string());
+        }
+    }
+    candidates.sort();
+
+    for name in candidates {
+        let entry_path = req.dir.join(&name);
+        let meta = match std::fs::symlink_metadata(&entry_path) {
+            Ok(m) => m,
+            Err(_) => {
+                warnings.push(format!("skipped {name}: could not inspect file"));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            warnings.push(format!("skipped {name}: symlink or non-regular file"));
+            continue;
+        }
+        match WalletFile::load(&entry_path) {
+            Ok(wf) => {
+                if wf.version != WALLET_FILE_VERSION {
+                    warnings.push(format!(
+                        "skipped {name}: unsupported wallet file version {}",
+                        wf.version
+                    ));
+                    continue;
+                }
+                match Address::parse(&wf.address) {
+                    Ok(addr) if addr == target => {
+                        matches.push(WalletMatchEntry {
+                            kind: "wallet-file".to_string(),
+                            filename: name,
+                            index: None,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        warnings.push(format!("skipped {name}: invalid wallet address"));
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(describe_skipped_candidate(&name, &err.to_string()));
+            }
+        }
+    }
+
+    let unique = matches.len() == 1;
+    Ok(MatchWalletReport {
+        ok: true,
+        recovery_address: target.to_bech32(),
+        matches,
+        unique,
+        warnings,
+    })
+}
+
 /// Execute terminal cold-key recovery close (`prove_recovery_close`) at/after `recover_at`,
 /// sweeping `balance - fee` to `recovery_key`. Strictly fails closed if `tip < recover_at`.
 pub fn recover_vault(
@@ -3257,9 +3538,10 @@ pub fn recover_vault(
     rpc: &dyn JsonRpc,
     nodes: &[(&str, &dyn IntentSubmitter)],
 ) -> Res<RecoverVaultReport> {
+    let auth = recovery_key.map(RecoveryAuthority::from_wallet_key);
     recover_vault_checked(
         req,
-        recovery_key,
+        auth.as_ref(),
         rpc,
         None,
         &PreflightOptions::default(),
@@ -3270,7 +3552,7 @@ pub fn recover_vault(
 /// Preflight + F5 dual-node checked variant of [`recover_vault`] (C-8, H-6, H-7, H-8).
 pub fn recover_vault_checked(
     req: &RecoverVaultRequest,
-    recovery_key: Option<&WalletKey>,
+    recovery_auth: Option<&RecoveryAuthority>,
     rpc: &dyn JsonRpc,
     rpc2: Option<&dyn JsonRpc>,
     preflight_opts: &PreflightOptions,
@@ -3312,10 +3594,10 @@ pub fn recover_vault_checked(
                 pending.txid
             ));
         }
-        if let Some(key) = recovery_key {
-            if key.address() != mm_params.recovery_key {
+        if let Some(auth) = recovery_auth {
+            if auth.address != mm_params.recovery_key {
                 return Err(
-                    "recovery wallet address does not match vault params.recovery_key".to_string(),
+                    "recovery authority address does not match vault params.recovery_key".to_string(),
                 );
             }
         }
@@ -3402,12 +3684,12 @@ pub fn recover_vault_checked(
         ));
     }
 
-    let key = recovery_key
-        .ok_or_else(|| "recovery wallet key is required to prove mm-vault recover".to_string())?;
-    if key.address() != mm_params.recovery_key {
+    let auth = recovery_auth
+        .ok_or_else(|| "recovery authority is required to prove mm-vault recover".to_string())?;
+    if auth.address != mm_params.recovery_key {
         return Err(format!(
-            "recovery wallet address {} does not match vault recovery_key {}",
-            key.address().to_bech32(),
+            "recovery authority address {} does not match vault recovery_key {}",
+            auth.address.to_bech32(),
             mm_params.recovery_key.to_bech32()
         ));
     }
@@ -3465,7 +3747,7 @@ pub fn recover_vault_checked(
         amount: live.amount_micronoid,
         creation_id: live.creation_id,
     };
-    let mut rec_secret = key.spend_secret();
+    let mut rec_secret = auth.spend_secret.clone();
     let proven = prove_recovery_close(
         &current_opening,
         input,
@@ -3608,6 +3890,7 @@ pub fn run_mm_vault_cmd(args: &[String]) -> Res<()> {
         "sync" => cmd_sync(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "fund-htlc" => cmd_fund_htlc(&args[1..]),
+        "match-wallet" => cmd_match_wallet(&args[1..]),
         "recover" => cmd_recover(&args[1..]),
         other => Err(format!(
             "unknown mm-vault subcommand {other:?}\n{MM_VAULT_USAGE}"
@@ -3625,6 +3908,11 @@ fn is_forbidden_secret_flag(name: &str) -> bool {
             | "password"
             | "spending-secret"
             | "recovery-secret"
+            | "recovery-key-hex"
+            | "master-secret"
+            | "seed"
+            | "seed-phrase"
+            | "mnemonic"
             | "private-key"
     )
 }
@@ -3711,6 +3999,75 @@ fn parse_u64_flag(flags: &HashMap<String, Vec<String>>, key: &str) -> Res<Option
 
 fn req_u64_flag(flags: &HashMap<String, Vec<String>>, key: &str) -> Res<u64> {
     parse_u64_flag(flags, key)?.ok_or_else(|| format!("missing required flag --{key}"))
+}
+
+fn parse_u32_flag(flags: &HashMap<String, Vec<String>>, key: &str) -> Res<Option<u32>> {
+    match parse_u64_flag(flags, key)? {
+        Some(v) => u32::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("--{key} {v} out of range")),
+        None => Ok(None),
+    }
+}
+
+fn parse_max_index(flags: &HashMap<String, Vec<String>>) -> Res<u32> {
+    match parse_u32_flag(flags, "max-index")? {
+        Some(n) if n <= MAX_MATCH_MAX_INDEX => Ok(n),
+        Some(n) => Err(format!(
+            "--max-index {n} out of range 0..={MAX_MATCH_MAX_INDEX}"
+        )),
+        None => Ok(DEFAULT_MATCH_MAX_INDEX),
+    }
+}
+
+fn read_recovery_secret_from_reader<R: std::io::Read>(reader: R) -> Res<WalletKey> {
+    use std::io::Read as _;
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(MAX_RECOVERY_SECRET_STDIN_BYTES + 1));
+    reader
+        .take(MAX_RECOVERY_SECRET_STDIN_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("--recovery-secret-stdin: {e}"))?;
+    if buf.len() > MAX_RECOVERY_SECRET_STDIN_BYTES {
+        return Err(format!(
+            "--recovery-secret-stdin: more than {MAX_RECOVERY_SECRET_STDIN_BYTES} bytes; refusing"
+        ));
+    }
+    let text = zeroize::Zeroizing::new(match String::from_utf8(std::mem::take(&mut *buf)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _wiped = zeroize::Zeroizing::new(e.into_bytes());
+            return Err("--recovery-secret-stdin: not valid UTF-8".to_string());
+        }
+    });
+    let cleaned = zeroize::Zeroizing::new(
+        text.chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>(),
+    );
+    drop(text);
+    let secret = Secret::from_hex(&cleaned).map_err(|err| match err {
+        SecretError::BadLength(n) => format!(
+            "--recovery-secret-stdin: secret must be exactly 64 hex characters (32 bytes), got {n}"
+        ),
+        _ => "--recovery-secret-stdin: secret is not valid hex".to_string(),
+    })?;
+    if secret.is_public_test_vector() {
+        return Err(
+            "--recovery-secret-stdin: refusing public test vector or all-zero master secret"
+                .to_string(),
+        );
+    }
+    Ok(WalletKey::from_secret(secret))
+}
+
+fn read_recovery_secret_from_stdin() -> Res<WalletKey> {
+    use std::io::IsTerminal as _;
+    if std::io::stdin().is_terminal() {
+        return Err("--recovery-secret-stdin reads a pipe only; stdin is a terminal".to_string());
+    }
+    let stdin = std::io::stdin();
+    let locked = stdin.lock();
+    read_recovery_secret_from_reader(locked)
 }
 
 fn parse_lock_timeout(flags: &HashMap<String, Vec<String>>) -> Res<Duration> {
@@ -4511,12 +4868,50 @@ fn cmd_fund_htlc(args: &[String]) -> Res<()> {
     res.map_err(|e| scrub_sensitive_urls(&e, &url_refs))
 }
 
+fn cmd_match_wallet(args: &[String]) -> Res<()> {
+    let flags = parse_flags(
+        args,
+        &["vault", "dir", "max-index"],
+        &[],
+        &["json"],
+    )?;
+    let req = MatchWalletRequest {
+        vault_path: PathBuf::from(req_flag(&flags, "vault")?),
+        dir: PathBuf::from(req_flag(&flags, "dir")?),
+        max_index: parse_max_index(&flags)?,
+    };
+    let report = match_vault_wallets(&req)?;
+    if flags.contains_key("json") {
+        print_json(&report)
+    } else {
+        println!("ok: {}", report.ok);
+        println!("recovery_address: {}", report.recovery_address);
+        println!("unique: {}", report.unique);
+        println!("matches_count: {}", report.matches.len());
+        for m in &report.matches {
+            println!(
+                "match: kind={} filename={} index={}",
+                m.kind,
+                m.filename,
+                m.index.map_or_else(|| "null".to_string(), |i| i.to_string())
+            );
+        }
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
+        Ok(())
+    }
+}
+
 fn cmd_recover(args: &[String]) -> Res<()> {
     let flags = parse_flags(
         args,
         &[
             "vault",
             "recovery-wallet",
+            "recovery-key-file",
+            "recovery-index",
+            "max-index",
             "noid-rpc",
             "noid-rpc-2",
             "noid-fixture",
@@ -4530,6 +4925,7 @@ fn cmd_recover(args: &[String]) -> Res<()> {
         ],
         &["submit-rpc"],
         &[
+            "recovery-secret-stdin",
             "passphrase-stdin",
             "single-node-ok",
             "require-dual-node",
@@ -4547,21 +4943,103 @@ fn cmd_recover(args: &[String]) -> Res<()> {
 
     let res = (|| -> Res<()> {
         let retry_pending = flags.contains_key("retry-pending");
-        let recovery_key = match opt_flag(&flags, "recovery-wallet") {
-            Some(wpath) => {
-                let pass = read_passphrase(&flags)?;
-                let k = WalletFile::load(Path::new(wpath))
-                    .map_err(|e| format!("--recovery-wallet: {e}"))?
-                    .open(&pass)
-                    .map_err(|e| format!("--recovery-wallet open failed: {e}"))?;
-                Some(k)
-            }
-            None if retry_pending => None,
-            None => {
+        let wallet_flag = opt_flag(&flags, "recovery-wallet");
+        let key_file_flag = opt_flag(&flags, "recovery-key-file");
+        let secret_stdin_flag = flags.contains_key("recovery-secret-stdin");
+        let has_pass_flag = opt_flag(&flags, "passphrase-env").is_some()
+            || opt_flag(&flags, "passphrase-file").is_some()
+            || flags.contains_key("passphrase-stdin");
+        let recovery_index = parse_u32_flag(&flags, "recovery-index")?;
+        let has_max_index = opt_flag(&flags, "max-index").is_some();
+        let max_index = parse_max_index(&flags)?;
+
+        let mode_count = usize::from(wallet_flag.is_some())
+            + usize::from(key_file_flag.is_some())
+            + usize::from(secret_stdin_flag);
+
+        if retry_pending {
+            if mode_count > 0 {
                 return Err(
-                    "missing required flag --recovery-wallet (or pass --retry-pending)".to_string(),
+                    "--retry-pending cannot be combined with --recovery-wallet, --recovery-key-file, or --recovery-secret-stdin"
+                        .to_string(),
                 );
             }
+            if has_pass_flag {
+                return Err(
+                    "--passphrase-env, --passphrase-file, and --passphrase-stdin cannot be used with --retry-pending"
+                        .to_string(),
+                );
+            }
+            if recovery_index.is_some() || has_max_index {
+                return Err(
+                    "--recovery-index and --max-index cannot be used with --retry-pending"
+                        .to_string(),
+                );
+            }
+        } else {
+            if mode_count == 0 {
+                return Err(
+                    "missing recovery credentials: pass one of --recovery-wallet FILE, --recovery-key-file FILE, --recovery-secret-stdin (or pass --retry-pending)"
+                        .to_string(),
+                );
+            }
+            if mode_count > 1 {
+                return Err(
+                    "give at most one of --recovery-wallet, --recovery-key-file, or --recovery-secret-stdin"
+                        .to_string(),
+                );
+            }
+            if (key_file_flag.is_some() || secret_stdin_flag) && has_pass_flag {
+                return Err(
+                    "--passphrase-env, --passphrase-file, and --passphrase-stdin cannot be used with --recovery-key-file or --recovery-secret-stdin"
+                        .to_string(),
+                );
+            }
+            if wallet_flag.is_some() && (recovery_index.is_some() || has_max_index) {
+                return Err(
+                    "--recovery-index and --max-index cannot be used with --recovery-wallet"
+                        .to_string(),
+                );
+            }
+            if recovery_index.is_some() && key_file_flag.is_none() {
+                return Err("--recovery-index requires --recovery-key-file".to_string());
+            }
+        }
+
+        let vault_path = PathBuf::from(req_flag(&flags, "vault")?);
+
+        let recovery_auth = if retry_pending {
+            None
+        } else if let Some(wpath) = wallet_flag {
+            let pass = read_passphrase(&flags)?;
+            let k = WalletFile::load(Path::new(wpath))
+                .map_err(|e| format!("--recovery-wallet: {e}"))?
+                .open(&pass)
+                .map_err(|e| format!("--recovery-wallet open failed: {e}"))?;
+            Some(RecoveryAuthority::from_wallet_key(&k))
+        } else {
+            let vault_state = MmVaultState::load(&vault_path)?;
+            let mm_params = vault_state.params.validate()?;
+            let master_key = if let Some(kpath) = key_file_flag {
+                load_noid_key_file(Path::new(kpath))
+                    .map_err(|e| format!("--recovery-key-file: {e}"))?
+            } else {
+                read_recovery_secret_from_stdin()?
+            };
+            let (auth, _matched_index) = RecoveryAuthority::from_master_matching(
+                &master_key,
+                &mm_params.recovery_key,
+                recovery_index,
+                max_index,
+            )
+            .map_err(|e| {
+                if key_file_flag.is_some() {
+                    format!("--recovery-key-file: {e}")
+                } else {
+                    format!("--recovery-secret-stdin: {e}")
+                }
+            })?;
+            Some(auth)
         };
 
         let net = parse_net_opts(&flags)?;
@@ -4574,7 +5052,7 @@ fn cmd_recover(args: &[String]) -> Res<()> {
         let preflight_opts = parse_preflight_opts(&flags);
 
         let req = RecoverVaultRequest {
-            vault_path: PathBuf::from(req_flag(&flags, "vault")?),
+            vault_path,
             retry_pending,
             dry_run: flags.contains_key("dry-run"),
             lock_timeout: parse_lock_timeout(&flags)?,
@@ -4582,7 +5060,7 @@ fn cmd_recover(args: &[String]) -> Res<()> {
 
         let mut report = recover_vault_checked(
             &req,
-            recovery_key.as_ref(),
+            recovery_auth.as_ref(),
             sources.primary.as_ref(),
             sources.secondary.as_deref(),
             &preflight_opts,
@@ -5281,5 +5759,130 @@ mod tests {
         assert!(!rep_rec_cleared.busy_pending_tx);
         assert_eq!(rep_rec_cleared.cleared_pending_txid.as_deref(), Some(rec_txid.as_str()));
         assert_eq!(rep_rec_cleared.cleared_pending_kind.as_deref(), Some("recover"));
+    }
+
+    #[test]
+    fn recovery_secret_stdin_reader_enforces_bounds_utf8_hex_and_test_vector() {
+        let valid = htlc_harness::seq_bytes(0x44);
+        let hex_valid = hex::encode(valid);
+        let padded = format!(" \n {} \t {} \r\n", &hex_valid[..20], &hex_valid[20..]);
+        let parsed = read_recovery_secret_from_reader(padded.as_bytes()).unwrap();
+        assert_eq!(*parsed.master().bytes(), valid);
+
+        // Oversize (> 4096 bytes) refused
+        let oversize = vec![b'a'; MAX_RECOVERY_SECRET_STDIN_BYTES + 1];
+        let err_over = read_recovery_secret_from_reader(&oversize[..]).unwrap_err();
+        assert!(err_over.contains("4096"), "{err_over}");
+
+        // Invalid UTF-8 refused without echoing bytes
+        let bad_utf8 = [0xff_u8, 0xfe, 0xfd];
+        let err_utf8 = read_recovery_secret_from_reader(&bad_utf8[..]).unwrap_err();
+        assert!(err_utf8.contains("UTF-8"), "{err_utf8}");
+
+        // Wrong length refused
+        let err_len = read_recovery_secret_from_reader(&b"abcd"[..]).unwrap_err();
+        assert!(err_len.contains("64 hex"), "{err_len}");
+
+        // Non-hex refused without echoing input characters
+        let bad_hex = "zz".repeat(32);
+        let err_hex = read_recovery_secret_from_reader(bad_hex.as_bytes()).unwrap_err();
+        assert!(err_hex.contains("not valid hex"), "{err_hex}");
+        assert!(!err_hex.contains("zz"));
+
+        // Public test vector & all-zero refused
+        let pub_vec = hex::encode(htlc_harness::seq_bytes(0));
+        assert!(read_recovery_secret_from_reader(pub_vec.as_bytes())
+            .unwrap_err()
+            .contains("public test vector"));
+        let all_zero = "00".repeat(32);
+        assert!(read_recovery_secret_from_reader(all_zero.as_bytes())
+            .unwrap_err()
+            .contains("public test vector"));
+    }
+
+    #[test]
+    fn match_wallet_enforces_max_index_cap_and_128_entry_dir_cap_and_flag_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("cap.mm-vault.json");
+        let scan_dir = TempDir::new().unwrap();
+        let spend_key = WalletKey::from_secret(Secret::from_bytes([0x17u8; 32]));
+        let recov_key = WalletKey::from_secret(Secret::from_bytes([0x27u8; 32]));
+        let cfg = MmVaultConfig {
+            spending_key_hex: spend_key.address().to_bech32(),
+            recovery_key_hex: recov_key.address().to_bech32(),
+            payout_recipient_hex: None,
+            start_height: 300_000,
+            period_blocks: 1_000,
+            budget_micronoid: 50_000_000,
+            max_payout_micronoid: 20_000_000,
+            max_fee_micronoid: SAFE_OCCUPANCY_MAX_FEE_MICRONOID,
+            min_retained_micronoid: 1_000_000,
+            recover_at: 305_000,
+            expected_claim_fee_micronoid: SAFE_OCCUPANCY_MAX_FEE_MICRONOID,
+        };
+        MmVaultState::new("cap-vault".to_string(), cfg)
+            .unwrap()
+            .save_new(&vault_path)
+            .unwrap();
+
+        // --max-index > 256 refused
+        let err_max = run_mm_vault_cmd(&[
+            "match-wallet".into(),
+            "--vault".into(),
+            vault_path.to_str().unwrap().into(),
+            "--dir".into(),
+            scan_dir.path().to_str().unwrap().into(),
+            "--max-index".into(),
+            "257".into(),
+        ])
+        .unwrap_err();
+        assert!(err_max.contains("0..=256"), "{err_max}");
+
+        // 130 dummy entries trigger the 128-entry scan cap warning
+        for i in 0..130 {
+            std::fs::write(scan_dir.path().join(format!("dummy-{i:03}.txt")), b"x").unwrap();
+        }
+        let rep = match_vault_wallets(&MatchWalletRequest {
+            vault_path: vault_path.clone(),
+            dir: scan_dir.path().to_path_buf(),
+            max_index: 20,
+        })
+        .unwrap();
+        assert!(rep.ok);
+        assert!(!rep.unique);
+        assert!(rep.matches.is_empty());
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("capped at 128 entries")),
+            "{:?}",
+            rep.warnings
+        );
+        for w in &rep.warnings {
+            assert!(!w.contains(scan_dir.path().to_str().unwrap()));
+        }
+
+        // Flag conflict checks on recover
+        let err_retry_key = run_mm_vault_cmd(&[
+            "recover".into(),
+            "--vault".into(),
+            vault_path.to_str().unwrap().into(),
+            "--retry-pending".into(),
+            "--recovery-key-file".into(),
+            "wallet.key".into(),
+        ])
+        .unwrap_err();
+        assert!(err_retry_key.contains("--retry-pending cannot be combined"));
+
+        let err_idx_stdin = run_mm_vault_cmd(&[
+            "recover".into(),
+            "--vault".into(),
+            vault_path.to_str().unwrap().into(),
+            "--recovery-secret-stdin".into(),
+            "--recovery-index".into(),
+            "3".into(),
+        ])
+        .unwrap_err();
+        assert!(err_idx_stdin.contains("--recovery-index requires --recovery-key-file"));
     }
 }

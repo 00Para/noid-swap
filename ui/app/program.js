@@ -221,7 +221,7 @@
           needs_you: Number.isFinite(Number(prog.maker.needs_you)) ? Math.max(0, Math.floor(Number(prog.maker.needs_you))) : 0,
         }
       : null;
-    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, sol_swaps: prog.sol_swaps || null, btc_swaps: prog.btc_swaps || null, sol_mainnet: solMainnetActive, btc_mainnet: btcMainnetActive, maker: mk, board: prog.board, update: prog.update, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, cm: chimeMuted, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
+    return JSON.stringify({ v: prog.version, n: prog.network, node, vault: prog.vault, ns: prog.new_swap_allowed, swaps: prog.swaps, sol_swaps: prog.sol_swaps || null, btc_swaps: prog.btc_swaps || null, sol_mainnet: solMainnetActive, btc_mainnet: btcMainnetActive, maker: mk, board: prog.board, update: prog.update, pr: prog.payout_ready || null, token: !!(H && H.state.token), lim: limitsOpen, cf: chainFilter, cm: chimeMuted, prod: prog.form && prog.form.profiles && prog.form.profiles.production ? [prog.form.profiles.production.max_noid, prog.form.profiles.production.max_eth] : null }, (k, v) => (k === "age_s" || k === "base_fee_age_s" ? undefined : v));
   }
 
   // the "Limits and risks" screen is a state of the list screen: the page's screen switch (operator.js) knows "list", "new", "settings" and "swap", so the menu item sets this flag and asks for the list
@@ -419,6 +419,288 @@
 
   let refreshingCount = 0;
 
+  /** Closes open slide-over screens (`ob`, `sol`, `btc`, `lp`) except `except`. Returns true if any closed. */
+  function closePanels(except) {
+    let closed = false;
+    const d = typeof document !== "undefined" && document && typeof document.getElementById === "function" ? document : null;
+    const ob = d ? d.getElementById("ob-root") : null;
+    if (except !== "ob" && ob && !ob.hidden) {
+      const back = d.getElementById("ob-back-btn");
+      if (back) {
+        back.click();
+        closed = true;
+      }
+    }
+    for (const [name, P] of [["sol", solPanelApi()], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null], ["lp", typeof window !== "undefined" ? window.NoidLiquidityPanel : null]]) {
+      if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) {
+        P.close();
+        closed = true;
+      }
+    }
+    return closed;
+  }
+
+  // ---- M5: one-tap explicit health check drawer (never fires on boot or background poll) ----
+  const HEALTH_STATUS_LABELS = Object.freeze({ ok: "OK", warn: "Attention", error: "Issue", off: "Off" });
+  const HEALTH_OVERALL_TITLES = Object.freeze({
+    ready: "Everything looks ready",
+    attention: "Needs attention before swapping",
+    issue: "Connection or setup issue",
+  });
+  const healthDrawerState = {
+    open: false,
+    loading: false,
+    inFlight: null,
+    seq: 0,
+    result: null,
+    error: null,
+    lastOverall: null,
+    onDocKeyDown: null,
+  };
+
+  function syncHealthButton() {
+    const btn = typeof document !== "undefined" && typeof document.getElementById === "function" ? document.getElementById("pg-health-btn") : null;
+    if (!btn) return;
+    btn.setAttribute("aria-expanded", healthDrawerState.open ? "true" : "false");
+    if (btn.classList) {
+      btn.classList.toggle("is-ready", healthDrawerState.lastOverall === "ready");
+      btn.classList.toggle("is-attention", healthDrawerState.lastOverall === "attention");
+      btn.classList.toggle("is-issue", healthDrawerState.lastOverall === "issue");
+    }
+  }
+
+  function closeHealthDrawer() {
+    healthDrawerState.open = false;
+    healthDrawerState.loading = false;
+    healthDrawerState.inFlight = null;
+    healthDrawerState.seq += 1;
+    const d = typeof document !== "undefined" ? document : null;
+    if (d && healthDrawerState.onDocKeyDown && typeof d.removeEventListener === "function") {
+      d.removeEventListener("keydown", healthDrawerState.onDocKeyDown);
+    }
+    healthDrawerState.onDocKeyDown = null;
+    const drawer = d && typeof d.getElementById === "function" ? d.getElementById("pg-health-drawer") : null;
+    if (drawer && typeof drawer.remove === "function") drawer.remove();
+    syncHealthButton();
+    const btn = d && typeof d.getElementById === "function" ? d.getElementById("pg-health-btn") : null;
+    if (btn && typeof btn.focus === "function") {
+      try {
+        btn.focus();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function formatHealthTime(ts) {
+    if (!Number.isFinite(ts) || ts <= 0) return "Checked just now";
+    const dt = new Date(ts);
+    const p = (n) => String(n).padStart(2, "0");
+    return `Checked at ${p(dt.getHours())}:${p(dt.getMinutes())}:${p(dt.getSeconds())}`;
+  }
+
+  function renderHealthDrawer(h) {
+    const d = typeof document !== "undefined" ? document : null;
+    if (!d || !d.body || !H || typeof H.el !== "function") return null;
+    const el = H.el;
+    let drawer = typeof d.getElementById === "function" ? d.getElementById("pg-health-drawer") : null;
+    if (!healthDrawerState.open) {
+      if (drawer && typeof drawer.remove === "function") drawer.remove();
+      syncHealthButton();
+      return null;
+    }
+    const isNew = !drawer;
+    if (isNew) {
+      drawer = el("div", {
+        id: "pg-health-drawer",
+        class: "pg-health-drawer",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "pg-health-title",
+        tabindex: "-1",
+        onclick: (e) => {
+          if (e && e.target === drawer) closeHealthDrawer();
+        },
+        onkeydown: (e) => {
+          if (e && e.key === "Escape") {
+            if (typeof e.preventDefault === "function") e.preventDefault();
+            closeHealthDrawer();
+          }
+        },
+      });
+      d.body.appendChild(drawer);
+    }
+    while (drawer.firstChild) drawer.removeChild(drawer.firstChild);
+    const res = healthDrawerState.result;
+    const overall = res && typeof res.overall === "string" ? res.overall : null;
+    const overallTitle = (overall && HEALTH_OVERALL_TITLES[overall]) || "App health";
+
+    const bodyNodes = [];
+    if (healthDrawerState.loading) {
+      bodyNodes.push(
+        el(
+          "div",
+          { class: "pg-health-loading", role: "status" },
+          el("p", { class: "pg-health-lead", text: "Running quick diagnostics..." }),
+          el("p", { class: "dim", text: "Checking Parano1d node, Ethereum & L2, Solana, offer relays, and vault & payout readiness (up to 3 s)." })
+        )
+      );
+    } else if (healthDrawerState.error) {
+      bodyNodes.push(
+        el(
+          "div",
+          { class: "alarm bad", role: "alert" },
+          el("p", { text: healthDrawerState.error }),
+          el("p", { class: "dim", text: "Check your desktop connection and try Re-check." })
+        )
+      );
+    } else if (res) {
+      bodyNodes.push(
+        el(
+          "div",
+          { class: `pg-health-banner is-${overall || "attention"}` },
+          el("strong", { text: overallTitle }),
+          el("span", { class: "pg-health-time", text: formatHealthTime(res.checked_at) })
+        )
+      );
+      const list = el("ul", { class: "pg-health-list", "aria-label": "Health check items" });
+      for (const it of Array.isArray(res.items) ? res.items : []) {
+        const st = it && typeof it.status === "string" && HEALTH_STATUS_LABELS[it.status] ? it.status : "error";
+        list.appendChild(
+          el(
+            "li",
+            { class: `pg-health-item is-${st}` },
+            el(
+              "div",
+              { class: "pg-health-item-top" },
+              el("span", { class: "pg-health-label", text: String((it && it.label) || "") }),
+              el("span", { class: `pg-health-pill is-${st}`, text: HEALTH_STATUS_LABELS[st] })
+            ),
+            el("p", { class: "pg-health-summary", text: String((it && it.summary) || "") }),
+            it && it.fix ? el("p", { class: "pg-health-fix", text: String(it.fix) }) : null
+          )
+        );
+      }
+      bodyNodes.push(list);
+    }
+
+    const panel = el(
+      "div",
+      { class: "pg-health-panel" },
+      el(
+        "div",
+        { class: "pg-health-head" },
+        el(
+          "div",
+          { class: "pg-health-title-wrap" },
+          el("h2", { id: "pg-health-title", text: "App health" }),
+          el("p", { class: "dim", text: "On-demand check of nodes, offer relays, vault, and payout setup." })
+        ),
+        el("button", { id: "pg-health-close", type: "button", class: "btn ghost sm", "aria-label": "Close app health", onclick: () => closeHealthDrawer() }, "Close")
+      ),
+      el("div", { class: "pg-health-body" }, ...bodyNodes),
+      el(
+        "div",
+        { class: "pg-health-foot" },
+        el("button", { id: "pg-health-recheck", type: "button", class: "btn primary sm", disabled: healthDrawerState.loading ? true : null, onclick: () => runHealthProbe(h) }, healthDrawerState.loading ? "Checking..." : "Re-check"),
+        el(
+          "button",
+          {
+            id: "pg-health-settings",
+            type: "button",
+            class: "btn ghost sm",
+            onclick: () => {
+              closeHealthDrawer();
+              if (h && typeof h.go === "function") h.go("settings");
+            },
+          },
+          "Settings"
+        )
+      )
+    );
+    drawer.appendChild(panel);
+    if (isNew) {
+      const closeBtn = typeof d.getElementById === "function" ? d.getElementById("pg-health-close") : null;
+      if (closeBtn && typeof closeBtn.focus === "function") {
+        try {
+          closeBtn.focus();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    syncHealthButton();
+    return drawer;
+  }
+
+  function runHealthProbe(h) {
+    if (healthDrawerState.loading && healthDrawerState.inFlight) {
+      return healthDrawerState.inFlight;
+    }
+    const seq = ++healthDrawerState.seq;
+    healthDrawerState.loading = true;
+    healthDrawerState.error = null;
+    renderHealthDrawer(h);
+    const p = (async () => {
+      let timer = null;
+      let timedOut = false;
+      try {
+        const reqPromise = request("GET", "/api/program/health");
+        const racePromise =
+          typeof setTimeout === "function"
+            ? new Promise((resolve) => {
+                const id = setTimeout(() => {
+                  timedOut = true;
+                  resolve({ ok: false, status: 504, json: null, timedOut: true });
+                }, 7000);
+                // Headless test harnesses stub setTimeout as () => 0; only keep a real timer handle.
+                if (id) timer = id;
+              })
+            : null;
+        const r = timer ? await Promise.race([reqPromise, racePromise]) : await reqPromise;
+        if (!healthDrawerState.open || healthDrawerState.seq !== seq) return null;
+        healthDrawerState.loading = false;
+        if (timedOut) {
+          healthDrawerState.error = "Health check timed out.";
+          healthDrawerState.lastOverall = "issue";
+        } else if (r && r.ok && r.json && Array.isArray(r.json.items)) {
+          healthDrawerState.result = r.json;
+          healthDrawerState.lastOverall = typeof r.json.overall === "string" ? r.json.overall : null;
+        } else {
+          healthDrawerState.error = errorText(r);
+          healthDrawerState.lastOverall = "issue";
+        }
+      } catch {
+        if (!healthDrawerState.open || healthDrawerState.seq !== seq) return null;
+        healthDrawerState.loading = false;
+        healthDrawerState.error = "The program could not run the health check.";
+        healthDrawerState.lastOverall = "issue";
+      } finally {
+        if (timer && typeof clearTimeout === "function") clearTimeout(timer);
+        if (healthDrawerState.inFlight === p) healthDrawerState.inFlight = null;
+      }
+      if (healthDrawerState.open && healthDrawerState.seq === seq) renderHealthDrawer(h);
+      return healthDrawerState.result;
+    })();
+    healthDrawerState.inFlight = p;
+    return p;
+  }
+
+  function openHealthDrawer(h) {
+    const d = typeof document !== "undefined" ? document : null;
+    healthDrawerState.open = true;
+    if (d && typeof d.addEventListener === "function" && !healthDrawerState.onDocKeyDown) {
+      healthDrawerState.onDocKeyDown = (e) => {
+        if (healthDrawerState.open && e && e.key === "Escape") {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          closeHealthDrawer();
+        }
+      };
+      d.addEventListener("keydown", healthDrawerState.onDocKeyDown);
+    }
+    return runHealthProbe(h);
+  }
+
   /**
    * The bar over every screen: the mark, "Your swaps" with the number of active ones, the network in words, the two node states in words and the menu. No Alice/Bob switch:
    * each swap has its own role. `h`: { go(screen), open(what), refresh() }.
@@ -474,28 +756,6 @@
       limitsOpen = false;
       chainFilter = null;
     }
-    // every way out of the limits screen but its own menu item: the flag is cleared, then the screen is asked for
-    // The Offers, Solana (and Bitcoin) screens open over the page; while one is open the page's own screen is hidden (operator.css), so every way back closes them first.
-    // Returns true when it closed at least one screen (the caller then treats the navigation as a screen change: focus and scroll go to the top).
-    const closePanels = (except) => {
-      let closed = false;
-      const d = typeof document !== "undefined" && document && typeof document.getElementById === "function" ? document : null;
-      const ob = d ? d.getElementById("ob-root") : null;
-      if (except !== "ob" && ob && !ob.hidden) {
-        const back = d.getElementById("ob-back-btn");
-        if (back) {
-          back.click();
-          closed = true;
-        }
-      }
-      for (const [name, P] of [["sol", solPanelApi()], ["btc", typeof window !== "undefined" ? window.NoidBtcPanel : null], ["lp", typeof window !== "undefined" ? window.NoidLiquidityPanel : null]]) {
-        if (except !== name && P && typeof P.getState === "function" && typeof P.close === "function" && P.getState().open) {
-          P.close();
-          closed = true;
-        }
-      }
-      return closed;
-    };
     // The open screen (Offers, Provide Liquidity, Solana, Bitcoin) stays until the page's next screen is ready: goScreen calls `beforeShow` after its own reads
     // (settings, the new-swap form) and right before it draws, so the old page never flashes between the two.
     // A host whose go() does not know `beforeShow` still gets the screens closed once it has drawn; a navigation that lost to a newer one (goScreen answers false) leaves them to that one.
@@ -650,6 +910,20 @@
     );
     const obOpen = !!(typeof document !== "undefined" && typeof document.getElementById === "function" && document.getElementById("ob-root") && !document.getElementById("ob-root").hidden);
     const ethExtraTitle = mainnetOnTest ? `Ethereum mainnet: ${nodes.mainnet.state === "idle" ? "not checked" : nodes.mainnet.word}` : null;
+    const healthBtn = el(
+      "button",
+      {
+        id: "pg-health-btn",
+        type: "button",
+        class: "btn ghost sm pg-health-btn" + (healthDrawerState.lastOverall ? ` is-${healthDrawerState.lastOverall}` : ""),
+        "aria-expanded": healthDrawerState.open ? "true" : "false",
+        "aria-haspopup": "dialog",
+        title: "Run an on-demand app health check",
+        onclick: () => openHealthDrawer(h),
+      },
+      el("span", { class: "pg-health-dot", "aria-hidden": "true" }),
+      el("span", { text: "App health" })
+    );
     return el(
       "div",
       { class: "wrap pg-bar-in" },
@@ -684,7 +958,7 @@
         chainButton("pg-sol-toggle", "Solana", "sol", solTitle, () => { closePanels("sol"); const sp = solPanelApi(); if (sp && typeof sp.toggle === "function") sp.toggle(); else if (sp && typeof sp.open === "function") sp.open(); }, solPanel, nodes.solana.level),
         btcUiEnabled() ? chainButton("pg-btc-toggle", "Bitcoin", "btc", "Open the Bitcoin swaps", () => { closePanels("btc"); const bp = btcPanelApi(); if (bp && typeof bp.toggle === "function") bp.toggle(); else if (bp && typeof bp.open === "function") bp.open(); }, btcPanelApi()) : null
       ),
-      el("div", { class: "pg-tools" }, refreshBtn, chimeBtn, menu)
+      el("div", { class: "pg-tools" }, healthBtn, refreshBtn, chimeBtn, menu)
     );
   }
 
@@ -1119,6 +1393,71 @@
             })
           )
         : null;
+      const lpApi = typeof window !== "undefined" ? window.NoidLiquidityPanel : null;
+      const lpAvailable = !!(lpApi && (typeof lpApi.open === "function" || typeof lpApi.toggle === "function"));
+      const openLiquidityFromHome = () => {
+        if (!lpAvailable) return;
+        closePanels("lp");
+        if (typeof lpApi.open === "function") lpApi.open();
+        else if (typeof lpApi.toggle === "function") lpApi.toggle();
+      };
+      const pr = prog && prog.payout_ready && typeof prog.payout_ready === "object" ? prog.payout_ready : null;
+      const readinessRows = pr
+        ? [
+            {
+              chain: "Parano1d (NOID)",
+              level: pr.noid ? "ok" : "attn",
+              label: pr.noid ? "Ready" : "Not set",
+            },
+            {
+              chain: "Ethereum & L2s",
+              level: pr.eth && pr.eth_mainnet_usable ? "ok" : "attn",
+              label: pr.eth && pr.eth_mainnet_usable ? "Ready" : pr.eth ? "Needs mainnet address" : "Not set",
+            },
+            {
+              chain: "Solana",
+              level: pr.sol ? "ok" : "quiet",
+              label: pr.sol ? "Ready" : "Optional · not set",
+            },
+          ]
+        : [
+            { chain: "Parano1d (NOID)", level: "quiet", label: "Check in Settings" },
+            { chain: "Ethereum & L2s", level: "quiet", label: "Check in Settings" },
+            { chain: "Solana", level: "quiet", label: "Check in Settings" },
+          ];
+      const readinessCard = el(
+        "section",
+        { id: "pg-readiness", class: "pg-readiness-card", "aria-labelledby": "pg-readiness-title" },
+        el(
+          "div",
+          { class: "pg-readiness-head" },
+          el(
+            "div",
+            { class: "pg-readiness-heading" },
+            el("h3", { id: "pg-readiness-title", text: "Payout-Address Readiness" }),
+            el("p", { class: "pg-readiness-sub", text: "Save your receiving addresses before your first swap so payouts work automatically." })
+          ),
+          el("button", { id: "pg-readiness-settings", type: "button", class: "btn sm ghost pg-readiness-btn", onclick: () => h.go("settings") }, "Set up payout addresses")
+        ),
+        el(
+          "ul",
+          { class: "pg-readiness-list" },
+          ...readinessRows.map((row) =>
+            el(
+              "li",
+              { class: "pg-readiness-item" },
+              el("span", { class: "pg-readiness-chain", text: row.chain }),
+              el("span", { class: `pg-readiness-pill is-${row.level}`, text: row.label })
+            )
+          )
+        ),
+        pr && pr.eth && !pr.eth_mainnet_usable
+          ? el("p", {
+              class: "pg-readiness-note",
+              text: "Your saved Ethereum & L2 payout address came from a test network or needs mainnet confirmation before starting a mainnet swap.",
+            })
+          : null
+      );
       root.appendChild(
         el(
           "div",
@@ -1131,13 +1470,35 @@
               ? `Bridge-free atomic swaps between NOID and ${emptyCards.length} live mainnets — zero bridges, zero custody, 0% fees.`
               : "Make one with New swap, or take an offer from the Offers screen.",
           }),
-          emptyChains,
           el(
             "div",
-            { class: "pg-empty-actions" },
-            el("button", { type: "button", class: "btn primary", id: "pg-empty-new", disabled: ns.ok && !noKey ? null : true, onclick: () => h.go("new") }, ic("plus"), "New swap"),
-            el("button", { type: "button", class: "btn pg-empty-offers", id: "pg-empty-offers", onclick: openOffers }, "Browse live offers")
-          )
+            { class: "pg-home-cards" },
+            el(
+              "article",
+              { class: "pg-home-card pg-home-swap" },
+              el("h3", { text: "Swap NOID" }),
+              el("p", { class: "pg-home-card-desc", text: "Start an atomic swap yourself on Parano1d against ETH, L2s, Solana, or Bitcoin, or take a live offer." }),
+              emptyChains,
+              el(
+                "div",
+                { class: "pg-empty-actions" },
+                el("button", { type: "button", class: "btn primary", id: "pg-empty-new", disabled: ns.ok && !noKey ? null : true, onclick: () => h.go("new") }, ic("plus"), "New swap"),
+                el("button", { type: "button", class: "btn pg-empty-offers", id: "pg-empty-offers", onclick: openOffers }, "Browse live offers")
+              )
+            ),
+            el(
+              "article",
+              { class: "pg-home-card pg-home-lp" },
+              el("h3", { text: "Provide Liquidity" }),
+              el("p", { class: "pg-home-card-desc", text: "Earn spreads automatically on NOID against ETH, USDC, or USDT while your desktop app stays open." }),
+              el(
+                "div",
+                { class: "pg-home-card-actions" },
+                el("button", { id: "pg-empty-lp", type: "button", class: "btn pg-empty-lp", disabled: lpAvailable ? null : true, onclick: openLiquidityFromHome }, "Open Provide Liquidity")
+              )
+            )
+          ),
+          readinessCard
         )
       );
       root.appendChild(firstStartGuide(prog, h.go, h));
@@ -3121,6 +3482,8 @@
     isOfferFirst,
     loadSettings,
     request,
+    openHealthDrawer,
+    closeHealthDrawer,
     SETTINGS_FIELDS,
     MULTI_EVM_SETTINGS_FIELDS,
     NEW_PROFILES,

@@ -7,7 +7,7 @@
 //! (that type is private to the node binary and cannot be called from here; a test reads its source and compares, and a known vector pins it).
 
 use noid_poseidon2b::primitives::Address;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::WalletError;
 use crate::secret::{Secret, Variant};
@@ -39,15 +39,112 @@ impl WalletKey {
         self.m.witness_bytes(Variant::Stock)
     }
 
+    /// `Derive(m, index)`: the 32-byte spend secret the stock wallet uses at address index `index`.
+    pub fn spend_secret_at(&self, index: u32) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(htlc_harness::derive_bytes(*self.m.bytes(), index))
+    }
+
     /// `Addr(Derive(m, 0))`: where the user deposits, and the swap's recovery authority and recipient.
     pub fn address(&self) -> Address {
         self.m.authority(Variant::Stock)
+    }
+
+    /// `Addr(Derive(m, index))`: the stock wallet address at index `index`.
+    pub fn address_at(&self, index: u32) -> Address {
+        htlc_harness::addr(*self.spend_secret_at(index))
+    }
+
+    /// Maximum `preferred_index` (e.g. `wallet.meta` `active_index`) checked directly even when `> max_index`.
+    pub const MAX_PREFERRED_INDEX: u32 = 100_000;
+
+    /// Search for the derivation index whose address matches `target`.
+    /// Always checks `preferred_index` directly first (if `Some(i)` and `i <= Self::MAX_PREFERRED_INDEX`,
+    /// even when `i > max_index`), then scans `0..=max_index`.
+    pub fn find_index_for_address(
+        &self,
+        target: &Address,
+        preferred_index: Option<u32>,
+        max_index: u32,
+    ) -> Option<(u32, Zeroizing<[u8; 32]>)> {
+        let check = |idx: u32| -> Option<Zeroizing<[u8; 32]>> {
+            let sec = self.spend_secret_at(idx);
+            if htlc_harness::addr(*sec) == *target {
+                Some(sec)
+            } else {
+                None
+            }
+        };
+        let checked_pref = preferred_index.filter(|&i| i <= Self::MAX_PREFERRED_INDEX);
+        if let Some(pref) = checked_pref {
+            if let Some(sec) = check(pref) {
+                return Some((pref, sec));
+            }
+        }
+        for idx in 0..=max_index {
+            if checked_pref == Some(idx) {
+                continue;
+            }
+            if let Some(sec) = check(idx) {
+                return Some((idx, sec));
+            }
+        }
+        None
     }
 }
 
 impl std::fmt::Debug for WalletKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WalletKey(<redacted>)")
+    }
+}
+
+/// Derived cold recovery signing authority (`address` and its zeroized 32-byte spend secret).
+/// Zeroized on drop; never printed by `Debug`.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct RecoveryAuthority {
+    #[zeroize(skip)]
+    pub address: Address,
+    pub spend_secret: Zeroizing<[u8; 32]>,
+}
+
+impl RecoveryAuthority {
+    /// Construct from a `WalletKey` using stock wallet index 0.
+    pub fn from_wallet_key(key: &WalletKey) -> Self {
+        Self {
+            address: key.address(),
+            spend_secret: key.spend_secret(),
+        }
+    }
+
+    /// Derive the spend secret matching `target` by checking `preferred_index` (if `<= max_index`)
+    /// then scanning `0..=max_index`, returning `(RecoveryAuthority, matched_index)`.
+    pub fn from_master_matching(
+        key: &WalletKey,
+        target: &Address,
+        preferred_index: Option<u32>,
+        max_index: u32,
+    ) -> Result<(Self, u32), WalletError> {
+        let Some((index, spend_secret)) =
+            key.find_index_for_address(target, preferred_index, max_index)
+        else {
+            return Err(WalletError::Refused(format!(
+                "master secret does not derive target address {} within indices 0..={max_index} (pass --max-index N or --recovery-index N if your cold address uses a higher derivation index)",
+                target.to_bech32()
+            )));
+        };
+        Ok((
+            Self {
+                address: *target,
+                spend_secret,
+            },
+            index,
+        ))
+    }
+}
+
+impl std::fmt::Debug for RecoveryAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecoveryAuthority(<redacted>)")
     }
 }
 
@@ -207,5 +304,87 @@ mod tests {
         let text = format!("{key:?}");
         assert!(!text.contains("00010203"));
         assert!(text.contains("redacted"));
+    }
+
+    #[test]
+    fn indexed_derivation_matches_index_zero_and_htlc_harness_addr_derived() {
+        for seed in [0u8, 7, 0x42] {
+            let m = h::seq_bytes(seed);
+            let key = WalletKey::from_secret(Secret::from_bytes(m));
+            assert_eq!(*key.spend_secret_at(0), *key.spend_secret());
+            assert_eq!(key.address_at(0), key.address());
+
+            for index in [0u32, 1, 5, 20] {
+                let sec = key.spend_secret_at(index);
+                let addr = key.address_at(index);
+                assert_eq!(*sec, h::derive_bytes(m, index), "seed {seed} index {index}");
+                assert_eq!(addr, h::addr_derived(m, index), "seed {seed} index {index}");
+                assert_eq!(addr, h::addr(vendor_derive(m, index)), "seed {seed} index {index}");
+            }
+            assert_ne!(key.address_at(0), key.address_at(1));
+            assert_ne!(key.address_at(1), key.address_at(5));
+            assert_ne!(key.address_at(5), key.address_at(20));
+        }
+    }
+
+    #[test]
+    fn find_index_for_address_honors_preferred_index_and_bounds() {
+        let key = WalletKey::from_secret(Secret::from_bytes(h::seq_bytes(0x2a)));
+        let addr0 = key.address_at(0);
+        let addr5 = key.address_at(5);
+        let addr20 = key.address_at(20);
+        let addr25 = key.address_at(25);
+        let unrelated = WalletKey::from_secret(Secret::from_bytes(h::seq_bytes(0x99))).address_at(0);
+
+        let (idx0, sec0) = key.find_index_for_address(&addr0, None, 20).unwrap();
+        assert_eq!(idx0, 0);
+        assert_eq!(*sec0, *key.spend_secret());
+
+        let (idx5, sec5) = key.find_index_for_address(&addr5, Some(5), 20).unwrap();
+        assert_eq!(idx5, 5);
+        assert_eq!(*sec5, *key.spend_secret_at(5));
+
+        // Wrong preferred_index still falls back to scanning 0..=max_index.
+        let (idx5_fallback, _) = key.find_index_for_address(&addr5, Some(2), 20).unwrap();
+        assert_eq!(idx5_fallback, 5);
+
+        let (idx20, _) = key.find_index_for_address(&addr20, None, 20).unwrap();
+        assert_eq!(idx20, 20);
+
+        // preferred_index <= MAX_PREFERRED_INDEX is always checked directly even when > max_index.
+        let (idx25, _) = key.find_index_for_address(&addr25, Some(25), 20).unwrap();
+        assert_eq!(idx25, 25);
+
+        // preferred_index > MAX_PREFERRED_INDEX is ignored (bounded direct check).
+        let addr_over = key.address_at(WalletKey::MAX_PREFERRED_INDEX + 1);
+        assert!(key
+            .find_index_for_address(&addr_over, Some(WalletKey::MAX_PREFERRED_INDEX + 1), 20)
+            .is_none());
+
+        assert!(key.find_index_for_address(&unrelated, Some(0), 20).is_none());
+    }
+
+    #[test]
+    fn recovery_authority_constructors_and_redacted_debug() {
+        let key = WalletKey::from_secret(Secret::from_bytes(h::seq_bytes(0x55)));
+        let auth0 = RecoveryAuthority::from_wallet_key(&key);
+        assert_eq!(auth0.address, key.address());
+        assert_eq!(*auth0.spend_secret, *key.spend_secret());
+        assert_eq!(format!("{auth0:?}"), "RecoveryAuthority(<redacted>)");
+        assert!(!format!("{auth0:?}").contains(&hex::encode(*auth0.spend_secret)));
+
+        let target7 = key.address_at(7);
+        let (auth7, matched_idx) = RecoveryAuthority::from_master_matching(&key, &target7, Some(7), 20).unwrap();
+        assert_eq!(matched_idx, 7);
+        assert_eq!(auth7.address, target7);
+        assert_eq!(*auth7.spend_secret, *key.spend_secret_at(7));
+        assert_eq!(format!("{auth7:?}"), "RecoveryAuthority(<redacted>)");
+
+        let unrelated = WalletKey::from_secret(Secret::from_bytes(h::seq_bytes(0x66))).address();
+        let err = RecoveryAuthority::from_master_matching(&key, &unrelated, None, 20).unwrap_err();
+        assert!(matches!(err, WalletError::Refused(_)));
+        assert!(err.to_string().contains(&unrelated.to_bech32()));
+        assert!(err.to_string().contains("--max-index"));
+        assert!(err.to_string().contains("--recovery-index"));
     }
 }

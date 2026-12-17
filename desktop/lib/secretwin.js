@@ -78,8 +78,8 @@ function createPageServer(pageDir, readFile = fs.readFileSync) {
   };
 }
 
-const ASK_KINDS = new Set(["restore", "fallback-new", "fallback", "invite", "backup-code", "cold-wallet"]);
-const CONFIRM_KINDS = new Set(["backup-adopt"]);
+const ASK_KINDS = new Set(["restore", "fallback-new", "fallback", "invite", "backup-code", "cold-wallet", "cold-secret"]);
+const CONFIRM_KINDS = new Set(["backup-adopt", "cold-key-confirm"]);
 const SAY_KINDS = new Set(["wrong-code", "wrong-passphrase", "other-install", "backup-wrong-code", "backup-other-install", "imported", "not-imported"]);
 const FOLDER_KINDS = new Map([
   ["import-run", "Choose the old run folder to import"],
@@ -272,6 +272,13 @@ function createSecretUi({ electron, guard, preloadPath, htmlPath, getParent, ico
       const r = await ask(payload, (v) => {
         const text = v && v.text;
         if (typeof text !== "string" || !text.trim() || text.length > MAX_TEXT) return { ok: false, error: "That was not accepted." };
+        if (kind === "cold-secret") {
+          const clean = text.trim().replace(/^0x/i, "");
+          if (!/^[0-9a-fA-F]{64}$/.test(clean)) {
+            return { ok: false, error: "Enter a valid 64-character hex recovery key." };
+          }
+          return { ok: true, value: clean };
+        }
         return { ok: true, value: text };
       });
       return r.cancelled ? null : r.value;

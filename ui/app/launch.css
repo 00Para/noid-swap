@@ -171,3 +171,87 @@ p.hist.rb .addr-whole.addr-btc {
 .copy-txt .addr-whole.addr-btc {
   padding: 1px 6px;
 }
+
+/* ---- M4: Compact payout-address readiness card on the empty Home screen ---- */
+.pg-readiness-card {
+  width: 100%;
+  margin-top: var(--s1);
+  padding: var(--s4);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-panel);
+  background: var(--bg);
+  display: grid;
+  gap: var(--s3);
+}
+.pg-readiness-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s2) var(--s4);
+}
+.pg-readiness-heading h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pg-readiness-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--quiet);
+}
+.pg-readiness-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s2);
+}
+.pg-readiness-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-ctl);
+  background: var(--panel);
+}
+.pg-readiness-chain {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+.pg-readiness-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--rule-2);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pg-readiness-pill.is-ok {
+  border-color: color-mix(in srgb, var(--safe) 45%, var(--rule-2));
+  background: var(--safe-bg);
+  color: var(--safe);
+}
+.pg-readiness-pill.is-attn {
+  border-color: var(--due-rule);
+  background: var(--due-bg);
+  color: var(--due);
+}
+.pg-readiness-pill.is-quiet {
+  color: var(--quiet);
+  background: var(--raise);
+}
+.pg-readiness-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--due);
+  line-height: 1.4;
+}
+@media (max-width: 760px) {
+  .pg-readiness-list { grid-template-columns: minmax(0, 1fr); }
+}

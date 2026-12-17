@@ -730,3 +730,59 @@ body.program.on-swap .lp-root { grid-column: 1 / -1; }
   font: 500 12px/1.45 var(--mono);
   overflow-wrap: anywhere;
 }
+
+/* M1/M2-LP/M3-LP: deposit QR cards, cold recovery tip, error guidance, matched wallet pill */
+.lp-cold-tip {
+  color: var(--quiet);
+  line-height: 1.4;
+}
+.lp-banner-guidance {
+  margin-top: 4px;
+  line-height: 1.4;
+}
+.lp-deposit-qr {
+  margin-top: var(--s2);
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-ctl);
+  background: var(--bg);
+}
+.lp-deposit-qr .deposit-qr-svg {
+  flex: none;
+  width: 112px;
+  height: 112px;
+  padding: 6px;
+  border-radius: 6px;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+}
+.lp-deposit-qr .deposit-qr-svg svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+.lp-deposit-qr .qr-svg .qr-bg { fill: #ffffff; }
+.lp-deposit-qr .qr-svg .qr-fg { fill: #0a0c10; }
+.lp-deposit-qr .deposit-qr-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.lp-deposit-qr .deposit-qr-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.lp-deposit-qr .deposit-qr-note {
+  font-size: 12px;
+  color: var(--faint);
+  line-height: 1.4;
+}
+.lp-retired-match {
+  font-family: var(--sans);
+}

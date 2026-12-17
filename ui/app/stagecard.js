@@ -13,6 +13,19 @@
   const V = () => window.NoidView;
   const LF = () => (window.NoidLaunch ? window.NoidLaunch : null);
   const NT = () => (window.NoidNeedText ? window.NoidNeedText : null);
+  let nodeET = null;
+  if (typeof module === "object" && module.exports && typeof require === "function") {
+    try {
+      nodeET = require("./lib/errortranslate");
+    } catch {
+      nodeET = null;
+    }
+  }
+  const ET = () => {
+    if (typeof window !== "undefined" && window.NoidErrorTranslate) return window.NoidErrorTranslate;
+    if (typeof globalThis !== "undefined" && globalThis.NoidErrorTranslate) return globalThis.NoidErrorTranslate;
+    return nodeET;
+  };
 
   const PROGRESS = ["Set up", "Check", "Approve", "Deposit", "Swap", "Done"];
   const STAGE_AT = { setup: 0, check: 1, approve: 2, deposit: 3, swap: 4, settled: 5, done: 5, refund: 5, abort: 5 };
@@ -33,9 +46,9 @@
 
   // The alarms of the view model that are a reason to say "needs a look": the ones that mean the page cannot trust what it shows. An alarm of level "danger" is always one. The
   // engine's own caution notes ("fail closed", "stale": a step that is not offered yet) and the warnings about a single node are in Details only.
-  const LOOK_ATTN = /^(tick-stale|stale-|second-|noid-disagree|noid-instance-disagree|eth-lag|eth-head-old|noid-head-old|file-behind-chain|event-)/;
+  const LOOK_ATTN = /^(tick-stale|tick-err|stale-|second-|noid-disagree|noid-instance-disagree|eth-lag|eth-head-old|noid-head-old|file-behind-chain|event-)/;
   // Transient chain-read / second-node freshness alarms that should not override an already-completed swap with no leftover leg.
-  const DONE_IGNORE_ATTN = /^(tick-stale|stale-|second-|eth-lag|eth-head-old|noid-head-old)/;
+  const DONE_IGNORE_ATTN = /^(tick-stale|tick-err|stale-|second-|eth-lag|eth-head-old|noid-head-old)/;
 
   const CHAIN_BY_ID = Object.freeze({
     1: "production",
@@ -300,7 +313,7 @@
    *   claims     the boxes the card draws itself: { handover, autopilot, spend, step }; today's page does not draw them a second time (they carry element ids)
    */
   function plan(input) {
-    const m = { drawn: false, kind: null, tone: null, foot: null, picture: null, stage: -1, asset: "ETH", headline: "", status: "", reasons: [], action: { kind: "none" }, safety: { loud: [], alarms: [], held: null, heldIntent: null, job: null, autopilot: false, lockBy: null, late: null, noticeInfo: false }, timesNote: null, statusAddr: null, bobLock: null, claims: {}, forceOpen: false, lookSig: "", view: null, role: input.role, recordClose: false, sweepPending: false, clock: null, handoverCheckLine: null };
+    const m = { drawn: false, kind: null, tone: null, foot: null, picture: null, stage: -1, asset: "ETH", headline: "", status: "", statusChip: null, reasons: [], reasonMeta: [], action: { kind: "none" }, safety: { loud: [], alarms: [], held: null, heldIntent: null, job: null, autopilot: false, lockBy: null, late: null, noticeInfo: false }, timesNote: null, statusAddr: null, bobLock: null, claims: {}, forceOpen: false, lookSig: "", view: null, role: input.role, recordClose: false, sweepPending: false, clock: null, handoverCheckLine: null };
     const Ac = A();
     if (!Ac || !Ac.card) return m;
     const payload = input.payload || null;
@@ -313,10 +326,38 @@
     const look = (...why) => {
       m.kind = "look";
       m.stage = -1;
-      for (const w of why) if (w && !m.reasons.includes(w)) m.reasons.push(w);
+      for (const w of why) {
+        if (!w) continue;
+        const txt = typeof w === "string" ? w : w.text;
+        const meta = typeof w === "object" ? w.meta || null : null;
+        if (txt && !m.reasons.includes(txt)) {
+          m.reasons.push(txt);
+          m.reasonMeta.push(meta);
+        }
+      }
     };
     if (input.error || !payload || !a || payload.readable === false || !role) {
-      look(input.error ? `The program did not give this swap: ${input.error}` : !role ? "The role of this swap is not known." : "This swap's folder cannot be read.");
+      if (input.error) {
+        const et = ET();
+        const tr = et ? et.translate(String(input.error), { now }) : null;
+        if (tr && tr.category !== "unknown") {
+          look({
+            text: tr.summary,
+            meta: {
+              autoRetry: Boolean(tr.autoRetry && !tr.failClosed),
+              retryLabel: tr.autoRetry && !tr.failClosed ? tr.retryLabel : null,
+              failClosed: Boolean(tr.failClosed),
+              tone: tr.tone || "warn",
+              guidance: tr.guidance || null,
+            },
+          });
+        } else {
+          const cleanErr = et ? et.sanitizeErrorText(String(input.error)) : String(input.error);
+          look(`The program did not give this swap: ${cleanErr}`);
+        }
+      } else {
+        look(!role ? "The role of this swap is not known." : "This swap's folder cannot be read.");
+      }
       m.headline = "Something needs a look";
       m.tone = "look";
       m.forceOpen = true;
@@ -368,7 +409,7 @@
       else if (view.action && view.action.intent && view.action.intent.status === "held") m.safety.heldIntent = { kind: view.action.intent.kind || null };
       if (lb && lbLevel === "warn") m.safety.lockBy = lb.text;
     }
-    m.safety.job = lastSendJob(a);
+    m.safety.job = lastSendJob(a, now);
     // R5: Bob's NOID claim is late (the program's own watch says so; it reads only)
     if (role === "bob" && x && x.late_claim && typeof x.late_claim === "object" && (x.late_claim.phase === "secret_seen" || x.late_claim.phase === "claim_submitted") && Number.isFinite(x.late_claim.blocks)) {
       const ct = rowTime(view, "claim_target", now);
@@ -381,7 +422,14 @@
 
     // ---- what the card cannot place: it says so and never guesses a calm stage
     const unplaced = [];
-    if (!w) unplaced.push("This swap does not use the program's own wallets, so the card cannot place it. Open Details.");
+    const unplacedMeta = [];
+    const addUnplaced = (text, meta = null) => {
+      if (!text || unplaced.includes(text)) return;
+      unplaced.push(text);
+      unplacedMeta.push(meta);
+    };
+    const lookUnplaced = () => look(...unplaced.map((text, idx) => ({ text, meta: unplacedMeta[idx] || null })));
+    if (!w) addUnplaced("This swap does not use the program's own wallets, so the card cannot place it. Open Details.");
     if (!pre && w) {
       const roleData = payload && payload.roles && payload.roles[role] ? payload.roles[role] : null;
       const awaitingFirstTick = !!(
@@ -395,26 +443,43 @@
         !m.safety.held &&
         !(lb && lbLevel === "danger")
       );
-      if (!view) unplaced.push("The program could not read this swap's state.");
+      if (!view) addUnplaced("The program could not read this swap's state.");
       else if (!view.phase) {
-        if (!funded && !awaitingFirstTick) unplaced.push("There is no reading of the chains for this swap yet, so the program cannot say where it is.");
-      } else if (!view.phase.known) unplaced.push(`The program does not know this swap's state ("${view.phase.id}"). Read the engine's reason in Details.`);
-      else if (view.phase.id === "lost") unplaced.push("Both legs of this swap are gone: the reveal was still pending when the other side refunded and took the NOID. Nothing can be recovered on a chain; keep the files.");
+        if (!funded && !awaitingFirstTick) addUnplaced("There is no reading of the chains for this swap yet, so the program cannot say where it is.");
+      } else if (!view.phase.known) addUnplaced(`The program does not know this swap's state ("${view.phase.id}"). Read the engine's reason in Details.`);
+      else if (view.phase.id === "lost") addUnplaced("Both legs of this swap are gone: the reveal was still pending when the other side refunded and took the NOID. Nothing can be recovered on a chain; keep the files.");
       // a funding that was sent has its marker: the card says only that, before the first reading after it
       const onlyMarker = !!(view && !view.phase && funded);
       if (view && !onlyMarker && !awaitingFirstTick && !unst && ["stale", "waiting-stale", "act-stale", "no-data", "unknown", "remote"].includes(view.status) && !(view.phase && view.phase.terminal)) {
         // with no reading at all (no-data) the age of the tick file's mtime says nothing: the sentence about the missing reading stands alone
         const age = view.status === "no-data" ? null : view.header && view.header.tick && view.header.tick.age_s;
-        unplaced.push(typeof age === "number" ? `The last reading of the chains is ${V().fmtDur(age)} old. The program only acts on fresh readings.` : "The program has no fresh reading of the chains.");
+        addUnplaced(typeof age === "number" ? `The last reading of the chains is ${V().fmtDur(age)} old. The program only acts on fresh readings.` : "The program has no fresh reading of the chains.");
       }
       if (view) {
         const doneClean = !!(view.phase && view.phase.id === "done" && !view.leftover);
+        const roleRetryAt = roleData ? (roleData.retry_at ?? roleData.retryAt ?? roleData.tick_retry_at ?? null) : null;
+        const roleNextRetryS = roleData ? (roleData.next_retry_s ?? roleData.nextRetryS ?? roleData.tick_next_retry_s ?? null) : null;
+        const et = ET();
         for (const al of view.alarms || []) {
-          if (al.level === "attn" && LOOK_ATTN.test(al.id || "") && !(doneClean && DONE_IGNORE_ATTN.test(al.id || ""))) unplaced.push(al.text);
-          else if (al.level === "danger" && !unplaced.includes("The engine raised an alarm: it is shown above.")) unplaced.push("The engine raised an alarm: it is shown above.");
+          if (al.level === "attn" && LOOK_ATTN.test(al.id || "") && !(doneClean && DONE_IGNORE_ATTN.test(al.id || ""))) {
+            const retryAt = al.retry_at ?? al.retryAt ?? roleRetryAt;
+            const nextRetryS = al.next_retry_s ?? al.nextRetryS ?? roleNextRetryS;
+            const tr = et ? (retryAt !== null || nextRetryS !== null || !al.translated ? et.translate(al.raw_text || al.text, { alarmId: al.id, level: al.level, retryAt, nextRetryS, now }) : al.translated) : al.translated || null;
+            if (tr && tr.summary) {
+              addUnplaced(tr.summary, {
+                autoRetry: Boolean(tr.autoRetry && !tr.failClosed),
+                retryLabel: tr.autoRetry && !tr.failClosed ? tr.retryLabel : null,
+                failClosed: Boolean(tr.failClosed),
+                tone: tr.tone || "warn",
+                guidance: tr.guidance || null,
+              });
+            } else {
+              addUnplaced(al.text);
+            }
+          } else if (al.level === "danger") addUnplaced("The engine raised an alarm: it is shown above.");
         }
-        if (lb && lbLevel === "danger" && !unst) unplaced.push(lb.text);
-        if (m.safety.held) unplaced.push("The engine froze a step earlier and does not offer it now. Do not send it: read the engine's reason in Details.");
+        if (lb && lbLevel === "danger" && !unst) addUnplaced(lb.text);
+        if (m.safety.held) addUnplaced("The engine froze a step earlier and does not offer it now. Do not send it: read the engine's reason in Details.");
       }
     }
 
@@ -438,15 +503,15 @@
     const needApprove = () => {
       // the approval box of this role, or the reason it cannot be drawn (the page never invents one)
       if (!x || x.available !== true || !Ac.autopilotFacts(boxView, payload)) {
-        unplaced.push("The program cannot offer its approval for this swap now. Open Details to act by hand.");
+        addUnplaced("The program cannot offer its approval for this swap now. Open Details to act by hand.");
         return false;
       }
       return true;
     };
 
     // a swap that ended before it started but whose wallet or key holds coins, or whose wallet cannot be read, is never shown as quietly ended: it needs a look, with the way back
-    if (unst && unst.holds !== "nothing") unplaced.push(unstartedHeldWords(unst, role, Ac, asset, payload, view));
-    if (unplaced.length) look(...unplaced);
+    if (unst && unst.holds !== "nothing") addUnplaced(unstartedHeldWords(unst, role, Ac, asset, payload, view));
+    if (unplaced.length) lookUnplaced();
     else if (unst) placeUnstarted();
     else if (pre && !payloadHasSwapFile(payload, role, Ac)) placeSetup();
     else placeFromPhase();
@@ -479,7 +544,10 @@
         if (f.make.failed) {
           const jobId = f.make.failed === "setup" ? "setup" : `wallet-setup-${role}`;
           const rec = [...(a.jobs || [])].filter((j) => j && j.id === jobId).slice(-1)[0];
-          const why = rec ? firstLine(rec.error || rec.stderr || rec.stdout) : null;
+          const rawWhy = rec ? firstLine(rec.error || rec.stderr || rec.stdout) : null;
+          const et = ET();
+          const whyTr = rawWhy && et ? et.translate(rawWhy, { now }) : null;
+          const why = whyTr ? (whyTr.category === "unknown" ? whyTr.summary : whyTr.guidance || whyTr.summary) : rawWhy;
           set("setup", "Setting up this swap did not finish", `${Ac.card.PROGRAM_SAY.make_failed}${why ? ` The last result says: ${why}` : ""}`, { kind: "button", id: jobId, label: "Try again", primary: true });
           m.forceOpen = true;
           return null;
@@ -602,7 +670,7 @@
             m.claims.handover = true;
             return null;
           }
-          if (!needApprove()) return look(...unplaced);
+          if (!needApprove()) return lookUnplaced();
           set("approve", changed ? "Approve this swap again" : "Approve this swap", "Nothing is sent until you approve.", { kind: "approval" });
           m.claims.autopilot = true;
           return null;
@@ -641,7 +709,7 @@
         if (!on) {
           // the approval is not in force (never given, or it lapsed): the card offers it again, once it can
           if (changed || confirmed) {
-            if (!needApprove()) return look(...unplaced);
+            if (!needApprove()) return lookUnplaced();
             const late = timePassed(id);
             if (late) return look(late);
             // the swap is in flight: the progress line stays on Swap, and the card says by when the approval is needed
@@ -772,9 +840,22 @@
     // while the approval is on, why the program is not moving is the autopilot's own "Waiting for": it belongs on the card
     if (on && x.waiting_reason && (m.kind === "deposit" || m.kind === "swap")) {
       const rawWr = String(x.waiting_reason).trim();
-      const wr = /started on the tick now on disk/i.test(rawWr) ? "Transaction sent — waiting for confirmation on the chain." : rawWr;
+      let wr = /started on the tick now on disk/i.test(rawWr) ? "Transaction sent — waiting for confirmation on the chain." : rawWr;
+      let prefix = /^waiting for\b/i.test(wr) ? " " : " Waiting for: ";
+      const et = ET();
+      if (et && wr === rawWr) {
+        const wrRetryAt = x.retry_at ?? x.retryAt ?? null;
+        const wrNextRetryS = x.next_retry_s ?? x.nextRetryS ?? null;
+        const tr = et.translate(rawWr, { retryAt: wrRetryAt, nextRetryS: wrNextRetryS, now });
+        if (tr.category !== "unknown") {
+          wr = tr.summary;
+          prefix = " ";
+          if (tr.autoRetry && !tr.failClosed && tr.retryLabel) m.statusChip = tr.retryLabel;
+        } else {
+          wr = et.sanitizeErrorText(rawWr);
+        }
+      }
       if (wr) {
-        const prefix = /^waiting for\b/i.test(wr) ? " " : " Waiting for: ";
         m.status += `${prefix}${wr}${/[.!?]$/.test(wr) ? "" : "."}`;
       }
     }
@@ -1088,20 +1169,86 @@
   }
 
   /** The newest send step's result when it needs to be read: a warning, a refusal, a timeout, an exit code 1 of a send. null for a clean or a running one (the "still running" banner covers that). */
-  function lastSendJob(a) {
+  function lastSendJob(a, now) {
     const C = A().card;
     const j = (a.jobs || []).filter((x) => x && C.SPEND_ORDER.includes(x.id)).slice(-1)[0];
     if (!j || j.state === "running") return null;
+    const et = ET();
     const lines = [];
-    if (j.warning) lines.push(j.warning);
-    if (j.state === "done" && j.exit_code === 1 && C.CODE1_IDS.includes(j.id)) lines.push(C.CODE1_ADVICE);
-    if (j.timed_out) lines.push("The helper timed out here but may still have sent the transaction. Do not send it again: watch the next ticks.");
-    if (j.ok !== true) {
-      if (j.nothing_sent) lines.push(`Refused, nothing sent (exit ${j.exit_code}).`);
-      else if (!lines.length) lines.push(`This step did not end cleanly${j.exit_code !== null && j.exit_code !== undefined ? ` (exit ${j.exit_code})` : ""}.`);
+    const pushLine = (txt) => {
+      if (txt && !lines.includes(txt)) lines.push(txt);
+    };
+    const code1 = j.state === "done" && j.exit_code === 1 && C.CODE1_IDS.includes(j.id);
+    const mayHaveSent = Boolean(j.timed_out || code1 || (j.ok !== true && !j.nothing_sent));
+    let autoRetry = false;
+    let retryLabel = null;
+    let failClosed = false;
+    let tone = "danger";
+
+    if (j.warning) {
+      const wTr = et ? et.translate(j.warning, { now }) : null;
+      pushLine(wTr ? wTr.summary : j.warning);
+      if (wTr && wTr.failClosed) failClosed = true;
     }
-    if (j.error) lines.push(j.error);
-    return lines.length ? { label: j.label || j.id, lines } : null;
+    if (code1) {
+      pushLine(C.CODE1_ADVICE);
+      failClosed = true;
+    }
+    if (j.timed_out) {
+      pushLine("The helper timed out here but may still have sent the transaction. Do not send it again: watch the next ticks.");
+      failClosed = true;
+    }
+    if (j.ok !== true) {
+      if (j.nothing_sent) {
+        pushLine(`Refused, nothing sent (exit ${j.exit_code}).`);
+        tone = "warn";
+      } else if (!lines.length) {
+        pushLine(`This step did not end cleanly${j.exit_code !== null && j.exit_code !== undefined ? ` (exit ${j.exit_code})` : ""}.`);
+        failClosed = true;
+      }
+    }
+    if (j.error) {
+      if (et) {
+        const retryAt = j.retry_at ?? j.retryAt ?? null;
+        const nextRetryS = j.next_retry_s ?? j.nextRetryS ?? null;
+        const secretMayBePublic =
+          j.secret_may_be_public === true ||
+          j.secretMayBePublic === true ||
+          j.outcome === "secret_public_reverted" ||
+          j.code === "SECRET_PUBLIC_REVERTED" ||
+          ((j.id === "send-reveal" || j.id === "send-reveal-replace") &&
+            /\bSECRET_PUBLIC_REVERTED\b|SECRET\s+(?:IS|MAY\s+BE)\s+PUBLIC|mined\s+and\s+reverted/i.test(String(j.error || "")));
+        const tr = et.translate(j.error, {
+          nothingSent: j.nothing_sent === true,
+          mayHaveSent,
+          timedOut: j.timed_out === true,
+          secretMayBePublic,
+          exitCode: j.exit_code,
+          retryAt,
+          nextRetryS,
+          now,
+        });
+        pushLine(tr.summary);
+        if (tr.failClosed || mayHaveSent) {
+          failClosed = true;
+          tone = "danger";
+        } else {
+          if (tr.autoRetry) {
+            autoRetry = true;
+            retryLabel = tr.retryLabel;
+          }
+          tone = tr.tone === "danger" ? "danger" : "warn";
+        }
+      } else {
+        pushLine(j.error);
+      }
+    }
+    if (failClosed) {
+      autoRetry = false;
+      retryLabel = null;
+      tone = "danger";
+    }
+    return lines.length ? { label: j.label || j.id, lines, autoRetry, retryLabel, failClosed, tone } : null;
   }
 
   // ------------------------------------------------------------------ draw
@@ -2076,13 +2223,20 @@
       out.push(b);
     }
     const s = m.safety;
+    const et = ET();
     if (s.noticeInfo) out.push(H.el("div", { class: "alarm info notice-info" }, ic("info"), H.el("span", { class: "lv", text: "Notice" }), H.el("span", { class: "tx", text: NOTICE_INFO })));
     if (s.loud.length) {
       const box = H.el("div", { class: "loud-notes", role: "alert", "aria-label": "The engine's loud notes, in plain words" }, ic("alert"));
-      for (const n of s.loud) box.appendChild(H.el("p", { class: "loud", text: plainEngine(n) }));
+      for (const n of s.loud) {
+        const txt = plainEngine(n);
+        box.appendChild(H.el("p", { class: "loud", text: et ? et.sanitizeErrorText(txt) : txt }));
+      }
       out.push(box);
     }
-    for (const t of s.alarms) out.push(H.el("div", { class: "alarm danger", role: "alert" }, ic("alert"), H.el("span", { class: "lv", text: "Danger" }), H.el("span", { class: "tx", text: plainEngine(t) })));
+    for (const t of s.alarms) {
+      const txt = plainEngine(t);
+      out.push(H.el("div", { class: "alarm danger", role: "alert" }, ic("alert"), H.el("span", { class: "lv", text: "Danger" }), H.el("span", { class: "tx", text: et ? et.sanitizeErrorText(txt) : txt })));
+    }
     if (s.held) {
       out.push(
         H.el(
@@ -2098,9 +2252,13 @@
     }
     if (s.lockBy) out.push(H.el("div", { class: "alarm warn", role: "alert" }, ic("clock"), H.el("span", { class: "lv", text: "Lock-by" }), H.el("span", { class: "tx", text: plainEngine(s.lockBy) })));
     if (s.job) {
-      const box = H.el("div", { class: "alarm danger", role: "alert" }, ic("alert"), H.el("span", { class: "lv", text: "Last step" }));
+      const boxCls = s.job.failClosed || s.job.tone === "danger" ? "alarm danger" : "alarm warn";
+      const box = H.el("div", { class: boxCls, role: "alert" }, ic("alert"), H.el("span", { class: "lv", text: "Last step" }));
       const tx = H.el("span", { class: "tx" }, H.el("strong", { text: s.job.label }));
       for (const l of s.job.lines) tx.appendChild(H.el("span", { class: "sc-line", text: l }));
+      if (s.job.autoRetry && !s.job.failClosed && s.job.retryLabel) {
+        tx.appendChild(H.el("span", { class: "chip accent sc-retry-chip", text: s.job.retryLabel }));
+      }
       box.appendChild(tx);
       out.push(box);
     }
@@ -2190,7 +2348,7 @@
     root.appendChild(progress(m));
     root.appendChild(stepper(m));
     root.appendChild(H.el("h2", { class: "sc-head", id: "pg-headline" }, m.tone === "done" ? ic("check") : null, coinText(m.headline)));
-    root.appendChild(H.el("p", { class: "sc-status" + (m.kind === "look" ? " look" : ""), role: "status" }, coinText(m.status), m.statusAddr ? [" ", H.addrWhole ? H.addrWhole(m.statusAddr.addr, m.statusAddr.label) : H.short(m.statusAddr.addr)] : null));
+    root.appendChild(H.el("p", { class: "sc-status" + (m.kind === "look" ? " look" : ""), role: "status" }, coinText(m.status), m.statusAddr ? [" ", H.addrWhole ? H.addrWhole(m.statusAddr.addr, m.statusAddr.label) : H.short(m.statusAddr.addr)] : null, m.statusChip ? [" ", H.el("span", { class: "chip accent sc-retry-chip", text: m.statusChip })] : null));
     const clk = clockLine(m);
     if (clk) root.appendChild(clk);
     const hcl = m.handoverCheckLine || verifiedHandoverCheckLine(m.view, payload);
@@ -2219,7 +2377,11 @@
     }
     if (m.kind === "look" && m.reasons.length) {
       const ul = H.el("ul", { class: "sc-reasons", "aria-label": "Why" });
-      for (const r of m.reasons) ul.appendChild(H.el("li", { text: r }));
+      m.reasons.forEach((r, idx) => {
+        const meta = m.reasonMeta && m.reasonMeta[idx] ? m.reasonMeta[idx] : null;
+        const badge = meta && meta.autoRetry && !meta.failClosed && meta.retryLabel ? [" ", H.el("span", { class: "chip accent sc-retry-chip", text: meta.retryLabel })] : null;
+        ul.appendChild(H.el("li", {}, r, badge));
+      });
       root.appendChild(ul);
     }
     if (m.kind === "done" && m.done) root.appendChild(doneBlock(m.done));
