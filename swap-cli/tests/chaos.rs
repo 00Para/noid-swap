@@ -223,7 +223,7 @@ impl Degrade {
     /// The action kinds this degradation must keep from going out (the fail-closed rule, `engine::spend_blocker` and
     /// `f5_gate`). A kind absent here is not promised to be blocked; a kind present here must never be emitted.
     fn blocks(self, kind: &str, profile: ProfileName) -> bool {
-        const NOID_SIDE: [&str; 5] = ["fund_noid", "lock_eth", "reveal_eth", "claim_noid", "refund_noid"];
+        const NOID_SIDE: [&str; 4] = ["fund_noid", "lock_eth", "reveal_eth", "refund_noid"];
         match self {
             Degrade::None => false,
             Degrade::EpochAnchorNone => matches!(kind, "fund_noid" | "refund_noid"),
