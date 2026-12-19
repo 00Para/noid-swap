@@ -128,8 +128,8 @@ test("ethFees, Alice on the happy path: reveal 689,324 gas at 0.35 gwei plus the
   const f = L.ethFees({ role: "alice", ...EX, path: "happy" });
   assert.equal(f.now_wei, (689324n * 350000000n + 25202n * GWEI).toString());
   assert.equal(f.now_wei, "266465400000000");
-  assert.equal(f.max_wei, ((1000000n + 300000n) * GWEI).toString());
-  assert.equal(f.max_wei, "1300000000000000");
+  assert.equal(f.max_wei, ((1200000n + 300000n) * GWEI).toString());
+  assert.equal(f.max_wei, "1500000000000000");
   assert.deepEqual(f.steps.map((s) => s.id), ["reveal", "sweep"]);
 });
 
@@ -153,7 +153,7 @@ test("ethFees: the price is capped (base plus tip over the cap counts the cap); 
   assert.equal(f.now_wei, "714526000000000");
   const u = L.ethFees({ role: "alice", baseFeeWei: null, capWei: GWEI, tipWei: 50000000n, path: "happy" });
   assert.equal(u.now_wei, null);
-  assert.equal(u.max_wei, "1300000000000000");
+  assert.equal(u.max_wei, "1500000000000000");
   const n = L.ethFees({ role: "alice", baseFeeWei: 1n, capWei: null, tipWei: null, path: "happy" });
   assert.equal(n.now_wei, null);
   assert.equal(n.max_wei, null);
@@ -267,7 +267,7 @@ test("launch: the worked example for Alice and Bob in the shape of spec 5.1", ()
   assert.equal(a.mainnet, true);
   assert.deepEqual(a.rate, { noid_in_eth: "0.0002", eth_in_noid: "5000", rounded: false });
   assert.equal(a.fees.happy.eth_now_wei, "266465400000000");
-  assert.equal(a.fees.happy.eth_max_wei, "1300000000000000");
+  assert.equal(a.fees.happy.eth_max_wei, "1500000000000000");
   assert.equal(a.fees.happy.noid_micro, "9000");
   assert.equal(a.fees.stopped.noid_micro, "20600");
   assert.equal(L.pct(a.fees.share_bp), "0.07");
@@ -290,7 +290,7 @@ test("launch: run 8's amounts make the loud box (at least 500 basis points); a s
   assert.equal(loud.fees.loud, true);
   const stale = L.launch({ ...BASE, nowMs: BASE.baseFee.at + 121 * 1000 });
   assert.equal(stale.fees.happy.eth_now_wei, null);
-  assert.equal(stale.fees.happy.eth_max_wei, "1300000000000000");
+  assert.equal(stale.fees.happy.eth_max_wei, "1500000000000000");
   assert.equal(stale.fees.share_bp, null);
   assert.equal(stale.fees.loud, false);
   assert.equal(stale.fees.base_fee_age_s, 121);

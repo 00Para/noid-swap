@@ -48,7 +48,7 @@ test("/api/run: `launch` from the swap's run.json and the base fee of its own ne
     assert.equal(l.mainnet, false);
     assert.deepEqual(l.rate, L.rate("10000000", "1000000000000000"));
     assert.equal(l.fees.happy.eth_now_wei, "266465400000000", "0.35 gwei x 689,324 gas + the sweep (25,202 gas) at the 1 gwei cap");
-    assert.equal(l.fees.happy.eth_max_wei, "1300000000000000");
+    assert.equal(l.fees.happy.eth_max_wei, "1500000000000000");
     assert.equal(l.fees.happy.noid_micro, "9000");
     assert.equal(l.fees.stopped.noid_micro, "20600");
     assert.equal(typeof l.fees.share_bp, "number");
@@ -75,7 +75,7 @@ test("/api/run: a fee read for another network is never used; a stale fee gives 
     const { api } = await env.start();
     let l = (await api("GET", `/api/run?swap=${a.id}`)).body.program.launch;
     assert.equal(l.fees.happy.eth_now_wei, null, "a mainnet fee does not price a Sepolia swap");
-    assert.equal(l.fees.happy.eth_max_wei, "1300000000000000");
+    assert.equal(l.fees.happy.eth_max_wei, "1500000000000000");
     assert.equal(l.fees.base_fee_age_s, null);
     // the old single fee counts only when it names the profile
     env.node.eth.fee = fee("300000000", "sepolia");

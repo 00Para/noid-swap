@@ -256,10 +256,26 @@ function main(argv, { stdin, stdout, stderr, io = fs } = {}) {
 module.exports = { main, passphraseOf, solPassphraseOf, backupOpen };
 
 if (require.main === module) {
+  const readStdinSync = () => {
+    const chunks = [];
+    const buf = Buffer.alloc(4096);
+    for (;;) {
+      try {
+        const n = fs.readSync(0, buf, 0, buf.length, null);
+        if (n === 0) break;
+        chunks.push(Buffer.from(buf.subarray(0, n)));
+      } catch (err) {
+        if (err && (err.code === "EAGAIN" || err.code === "EWOULDBLOCK")) continue;
+        if (err && err.code === "EOF") break;
+        throw err;
+      }
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  };
   const code = main(process.argv.slice(2), {
     stdin: () => {
       if (process.stdin.isTTY) process.stderr.write("Type or paste the recovery code, then press Enter and then Ctrl-D (Ctrl-Z, Enter on Windows):\n");
-      return fs.readFileSync(0, "utf8");
+      return readStdinSync();
     },
     stdout: (t) => process.stdout.write(`${t}\n`),
     stderr: (t) => process.stderr.write(`${t}\n`),

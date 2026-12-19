@@ -30,7 +30,7 @@
   // ---- gas: measured on the receipts of runs 11 to 14 (contract version 1; the refund is the dry-run estimate of runs 17 and 18) and the ceilings of eth/scripts/live.js
   const GAS = Object.freeze({
     lock: Object.freeze({ measured: 583853n, ceiling: 700000n }),
-    reveal: Object.freeze({ measured: 689324n, ceiling: 1000000n }),
+    reveal: Object.freeze({ measured: 689324n, ceiling: 1200000n }),
     refund: Object.freeze({ measured: 158608n, ceiling: 200000n }),
     // the sweep signs the node's own estimate plus 20 % (eth/scripts/live.js sweepGasLimit): 25,202 to a payout that already holds coins (21,001 estimated); a payout that never held
     // anything costs far more on some networks (207,391 estimated on Sepolia, 2026-11-26), and live.js refuses above its cap of 300,000

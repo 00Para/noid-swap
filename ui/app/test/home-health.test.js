@@ -18,7 +18,7 @@ const server = require("../server");
 
 const APP_DIR = path.join(__dirname, "..");
 const SOL_PAYOUT = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
-const ADDR_NOID = "o1selftestalicewalletaddressxxxxxx";
+const ADDR_NOID = "o1qpf9a3s4t5u6v7w8x9y0z2a3c4d5e6f7g8h9j0k2m3n4p5q6r7s8t9u0v2";
 const ADDR_ETH = "0x" + "a1".repeat(20);
 const PAYOUT_ETH = "0x" + "3c".repeat(20);
 const KEY_ADDR = "0x" + "b2".repeat(20);

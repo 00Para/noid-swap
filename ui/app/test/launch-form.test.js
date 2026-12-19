@@ -171,7 +171,7 @@ test("numbers: the worked example of the spec for Alice and for Bob, exact in th
   const a = LINES(page, { role: "alice", noid: "2000", eth: "0.4" });
   assert.deepEqual(a.rate, ["1 NOID = 0.0002 ETH", "1 ETH = 5,000 NOID"]);
   assert.equal(a.get, "You get about 0.399734 ETH after network fees.");
-  assert.equal(a.fee, "Network fees, about: 0.000266465 ETH on Ethereum, 0.009 NOID on Parano1d (0.07 % of what you swap). At most 0.0013 ETH at your fee cap of 1 gwei.");
+  assert.equal(a.fee, "Network fees, about: 0.000266465 ETH on Ethereum, 0.009 NOID on Parano1d (0.07 % of what you swap). At most 0.0015 ETH at your fee cap of 1 gwei.");
   assert.equal(a.usual, "Usually about 50 minutes once both deposits are in.");
   assert.equal(a.back, "If the other person never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0.0206 NOID in fees.");
   assert.equal(a.loud, null);
@@ -201,7 +201,7 @@ test("numbers: no rate, get or fee lines with an empty or zero amount (the times
 test("numbers: a base fee that is not read, or older than two minutes, leaves only the at-most figure; no cap on a test network gives no fee line", async () => {
   const page = await loadPage({ fetch: F.router({ "GET /api/program": () => ({ status: 200, body: progFor() }) }) });
   const none = LINES(page, { role: "alice", noid: "2000", eth: "0.4", node: { eth: { state: "ok", fees: {} } } });
-  assert.equal(none.fee, "Ethereum's fee level is not read yet; at most 0.0013 ETH at your fee cap of 1 gwei.");
+  assert.equal(none.fee, "Ethereum's fee level is not read yet; at most 0.0015 ETH at your fee cap of 1 gwei.");
   assert.equal(none.get, "You get 0.4 ETH, less the Ethereum fees below.");
   const stale = LINES(page, { role: "alice", noid: "2000", eth: "0.4", node: { eth: { state: "ok", fees: { production: feeOf("production", 0.3, 130000) } } } });
   assert.equal(stale.fee, none.fee);
@@ -264,7 +264,7 @@ test("form: the lines are drawn under the amounts for Alice and for Bob, change 
   assert.ok(rate.children.every((c) => has(c, "fig")), "two spans, no dot between them");
   assert.ok(has(rate, "facts-line"));
   assert.equal(f.text("ns-get"), "You get about 0.399734 ETH after network fees.");
-  assert.match(f.text("ns-fees"), /^Network fees, about: 0\.000266465 ETH on Ethereum, 0\.009 NOID on Parano1d \(0\.07 % of what you swap\)\. At most 0\.0013 ETH at your fee cap of 1 gwei\.$/);
+  assert.match(f.text("ns-fees"), /^Network fees, about: 0\.000266465 ETH on Ethereum, 0\.009 NOID on Parano1d \(0\.07 % of what you swap\)\. At most 0\.0015 ETH at your fee cap of 1 gwei\.$/);
   assert.match(f.text("ns-usual"), /Usually about 50 minutes once both deposits are in\./);
   assert.match(f.text("ns-back"), /If the other person never locks: your NOID is back in your own address about 6 h 45 min after you press Prepare, less about 0\.0206 NOID in fees\./);
   assert.equal(f.g("ns-loud").hidden, true);

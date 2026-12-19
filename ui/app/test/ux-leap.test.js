@@ -103,8 +103,8 @@ test("1c. GET /qr.js and GET /api/program serve qr.js and sanitized sol_swaps wi
 
     const secretSentinel = "CANARY_SOL_SECRET_999999";
     const pubkeySentinel = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
-    const aliceNoidSentinel = "o1canaryalicenoidaddressxxxxxxxxxxxxxxxxxxxx";
-    const bobNoidSentinel = "o1canarybobnoidaddressxxxxxxxxxxxxxxxxxxxxxx";
+    const aliceNoidSentinel = "o1canarya2c3e4n5d6a7d8r9e0s2s3xxxxxxxxxxxxxxxx";
+    const bobNoidSentinel = "o1canary2c3d4e5f6g7h8j9k0m2n3p4xxxxxxxxxxxxxxx";
     const solSwapFile = {
       version: 1,
       chain: "solana",
@@ -118,7 +118,7 @@ test("1c. GET /qr.js and GET /api/program serve qr.js and sanitized sol_swaps wi
         contract_version: 2,
         amount_micronoid: "500000000",
         max_fee_micronoid: "10000",
-        contract_root: "o1canarycontractrootxxxxxxxxxxxxxxxxxxxxxxxx",
+        contract_root: "o1canaryc2n3t4r5a6c7t8r9t0xxxxxxxxxxxxxxxxxxxx",
         claim_authority: aliceNoidSentinel,
         hashlock: "0x" + "ab".repeat(32),
         alice_noid: aliceNoidSentinel,
@@ -632,7 +632,7 @@ test("3. Orderbook fixes cognitive inversion, removes duplicate Close, upgrades 
 
 const HEX = "b4271c7f3ea51fe7";
 const LM = { hex: HEX, at: NOW };
-const ADDR_NOID = "o1selftestalicewalletaddressxxxxxx";
+const ADDR_NOID = "o1qpf9a3s4t5u6v7w8x9y0z2a3c4d5e6f7g8h9j0k2m3n4p5q6r7s8t9u0v2";
 const ADDR_ETH = "0x" + "a1".repeat(20);
 const PAYOUT_ETH = "0x" + "3c".repeat(20);
 const KEY_ADDR = "0x" + "b2".repeat(20);
