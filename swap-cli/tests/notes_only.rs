@@ -357,6 +357,9 @@ fn bob_with_a_short_margin_but_no_lock_offered_gets_the_neutral_form() {
     // An abort (the contract is already on the recovery branch).
     let mut n = noid.clone();
     n.active_authority = Some("not-the-claim-authority".into());
+        if let Some(ref mut sn) = n.second {
+            sn.active_authority = Some("not-the-claim-authority".into());
+        }
     let d = decide(&s.bob.file, &n, &eth, now);
     assert!(matches!(d.action, Action::Abort { .. }), "{:?}", d.action);
     // Beside an abort for another cause no margin is printed at all (a count of blocks left would sit beside a terminal answer).
@@ -498,6 +501,9 @@ fn beside_an_abort_the_last_lock_height_is_named_only_when_it_has_passed() {
         let w = s.world.borrow();
         let mut n = w.noid_obs(None);
         n.active_authority = Some("not-the-claim-authority".into());
+        if let Some(ref mut sn) = n.second {
+            sn.active_authority = Some("not-the-claim-authority".into());
+        }
         (n, w.eth_obs(), w.eth_time)
     };
     let d = decide(&s.bob.file, &noid, &eth, now);
@@ -516,6 +522,9 @@ fn beside_an_abort_the_last_lock_height_is_named_only_when_it_has_passed() {
         let w = s.world.borrow();
         let mut n = w.noid_obs(None);
         n.active_authority = Some("not-the-claim-authority".into());
+        if let Some(ref mut sn) = n.second {
+            sn.active_authority = Some("not-the-claim-authority".into());
+        }
         (n, w.eth_obs(), w.eth_time)
     };
     let d = decide(&s.bob.file, &noid, &eth, now);

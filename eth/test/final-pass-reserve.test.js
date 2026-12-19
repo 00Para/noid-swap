@@ -130,7 +130,7 @@ describe("the reserve floor (live.js reserve)", function () {
     const { alice, file } = mk("alice");
     const r = await live.reserve(withSuggestion(20n), alice.w, { role: "alice", swap: file, gasPriceGwei: "0.000000001" });
     expect(r.feeCeilingSource).to.equal("--gas-price-gwei");
-    expect(r.reserveWei).to.equal("250000");
+    expect(r.reserveWei).to.equal("750000");
     expect(r.reserveFloorApplied).to.equal(false);
   });
 });

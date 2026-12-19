@@ -6390,7 +6390,7 @@ mod tests {
             &pubkey_b58(&[0x11; 32]),
             &pubkey_b58(&[0x22; 32]),
             &pubkey_b58(&[0x33; 32]),
-            Some(1_750_003_600),
+            Some(1_750_001_500),
             &htlc_harness::addr([0xaa; 32]),
             &htlc_harness::addr([0xbb; 32]),
             10_000_000,

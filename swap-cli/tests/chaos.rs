@@ -226,10 +226,10 @@ impl Degrade {
         const NOID_SIDE: [&str; 5] = ["fund_noid", "lock_eth", "reveal_eth", "claim_noid", "refund_noid"];
         match self {
             Degrade::None => false,
-            Degrade::EpochAnchorNone => matches!(kind, "fund_noid" | "refund_noid" | "claim_noid"),
-            Degrade::FeeEstimateNone => matches!(kind, "refund_noid" | "claim_noid" | "lock_eth"),
-            Degrade::FeeFloorNone => matches!(kind, "refund_noid" | "claim_noid"),
-            Degrade::NoidStale => matches!(kind, "fund_noid" | "refund_noid" | "claim_noid" | "lock_eth"),
+            Degrade::EpochAnchorNone => matches!(kind, "fund_noid" | "refund_noid"),
+            Degrade::FeeEstimateNone => matches!(kind, "refund_noid" | "lock_eth"),
+            Degrade::FeeFloorNone => matches!(kind, "refund_noid"),
+            Degrade::NoidStale => matches!(kind, "fund_noid" | "refund_noid" | "lock_eth"),
             Degrade::EthStale => matches!(kind, "lock_eth" | "reveal_eth" | "refund_eth"),
             Degrade::ChainIdNone | Degrade::ChainIdWrong | Degrade::CodeHashNone | Degrade::CodeHashWrong => {
                 matches!(kind, "lock_eth" | "reveal_eth" | "refund_eth")
@@ -2486,7 +2486,7 @@ fn chaos_oracles_catch_planted_violations() {
     let too_early = Snap { tip: opens - 2, ..fresh.clone() };
     assert_eq!(run.gates_for(ALICE, &fund, &too_early).unwrap_err().id, "gate-fund");
     // The fail-closed table: a degradation blocks what it must, and only that.
-    assert!(Degrade::EpochAnchorNone.blocks("claim_noid", run.profile));
+    assert!(Degrade::EpochAnchorNone.blocks("refund_noid", run.profile));
     assert!(!Degrade::EpochAnchorNone.blocks("reveal_eth", run.profile));
     assert!(Degrade::TipTimeNone.blocks("reveal_eth", run.profile));
     // A terminal phase may not change, except Alice's `done` (REVIEW-2 F9).

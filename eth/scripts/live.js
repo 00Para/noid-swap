@@ -6555,7 +6555,7 @@ async function status(provider, _signer, args) {
     throw nodeReadFailure(e, "the lock");
   }
   const topics = ["Locked", "Claimed", "Refunded"].map((n) => iface.getEvent(n).topicHash);
-  const logs = await read("the lock's events", () => getLogsChunked(provider, { address: contractAddr, topics: [topics, lockId] }, fromBlock, blk.number, LOG_RANGE_MAX, { chainId: target.chainId }));
+  const logs = await read("the lock's events", () => getLogsChunked(provider, { address: contractAddr, topics: [topics, lockId] }, fromBlock, blk.number, LOG_RANGE_MAX, { chainId }));
   const events = [];
   let revealed = null;
   for (const log of logs) {

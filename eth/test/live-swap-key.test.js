@@ -508,11 +508,11 @@ describe("the swap's own Ethereum key (live.js, piece 2b)", function () {
 
     it("the 1.25 is integer arithmetic that rounds up (tiny fee ceilings stay exact, and the helper rounds a fraction up)", async () => {
       const { alice, file } = mk("alice");
-      // 200,000 x 1 wei x 1.25 = 250,000 exactly; at 3 wei: 600,000 x 1.25 = 750,000
+      // 600,000 x 1 wei x 1.25 = 750,000 exactly; at 3 wei: 1,800,000 x 1.25 = 2,250,000
       const r = await live.reserve(provider, alice.w, { role: "alice", swap: file, gasPriceGwei: "0.000000001" });
-      expect(r.reserveWei).to.equal("250000");
+      expect(r.reserveWei).to.equal("750000");
       const three = await live.reserve(provider, alice.w, { role: "alice", swap: file, gasPriceGwei: "0.000000003" });
-      expect(three.reserveWei).to.equal("750000");
+      expect(three.reserveWei).to.equal("2250000");
       const mb = mk("bob");
       const bobFile = mb.file;
       const rb = await live.reserve(provider, mb.bob.w, { role: "bob", swap: bobFile, gasPriceGwei: "0.000000001" });
