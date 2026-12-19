@@ -27,6 +27,7 @@ const childProcess = require("node:child_process");
 const secrets = require("./secrets");
 const btcInvitation = require("./btc-invitation");
 const NR = require("./noidremote");
+const qr = require("./qr");
 const { decodeBech32m } = require("./bech32");
 const { HttpJsonRpc } = require("./rpc");
 
@@ -84,6 +85,8 @@ const MAX_WIF_FILE_BYTES = 4096;
 const MAX_RECEIPT_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_CHILD_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_SECRET_FILE_BYTES = 512;
+const BTC_VERDICT_MAX_AGE_SECS = 180;
+const VERDICT_MAX_FUTURE_SKEW_SECS = 60;
 // Match swap-cli/src/params.rs::MIN_CLOSE_FEE (5,800 micro-NOID) so small valid Signet/Regtest
 // Alice swaps (0.02-0.05 NOID) do not fail `3 * fee_estimate >= amount_micronoid`.
 const DEFAULT_FEE_ESTIMATE_MICRONOID = "5800";
@@ -1192,7 +1195,127 @@ function buildFundNoidInfo(pub, noidAmount, maxFeeNoid) {
   };
 }
 
-function deriveNextAction(summary) {
+/**
+ * Sanitize optional top-level `last_verdict` persisted by `swap-cli btc tick --write`.
+ * Never exposes secrets; computes freshness against `nowSec`.
+ */
+function sanitizeLastVerdict(rawVerdict, nowSec = Math.floor(Date.now() / 1000), revealedSecretHex = null) {
+  if (!rawVerdict || typeof rawVerdict !== "object" || Array.isArray(rawVerdict)) return null;
+  const scrub = (text) => {
+    const cleaned = stripControlChars(String(text || "")).trim();
+    if (!cleaned) return "";
+    const extra = revealedSecretHex ? [String(revealedSecretHex)] : [];
+    return scrubUrlCreds(cleaned, { secrets: extra }).slice(0, 500);
+  };
+  const action =
+    typeof rawVerdict.action === "string" && rawVerdict.action.trim()
+      ? stripControlChars(rawVerdict.action.trim()).slice(0, 64)
+      : null;
+  const reason =
+    typeof rawVerdict.reason === "string" && rawVerdict.reason.trim()
+      ? scrub(rawVerdict.reason)
+      : null;
+  const blockers = Array.isArray(rawVerdict.blockers)
+    ? rawVerdict.blockers
+        .filter((b) => typeof b === "string" && b.trim())
+        .map((b) => scrub(b))
+        .filter(Boolean)
+        .slice(0, 32)
+    : [];
+  const noidTip =
+    Number.isSafeInteger(rawVerdict.noid_tip) && rawVerdict.noid_tip >= 0 ? rawVerdict.noid_tip : null;
+  const btcTip =
+    Number.isSafeInteger(rawVerdict.btc_tip) && rawVerdict.btc_tip >= 0 ? rawVerdict.btc_tip : null;
+  const checkedAt =
+    typeof rawVerdict.checked_at === "number" &&
+    Number.isFinite(rawVerdict.checked_at) &&
+    Number.isSafeInteger(rawVerdict.checked_at) &&
+    rawVerdict.checked_at > 0
+      ? rawVerdict.checked_at
+      : null;
+  const ageSecs = checkedAt !== null && Number.isFinite(nowSec) ? nowSec - checkedAt : null;
+  const fresh =
+    checkedAt !== null &&
+    ageSecs !== null &&
+    ageSecs <= BTC_VERDICT_MAX_AGE_SECS &&
+    checkedAt <= nowSec + VERDICT_MAX_FUTURE_SKEW_SECS;
+
+  return {
+    action,
+    reason,
+    blockers,
+    noidTip,
+    btcTip,
+    checkedAt,
+    ageSecs,
+    fresh,
+  };
+}
+
+/**
+ * Fail-closed lock safety verdict gate (`P0-2`, Claude `03:C-2`, `03:M-1`, `AG B-H3`).
+ * Requires a fresh engine verdict with exact `expectedAction` (`"lock_btc"`) and zero blockers.
+ */
+function evaluateLockVerdict(lastVerdict, expectedAction = "lock_btc", opts = {}) {
+  const nowSec = Number.isFinite(opts.nowSec) ? opts.nowSec : Math.floor(Date.now() / 1000);
+  const maxAgeSecs = Number.isFinite(opts.maxAgeSecs) ? opts.maxAgeSecs : BTC_VERDICT_MAX_AGE_SECS;
+  if (!lastVerdict || typeof lastVerdict !== "object") {
+    return {
+      ok: false,
+      code: "VERDICT_MISSING",
+      reason: "Safety verdict missing — run a fresh Tick (--write) before locking BTC.",
+      blockers: [],
+    };
+  }
+  const blockers = Array.isArray(lastVerdict.blockers) ? lastVerdict.blockers : [];
+  if (lastVerdict.checkedAt === null || !Number.isFinite(lastVerdict.checkedAt)) {
+    return {
+      ok: false,
+      code: "VERDICT_INVALID_TIME",
+      reason: "Safety verdict is missing a valid checked_at timestamp — run a fresh Tick (--write).",
+      blockers,
+    };
+  }
+  if (lastVerdict.checkedAt > nowSec + VERDICT_MAX_FUTURE_SKEW_SECS) {
+    return {
+      ok: false,
+      code: "VERDICT_INVALID_TIME",
+      reason: "Safety verdict timestamp is in the future — check your system clock and run a fresh Tick (--write).",
+      blockers,
+    };
+  }
+  const ageSecs = nowSec - lastVerdict.checkedAt;
+  if (ageSecs > maxAgeSecs) {
+    return {
+      ok: false,
+      code: "VERDICT_STALE",
+      reason: `Safety verdict is stale (${ageSecs}s old, max ${maxAgeSecs}s) — run a fresh Tick (--write) before locking BTC.`,
+      blockers,
+      ageSecs,
+    };
+  }
+  if (lastVerdict.action !== expectedAction || blockers.length > 0) {
+    const parts = [];
+    if (lastVerdict.reason) parts.push(lastVerdict.reason);
+    for (const b of blockers) {
+      if (!parts.includes(b)) parts.push(b);
+    }
+    const detail =
+      parts.length > 0
+        ? parts.join("; ")
+        : `Engine safety verdict is "${lastVerdict.action || "unknown"}", not "${expectedAction}".`;
+    return {
+      ok: false,
+      code: "VERDICT_BLOCKED",
+      reason: `Refusing BTC lock: ${detail}`,
+      blockers,
+      action: lastVerdict.action || null,
+    };
+  }
+  return { ok: true, code: "OK", reason: null, blockers: [], ageSecs };
+}
+
+function deriveNextAction(summary, opts = {}) {
   const {
     role,
     phase,
@@ -1273,6 +1396,22 @@ function deriveNextAction(summary) {
           kind: "wait",
           label: "Waiting for 18-block NOID finality",
           detail: "NOID funding observed; wait for 18 blocks before locking BTC.",
+        };
+      }
+      const lv =
+        summary.lockVerdict ||
+        evaluateLockVerdict(summary.lastVerdict, "lock_btc", {
+          nowSec: Number.isFinite(opts.nowSec) ? opts.nowSec : Math.floor(Date.now() / 1000),
+          maxAgeSecs: BTC_VERDICT_MAX_AGE_SECS,
+        });
+      if (!lv.ok) {
+        return {
+          kind: "wait",
+          label: lv.code === "VERDICT_BLOCKED" ? "Lock blocked by safety check" : "Refresh status before locking",
+          detail: lv.reason,
+          blockers: lv.blockers || [],
+          verdictCode: lv.code,
+          verdictBlocked: lv.code === "VERDICT_BLOCKED",
         };
       }
       return {
@@ -1441,6 +1580,29 @@ function readBtcSwapPublic(filePath, opts = {}) {
       ? `${observedFundingTxid}:${observedFundingVout}`
       : null;
 
+  const p2wshAddress = stripControlChars(btcSub.p2wsh_address);
+  if (!qr.isAllowedQrAddress(p2wshAddress, "btc")) {
+    throw btcError("Swap file has invalid Bitcoin p2wsh_address", { status: 400 });
+  }
+  const contractRoot = stripControlChars(pub.contract_root);
+  if (!qr.isAllowedQrAddress(contractRoot, "noid")) {
+    throw btcError("Swap file has invalid Parano1d contract_root address", { status: 400 });
+  }
+  const walletAddress =
+    raw.wallet && typeof raw.wallet === "object" && typeof raw.wallet.address === "string"
+      ? stripControlChars(raw.wallet.address)
+      : null;
+  if (walletAddress !== null && !qr.isAllowedQrAddress(walletAddress, "noid")) {
+    throw btcError("Swap file has invalid Parano1d wallet address", { status: 400 });
+  }
+
+  const nowSec = Number.isFinite(opts.nowSec) ? opts.nowSec : Math.floor(Date.now() / 1000);
+  const lastVerdict = sanitizeLastVerdict(raw.last_verdict, nowSec, raw.revealed_secret_hex);
+  const lockVerdict = evaluateLockVerdict(lastVerdict, "lock_btc", {
+    nowSec,
+    maxAgeSecs: BTC_VERDICT_MAX_AGE_SECS,
+  });
+
   const summary = {
     id: stripControlChars(id),
     file: stripControlChars(file),
@@ -1459,14 +1621,14 @@ function readBtcSwapPublic(filePath, opts = {}) {
     locktime: Number.isSafeInteger(btcSub.locktime) ? btcSub.locktime : null,
     aliceBtcPubkey: stripControlChars(btcSub.alice_btc_pubkey),
     bobBtcPubkey: stripControlChars(btcSub.bob_btc_pubkey),
-    p2wshAddress: stripControlChars(btcSub.p2wsh_address),
+    p2wshAddress,
     redeemScriptHex: stripControlChars(btcSub.redeem_script_hex),
     amountMicronoid: noidMicro,
     noidAmount,
     maxFeeMicronoid: maxFeeMicro,
     maxFeeNoid,
     impliedNoidPerBtc: btcInvitation.impliedNoidPerBtc(noidMicro, satsStr),
-    contractRoot: stripControlChars(pub.contract_root),
+    contractRoot,
     noidClaimAuthority: stripControlChars(pub.noid_claim_authority),
     hashlock: stripControlChars(pub.hashlock),
     aliceNoid: stripControlChars(pub.alice_noid),
@@ -1482,6 +1644,8 @@ function readBtcSwapPublic(filePath, opts = {}) {
     noidFundedSlot: Number.isSafeInteger(raw.noid_funded_slot) ? raw.noid_funded_slot : null,
     noidFundedCreationId: Number.isSafeInteger(raw.noid_funded_creation_id) ? raw.noid_funded_creation_id : null,
     noidFundedFinal: raw.noid_funded_final === true,
+    lastVerdict,
+    lockVerdict,
     submittedNoidTxid:
       typeof raw.submitted_noid_txid === "string" && /^[0-9a-f]{64}$/i.test(raw.submitted_noid_txid)
         ? raw.submitted_noid_txid.toLowerCase()
@@ -1493,10 +1657,7 @@ function readBtcSwapPublic(filePath, opts = {}) {
     hasSealedBtcKey: Boolean(raw.sealed_btc_key),
     hasRevealedSecret: typeof raw.revealed_secret_hex === "string" && raw.revealed_secret_hex.length > 0,
     hasSealedWallet: Boolean(raw.wallet && typeof raw.wallet === "object"),
-    walletAddress:
-      raw.wallet && typeof raw.wallet === "object" && typeof raw.wallet.address === "string"
-        ? stripControlChars(raw.wallet.address)
-        : null,
+    walletAddress,
     walletPayout:
       raw.wallet && typeof raw.wallet === "object" && typeof raw.wallet.payout === "string"
         ? stripControlChars(raw.wallet.payout)
@@ -1506,7 +1667,7 @@ function readBtcSwapPublic(filePath, opts = {}) {
     history: sanitizeHistory(raw.history, raw.revealed_secret_hex),
   };
 
-  summary.nextAction = deriveNextAction(summary);
+  summary.nextAction = deriveNextAction(summary, { nowSec });
   summary.expectedConfirms = {
     lock: expectedConfirmText(summary, "lock"),
     claim: expectedConfirmText(summary, "claim"),
@@ -3690,14 +3851,7 @@ async function runBtcHtlcAction(params, deps = {}) {
   if (swap.role !== expectedRole) {
     throw btcError(`Action "${action}" requires a "${expectedRole}" swap file, got "${swap.role}"`, { status: 400 });
   }
-  if (action === "lock") {
-    const primaryNoidParam = Array.isArray(params.noidRpc) ? params.noidRpc[0] : params.noidRpc;
-    if (params.remoteNoid === true || (typeof primaryNoidParam === "string" && NR.isRemoteNoidUrl(primaryNoidParam))) {
-      assertBtcSwapWithinRemoteCaps(swap);
-    }
-  }
-
-  // Defense-in-depth Mainnet safety guards before spawning live.js.
+  // Defense-in-depth Mainnet static flag guards before verdict/process checks.
   if (isMainnet) {
     if (params.allowNoIntent === true) {
       throw btcError("btc-mainnet forbids --allow-no-intent (post-broadcast RBF handles replacement automatically)", {
@@ -3712,6 +3866,52 @@ async function runBtcHtlcAction(params, deps = {}) {
     }
     if (action === "lock" && params.allowSmallLock === true) {
       throw btcError("btc-mainnet forbids --allow-small-lock on lock", { status: 400 });
+    }
+  }
+
+  if (action === "lock") {
+    const primaryNoidParam = Array.isArray(params.noidRpc) ? params.noidRpc[0] : params.noidRpc;
+    if (params.remoteNoid === true || (typeof primaryNoidParam === "string" && NR.isRemoteNoidUrl(primaryNoidParam))) {
+      assertBtcSwapWithinRemoteCaps(swap);
+    }
+    const nowSec = typeof deps.now === "function" ? Math.floor(deps.now() / 1000) : Math.floor(Date.now() / 1000);
+    const isPostLockRbf = params.replace === true && swap.phase === "btc_locked";
+    if (!isPostLockRbf) {
+      // P0-2 (Claude 03:C-2, 03:M-1, AG B-H3): Fail closed on BOTH preview and send unless a fresh
+      // engine verdict explicitly approved `lock_btc` with zero blockers.
+      const lv = evaluateLockVerdict(swap.lastVerdict, "lock_btc", {
+        nowSec,
+        maxAgeSecs: BTC_VERDICT_MAX_AGE_SECS,
+      });
+      if (!lv.ok) {
+        throw btcError(lv.reason, {
+          status: 409,
+          code: lv.code,
+          blockers: lv.blockers || [],
+          maybeSent: false,
+        });
+      }
+      if (
+        swap.lockByHeight !== null &&
+        swap.lastVerdict &&
+        swap.lastVerdict.noidTip !== null &&
+        swap.lastVerdict.noidTip > swap.lockByHeight
+      ) {
+        throw btcError(
+          `Refusing BTC lock: Parano1d tip ${swap.lastVerdict.noidTip} exceeds lock_by_height ${swap.lockByHeight} ((I1) violated)`,
+          { status: 409, code: "LOCK_BY_EXCEEDED", maybeSent: false }
+        );
+      }
+    } else if (
+      swap.lockByHeight !== null &&
+      swap.lastVerdict &&
+      swap.lastVerdict.noidTip !== null &&
+      swap.lastVerdict.noidTip > swap.lockByHeight
+    ) {
+      throw btcError(
+        `Refusing BTC lock --replace: Parano1d tip ${swap.lastVerdict.noidTip} exceeds lock_by_height ${swap.lockByHeight} ((I1) violated)`,
+        { status: 409, code: "LOCK_BY_EXCEEDED", maybeSent: false }
+      );
     }
   }
 
@@ -4137,8 +4337,11 @@ module.exports = {
   BTC_CONFIRM_KINDS,
   BTC_INTENT_KINDS,
   BTC_PHASES,
+  BTC_VERDICT_MAX_AGE_SECS,
 
   // Containment, sanitization & decimals
+  sanitizeLastVerdict,
+  evaluateLockVerdict,
   containBtcSwapPath,
   containSiblingFile,
   containWifKeyPath,

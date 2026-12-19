@@ -983,7 +983,24 @@
           syncActionFromNext(res.swap);
         }
       }
-      setNotice("ok", `Progress ${write ? "refreshed and saved" : "checked (dry-run)"} for ${swap.id}.`);
+      const updated = (res && res.swap) || ui.selectedSwap;
+      const v = updated && updated.lastVerdict;
+      const lv = updated && updated.lockVerdict;
+      if (
+        updated &&
+        updated.role === "bob" &&
+        updated.phase === "noid_funded" &&
+        ((lv && lv.code === "VERDICT_BLOCKED") ||
+          (v && ((Array.isArray(v.blockers) && v.blockers.length > 0) || (v.action !== "lock_sol" && v.reason))))
+      ) {
+        const why =
+          (lv && lv.reason) ||
+          (v && (v.reason || (Array.isArray(v.blockers) ? v.blockers.join("; ") : ""))) ||
+          "Locking is blocked by safety checks.";
+        setNotice("warn", why);
+      } else {
+        setNotice("ok", `Progress ${write ? "refreshed and saved" : "checked (dry-run)"} for ${swap.id}.`);
+      }
       setLog("ok", res);
     });
   }
@@ -1883,7 +1900,15 @@
     if (!qrApi || !raw) return null;
     let svgEl = null;
     try {
-      svgEl = qrApi.renderSvgElement(raw, caption ? { label: caption, ariaLabel: caption } : undefined);
+      const qrOpts = {};
+      if (caption) {
+        qrOpts.label = caption;
+        qrOpts.ariaLabel = caption;
+      }
+      if (opts && typeof opts.chain === "string" && opts.chain) {
+        qrOpts.chain = opts.chain;
+      }
+      svgEl = qrApi.renderSvgElement(raw, Object.keys(qrOpts).length ? qrOpts : undefined);
     } catch {
       return null;
     }
@@ -2808,9 +2833,10 @@
               })
             )
           : null,
-        walletAddr
+        walletAddr && isAliceInitial && !swap.isTerminal
           ? renderQrControl("noid-wallet", walletAddr, "Parano1d swap wallet QR", swap.id, {
-              defaultOpen: isAliceInitial,
+              chain: "noid",
+              defaultOpen: true,
               amountText: swap.noidAmount ? `Send at least ${swap.noidAmount} NOID (+ small fee buffer)` : "",
             })
           : null,
@@ -2859,14 +2885,17 @@
           text: "Copy",
         })
       ),
-      renderQrControl("noid-root", fn.contractRoot, "NOID contract deposit address", swap.id, {
-        defaultOpen: isAliceInitial,
-        amountText: fn.amountNoid
-          ? `Send exact amount: ${fn.amountNoid} NOID`
-          : swap.noidAmount
-            ? `Send exact amount: ${swap.noidAmount} NOID`
-            : "",
-      }),
+      isAliceInitial && !swap.isTerminal
+        ? renderQrControl("noid-root", fn.contractRoot, "NOID contract deposit address", swap.id, {
+            chain: "noid",
+            defaultOpen: true,
+            amountText: fn.amountNoid
+              ? `Send exact amount: ${fn.amountNoid} NOID`
+              : swap.noidAmount
+                ? `Send exact amount: ${swap.noidAmount} NOID`
+                : "",
+          })
+        : null,
       makeEl("div", { class: "sol-kv-k", text: `Exact NOID amount (${fn.amountNoid} NOID; max fee ${fn.maxFeeNoid} NOID)` }),
       makeEl(
         "div",
@@ -3970,9 +3999,13 @@
       );
     }
 
-    // Solana deposit / receiving address box with CSP-safe QR toggle
+    // Solana deposit / receiving address box with CSP-safe QR toggle (AG B-M3: hide QR on terminal, missing key, or Bob post-lock)
     const mySolAddr = swap.solKeyPubkey || (swap.role === "bob" ? swap.bobSender : swap.aliceReceiver) || "";
     const bobNeedsDepositHint = swap.role === "bob" && (swap.phase === "created" || swap.phase === "init" || swap.phase === "ready" || swap.phase === "noid_funded" || swap.phase === "funded");
+    const showSolAddressQr =
+      !swap.isTerminal &&
+      Boolean(swap.hasSolKey) &&
+      (swap.role !== "bob" || (swap.phase !== "sol_locked" && swap.phase !== "sol_claimed"));
     const solDepositBox = mySolAddr
       ? makeEl(
           "div",
@@ -4002,16 +4035,19 @@
               text: "Copy",
             })
           ),
-          renderQrControl("sol-address", mySolAddr, swap.role === "bob" ? "Your Solana deposit address" : "Your Solana receiving address", swap.id, {
-            defaultOpen: bobNeedsDepositHint,
-            amountText: bobNeedsDepositHint
-              ? swap.asset === "sol"
-                ? `Send ${swap.solAmount} SOL (+ SOL for fees)`
-                : `Send ${swap.solAmount} ${sym} (+ SOL for fees)`
-              : swap.role === "alice" && swap.solAmount
-                ? `Receiving ${swap.solAmount} ${sym}`
-                : "",
-          })
+          showSolAddressQr
+            ? renderQrControl("sol-address", mySolAddr, swap.role === "bob" ? "Your Solana deposit address" : "Your Solana receiving address", swap.id, {
+                chain: "sol",
+                defaultOpen: bobNeedsDepositHint,
+                amountText: bobNeedsDepositHint
+                  ? swap.asset === "sol"
+                    ? `Send ${swap.solAmount} SOL (+ SOL for fees)`
+                    : `Send ${swap.solAmount} ${sym} (+ SOL for fees)`
+                  : swap.role === "alice" && swap.solAmount
+                    ? `Receiving ${swap.solAmount} ${sym}`
+                    : "",
+              })
+            : null
         )
       : null;
 
@@ -4258,7 +4294,13 @@
             kv("Sealed Signing Pubkey", swap.solKeyPubkey || "External / none"),
             kv("Escrow PDA", swap.observedEscrowPda || swap.escrowPda || (swap.pendingIntent && swap.pendingIntent.escrowPda) || "Derived on lock"),
             kv("Lock ID", swap.observedLockId || swap.lockId || (swap.pendingIntent && swap.pendingIntent.lockIdHex) || "None"),
-            kv("Timelock (Unix)", swap.timelock ? String(swap.timelock) : "Unset")
+            kv(
+              "Solana refund time",
+              swap.timelock
+                ? `${new Date(swap.timelock * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC (${swap.timelock})`
+                : "Unset"
+            ),
+            kv("NOID deadline height", swap.deadlineHeight !== null && swap.deadlineHeight !== undefined ? String(swap.deadlineHeight) : "Unset")
           )
         ),
         makeEl(

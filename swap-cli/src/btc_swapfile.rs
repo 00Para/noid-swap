@@ -615,6 +615,46 @@ pub fn open_btc_bundle(text: &str, allow_unchecked: bool) -> Result<(BtcSwapPubl
 
 // ---------------------------------------------------------------- persisted BtcSwapFile
 
+/// Persisted engine verdict from the latest `btc tick --write` evaluation.
+/// Never included in `BtcSwapPublic::digest()` and backwards-compatible with v0.8.1 swap files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtcLastVerdict {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub noid_tip: u64,
+    pub checked_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_tip: Option<u64>,
+}
+
+/// Allowed lowercase snake_case `BtcLastVerdict.action` kinds.
+pub const BTC_VERDICT_ACTIONS: [&str; 9] = [
+    "wait",
+    "fund_noid",
+    "lock_btc",
+    "reveal_btc",
+    "claim_noid",
+    "refund_btc",
+    "refund_noid",
+    "abort",
+    "done",
+];
+
+impl BtcLastVerdict {
+    pub fn validate(&self) -> Result<(), SwapFileError> {
+        if !BTC_VERDICT_ACTIONS.contains(&self.action.as_str()) {
+            return Err(SwapFileError::Invalid(format!(
+                "unknown last_verdict.action {:?} (expected one of {BTC_VERDICT_ACTIONS:?})",
+                self.action
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Crash-safe persistent swap file for one party of a NOID <-> BTC atomic swap.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BtcSwapFile {
@@ -657,6 +697,9 @@ pub struct BtcSwapFile {
     /// First Parano1d height at which the funded contract instance was observed closed (used to gate 18-block finality before terminal phase).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noid_closed_at_height: Option<u64>,
+    /// Last engine verdict recorded by `btc tick --write` (gates UI Lock & deposit QR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verdict: Option<BtcLastVerdict>,
     /// Optional sealed Parano1d swap wallet (Alice recovery path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet: Option<WalletRecord>,
@@ -725,6 +768,7 @@ impl BtcSwapFile {
             equiv_verified: false,
             submitted_noid_txid: None,
             noid_closed_at_height: None,
+            last_verdict: None,
             wallet: None,
             history: Vec::new(),
         };
@@ -792,6 +836,7 @@ impl BtcSwapFile {
             equiv_verified,
             submitted_noid_txid: None,
             noid_closed_at_height: None,
+            last_verdict: None,
             wallet: None,
             history: Vec::new(),
         };
@@ -940,10 +985,8 @@ impl BtcSwapFile {
     /// Validate whether `kind` is legal for this file's `role` and `phase`.
     pub fn check_intent_allowed(&self, kind: BtcPendingIntentKind) -> Result<(), SwapFileError> {
         let bad = |msg: &str| SwapFileError::Invalid(msg.into());
-        if self.phase.is_terminal() || self.phase == BtcPhase::BtcClaimed {
-            return Err(bad(
-                "pending_intent is not allowed in btc_claimed or terminal phases",
-            ));
+        if self.phase.is_terminal() {
+            return Err(bad("pending_intent is not allowed in terminal phases"));
         }
         match kind {
             BtcPendingIntentKind::LockBtc => {
@@ -980,8 +1023,12 @@ impl BtcSwapFile {
                 if self.role != Role::Bob {
                     return Err(bad("refund_btc intent is only valid for Bob"));
                 }
-                if self.phase != BtcPhase::BtcLocked {
-                    return Err(bad("refund_btc intent is only valid in phase btc_locked"));
+                // P1-5 (`B-H2`): Allow RefundBtc in BtcLocked OR BtcClaimed (e.g. after an evicted
+                // unconfirmed Alice claim once T_b arrives and the UTXO is unspent on-chain).
+                if !matches!(self.phase, BtcPhase::BtcLocked | BtcPhase::BtcClaimed) {
+                    return Err(bad(
+                        "refund_btc intent is only valid in phase btc_locked or btc_claimed",
+                    ));
                 }
             }
         }
@@ -1102,6 +1149,10 @@ impl BtcSwapFile {
 
         if let Some(intent) = &self.pending_intent {
             self.check_intent_allowed(intent.kind)?;
+        }
+
+        if let Some(verdict) = &self.last_verdict {
+            verdict.validate()?;
         }
 
         if let Some(w) = &self.wallet {
@@ -1473,5 +1524,70 @@ mod tests {
         alice_w.attach_wallet(&w_secret, None, &pass, &kdf).unwrap();
         alice_w.wallet.as_mut().unwrap().secret.sealed_to[0] ^= 0xff;
         assert!(matches!(alice_w.validate(), Err(SwapFileError::PublicSectionModified)));
+    }
+
+    #[test]
+    fn v082_p0_2_and_p1_5_last_verdict_compat_and_refund_intent_in_btc_claimed() {
+        let cast = htlc_harness::Cast::new();
+        let (alice_base, _) = sample_alice(BtcProfileName::BtcSignet);
+        let terms = BtcBobTerms {
+            profile: BtcProfileName::BtcSignet,
+            variant: Some(Variant::Raw),
+            contract_version: Some(ContractVersion::V1),
+            bob_noid: cast.bob,
+            amount_micronoid: 10_000_000,
+            sats: 100_000,
+            locktime: 250_000,
+            alice_btc_pubkey: parse_pubkey(PUB_G).unwrap(),
+            bob_btc_pubkey: parse_pubkey(PUB_2G).unwrap(),
+        };
+        let pinned = hex::encode(crate::params::EQUIV_IMAGE_ID);
+        let mut bob = BtcSwapFile::new_bob(
+            alice_base.public.clone(),
+            &terms,
+            Some("aa".repeat(32)),
+            Some(pinned),
+            true,
+            1_700_000_000,
+        )
+        .unwrap();
+
+        // v0.8.1 swap JSON without `last_verdict` loads cleanly and digest is unchanged.
+        let digest_before = bob.public.digest();
+        let raw_v081 = serde_json::to_string(&bob).unwrap();
+        assert!(!raw_v081.contains("last_verdict"));
+        let parsed_v081: BtcSwapFile = serde_json::from_str(&raw_v081).unwrap();
+        assert_eq!(parsed_v081.last_verdict, None);
+        assert_eq!(parsed_v081.public.digest(), digest_before);
+
+        // P0-2: Valid `last_verdict` validates and roundtrips; bogus action kind is rejected.
+        bob.last_verdict = Some(BtcLastVerdict {
+            action: "wait".into(),
+            reason: Some("(I1) Bob unsafe".into()),
+            blockers: vec!["(I1) Bob unsafe".into()],
+            noid_tip: 300_030,
+            checked_at: 1_700_000_200,
+            btc_tip: Some(249_980),
+        });
+        assert!(bob.validate().is_ok());
+        assert_eq!(bob.public.digest(), digest_before);
+        bob.last_verdict.as_mut().unwrap().action = "bogus_action".into();
+        assert!(bob.validate().is_err());
+        bob.last_verdict = None;
+
+        // P1-5 (`B-H2`): Bob in `BtcClaimed` MUST be allowed to set `RefundBtc` pending intent
+        // (while LockBtc/RevealBtc remain refused in `BtcClaimed`, and RefundBtc refused in terminal).
+        bob.phase = BtcPhase::BtcClaimed;
+        assert!(bob.check_intent_allowed(BtcPendingIntentKind::RefundBtc).is_ok());
+        assert!(bob.check_intent_allowed(BtcPendingIntentKind::LockBtc).is_err());
+        assert!(bob.check_intent_allowed(BtcPendingIntentKind::RevealBtc).is_err());
+        bob.pending_intent = Some(BtcPendingIntent {
+            kind: BtcPendingIntentKind::RefundBtc,
+            created_at: 1_700_000_300,
+            note: Some("evicted Alice claim recovery".into()),
+        });
+        assert!(bob.validate().is_ok());
+        bob.phase = BtcPhase::Refunded;
+        assert!(bob.check_intent_allowed(BtcPendingIntentKind::RefundBtc).is_err());
     }
 }

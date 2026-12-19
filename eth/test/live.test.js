@@ -1034,7 +1034,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
       const l = await newLock();
       const p = await live.claim(provider, bob, { ...base(l), secret: l.preimage, dryRun: true });
       expect(p.gasEstimate).to.equal(null);
-      expect(p.gasLimit).to.equal("200000");
+      expect(p.gasLimit).to.equal("600000");
       expect(p.gasEstimateNote).to.match(/fixed gas limit/);
       expect(p.secretProvided).to.equal(true);
       expect(p.data).to.equal(undefined);
@@ -1162,7 +1162,7 @@ describe("live.js gates (REVIEW-2 F1, F3, F4, F7)", function () {
 
         const dry2 = await cli(["claim", ...flags, "--dry-run", "--secret-stdin"], l.preimage + "\n");
         expect(dry2.code, dry2.err).to.equal(0);
-        expect(JSON.parse(dry2.out).gasLimit).to.equal("200000"); // fixed, not estimated (REVIEW-6 R6-8)
+        expect(JSON.parse(dry2.out).gasLimit).to.equal("600000"); // fixed, not estimated (REVIEW-6 R6-8)
 
         const none = await cli(["claim", ...flags]);
         expect(none.code).to.equal(1);
@@ -4540,7 +4540,7 @@ describe("live.js REVIEW-4 and REVIEW-5 (R4-1, R4-3, R4-5, R5-1, R5-2)", functio
       const dry = await live.claim(rec, wallet, { ...tgt, contract: htlcAddr, lockId: l.lockId, secret: preimage, dryRun: true });
       expect(dry.gasEstimate).to.equal(null);
       expect(dry.gasLimit).to.equal(live.SHA256_CLAIM_GAS_LIMIT.toString());
-      expect(dry.gasLimit).to.equal("200000");
+      expect(dry.gasLimit).to.equal("600000");
       expect(carrying(log)).to.deep.equal([]);
       log.length = 0;
       const r = await live.claim(rec, wallet, { ...tgt, contract: htlcAddr, lockId: l.lockId, secret: preimage });
@@ -4548,7 +4548,7 @@ describe("live.js REVIEW-4 and REVIEW-5 (R4-1, R4-3, R4-5, R5-1, R5-2)", functio
       expect(carrying(log)).to.deep.equal(["eth_sendRawTransaction"]);
       expect(log.some((q) => q.method === "eth_estimateGas")).to.equal(false);
       const tx = await provider.getTransaction(r.txHash);
-      expect(tx.gasLimit).to.equal(200000n);
+      expect(tx.gasLimit).to.equal(600000n);
       expect((await provider.getTransactionReceipt(r.txHash)).status).to.equal(1);
       expect((await live.status(provider, null, { contract: htlcAddr, lockId: l.lockId })).state).to.equal("claimed");
     });
@@ -4557,7 +4557,7 @@ describe("live.js REVIEW-4 and REVIEW-5 (R4-1, R4-3, R4-5, R5-1, R5-2)", functio
       const { log, rec } = recorder();
       const { wallet, l } = await fundedWalletLock(rec);
       await provider.send("evm_setAutomine", [false]);
-      const old = await wallet.sendTransaction({ to: htlcAddr, data: claimData(l.lockId), gasLimit: 200000n, maxFeePerGas: 3n * GWEI, maxPriorityFeePerGas: GWEI });
+      const old = await wallet.sendTransaction({ to: htlcAddr, data: claimData(l.lockId), gasLimit: 600000n, maxFeePerGas: 3n * GWEI, maxPriorityFeePerGas: GWEI });
       log.length = 0;
       let sent;
       const sentP = new Promise((r) => (sent = r));
@@ -4568,7 +4568,7 @@ describe("live.js REVIEW-4 and REVIEW-5 (R4-1, R4-3, R4-5, R5-1, R5-2)", functio
       expect(r.txHash).to.match(/^0x[0-9a-f]{64}$/);
       expect(carrying(log)).to.deep.equal(["eth_sendRawTransaction"]);
       expect(log.some((q) => q.method === "eth_estimateGas")).to.equal(false);
-      expect((await provider.getTransaction(r.txHash)).gasLimit).to.equal(200000n);
+      expect((await provider.getTransaction(r.txHash)).gasLimit).to.equal(600000n);
     });
 
     it("a dry run WITH the secret is refused against a node that is not on this machine, for this kind too", async () => {
@@ -4580,7 +4580,7 @@ describe("live.js REVIEW-4 and REVIEW-5 (R4-1, R4-3, R4-5, R5-1, R5-2)", functio
         // without the secret, every gate runs
         const p = await live.claim(provider, alice, { ...tgt, contract: htlcAddr, lockId: l.lockId, dryRun: true });
         expect(p.dryRun).to.equal(true);
-        expect(p.gasEstimateNote).to.match(/fixed gas limit \(200000\)/);
+        expect(p.gasEstimateNote).to.match(/fixed gas limit \(600000\)/);
       } finally {
         if (was === undefined) delete process.env.ETH_RPC_URL;
         else process.env.ETH_RPC_URL = was;

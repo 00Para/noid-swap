@@ -4157,11 +4157,21 @@ async function programHealthCheck(program, swapSet, opts = {}) {
   const noidState = typeof noid.state === "string" ? noid.state : "error";
   if (nodeTimedOut) {
     items.push({ id: "noid", label: "Parano1d node", status: "error", summary: "Node check timed out after 3 s.", fix: "Start your Parano1d node or check Settings -> Parano1d node." });
-  } else if (noidState === "ok" && (noid.second_state === "error" || noid.second_state === "waiting" || noid.chain_checked === false)) {
+  } else if (noidState === "ok" && (noid.second_state === "error" || noid.second_state === "waiting" || noid.second_state === "behind" || noid.chain_checked === false)) {
     items.push({ id: "noid", label: "Parano1d node", status: "warn", summary: "Primary connected; backup check pending.", fix: "Wait a few seconds or check your Parano1d node settings." });
   } else if (noidState === "ok") {
     const tipText = Number.isSafeInteger(noid.tip) ? ` (block ${noid.tip})` : "";
     items.push({ id: "noid", label: "Parano1d node", status: "ok", summary: `Connected and synced${tipText}.`, fix: null });
+  } else if (noidState === "behind") {
+    const tipText = Number.isSafeInteger(noid.tip) ? ` (block ${noid.tip})` : "";
+    const reason = scrubHealthText(noid.why || noid.reason || "");
+    items.push({
+      id: "noid",
+      label: "Parano1d node",
+      status: "warn",
+      summary: reason || `Parano1d node is behind and still syncing${tipText}.`,
+      fix: "Wait for your Parano1d node to catch up before starting a swap.",
+    });
   } else {
     const reason = scrubHealthText(noid.why || noid.reason || noid.error || "");
     items.push({

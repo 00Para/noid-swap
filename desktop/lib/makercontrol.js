@@ -109,9 +109,11 @@ const DEFAULT_VAULT_WINDOW_DAYS = 7;
 const DEFAULT_VAULT_WINDOW_BLOCKS = BLOCKS_PER_DAY * DEFAULT_VAULT_WINDOW_DAYS;
 const BALANCE_CACHE_TTL_MS = 5_000;
 const RETIRED_BALANCE_CACHE_TTL_MS = 15_000;
+const RETIRED_SYNC_CACHE_TTL_MS = 45_000;
 const RPC_BALANCE_TIMEOUT_MS = 3_000;
 const MAX_VAULT_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_RETIRED_ENTRIES = 200;
+const MAX_WALLET_KEY_INDEX = 100_000; // matches swap-cli WalletKey::MAX_PREFERRED_INDEX
 const RETIRED_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}\.json$/;
 const SAFE_WALLET_BASENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 const COLD_HEX_RE = /^[0-9a-fA-F]{64}$/;
@@ -121,8 +123,10 @@ const NATIVE_TAG_MAX = 9223372036854775808; // 2^63
 const NOID_RE = /^(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?$/;
 const NOID_ADDR_RE = /^(o1[0-9a-z]{20,90}|[0-9a-f]{64})$/;
 const STOP_GRACE_MS = 15000;
+const DRAIN_STATUS_TIMEOUT_MS = 3000;
 const DEFAULT_AVG_SWAP_S = 45 * 60;
 const MAX_RESTARTS = 5;
+const RESTART_WINDOW_MS = 10 * 60 * 1000;
 const RESTART_DELAY_MS = 3000;
 const PRODUCER_RESTART_BASE_MS = 15000; // the quote producer: 15 s, 30 s, 1 min ... at most 5 min apart
 const PRODUCER_RESTART_MAX_MS = 5 * 60 * 1000;
@@ -260,6 +264,8 @@ function createMakerControl(depsIn) {
   const retiredBalanceCache = new Map(); // key -> { atMs, liveBalanceMicro }
   const retiredMetaCache = new Map(); // filename -> { size, mtimeMs, parsed } (bounded to MAX_RETIRED_ENTRIES)
   const retiredMatchCache = new Map(); // key -> { atMs, hasMatchedLocalWallet, matchedWalletKind }
+  const retiredSyncCache = new Map(); // filename -> atMs (bounded to 256)
+  const retiredSyncInFlight = new Set(); // filenames currently running auto-sync
   const invalidateBalanceCache = () => {
     balanceCache = null;
   };
@@ -345,7 +351,47 @@ function createMakerControl(depsIn) {
   let addressesCache = null; // { makerNoid, ethAddress } (public)
   let intentionalStop = false;
   let restarts = 0;
+  let restartTimestamps = [];
+  let hostGen = 0;
+  let hostRestartCancel = null;
+  let producerGen = 0;
+  let producerRestartCancel = null;
   let hostExitWaiters = [];
+  let statusWaiters = [];
+
+  const clearHostRestartTimer = () => {
+    hostGen += 1;
+    if (typeof hostRestartCancel === "function") {
+      const cancel = hostRestartCancel;
+      hostRestartCancel = null;
+      cancel();
+    }
+  };
+
+  const clearProducerRestartTimer = () => {
+    producerGen += 1;
+    if (typeof producerRestartCancel === "function") {
+      const cancel = producerRestartCancel;
+      producerRestartCancel = null;
+      cancel();
+    }
+  };
+
+  const fireEngineStoppedAlert = (reasonText) => {
+    if (typeof deps.alert !== "function") return;
+    const active = activeSwaps();
+    const sid = active.length && active[0] && typeof active[0].swap_id === "string" ? active[0].swap_id : null;
+    try {
+      deps.alert("alarm", {
+        title: "Provide Liquidity stopped",
+        message: scrubUrlsAndPaths(reasonText || "the liquidity engine stopped unexpectedly").trim().slice(0, 200),
+        code: "ENGINE_STOPPED",
+        swap_id: sid,
+      });
+    } catch {
+      /* an alert that cannot be shown changes nothing */
+    }
+  };
 
   // after a restart the form shows the confirmed settings (public fields only); they must be checked again before anything goes live
   try {
@@ -443,6 +489,7 @@ function createMakerControl(depsIn) {
 
   /** Live mode off (drain finished, restarts exhausted): "Go live" is offered again for the checked draft. */
   const disarm = (why) => {
+    clearHostRestartTimer();
     armedHash = null;
     if (why) setLastError(why);
     for (const r of [PAUSE.drain, PAUSE.edited]) pauses.delete(r);
@@ -704,6 +751,8 @@ function createMakerControl(depsIn) {
   }
 
   function startHost() {
+    if (host) return;
+    clearHostRestartTimer();
     intentionalStop = false;
     const { noid, eth, relays } = withSettings(() => {
       runningNodesKey = nodesKey();
@@ -742,6 +791,82 @@ function createMakerControl(depsIn) {
       makerkeys.zeroSecrets(sec);
     }
     let child;
+    let handedOff = false;
+    // why this child stopped: its last reported error, else the last line it wrote to stderr (kept for the panel, never logged)
+    let childError = null;
+    let errTail = "";
+    let exited = false;
+    const exitReason = () => childError || lastStderrLine(errTail);
+    const handleHostExit = (code) => {
+      if (exited) return;
+      exited = true;
+      if (host && host.child === child) host = null;
+      const waiters = hostExitWaiters;
+      hostExitWaiters = [];
+      for (const w of waiters) w();
+      const sWaiters = statusWaiters;
+      statusWaiters = [];
+      for (const w of sWaiters) w(false);
+      stopProducer();
+      // SIGKILL-safe restart: the state file and the ledger are on disk, and the new host is recovery-first (executor.start).
+      // Active swaps keep their claim/refund deadlines only if the engine runs, so an unexpected exit while armed restarts it.
+      const wanted = (armedHash !== null && configStillArmed()) || recoveryOnly;
+      const tNow = now();
+      restartTimestamps = restartTimestamps.filter((ts) => tNow - ts >= 0 && tNow - ts < RESTART_WINDOW_MS);
+      restarts = restartTimestamps.length;
+      if (!intentionalStop && wanted && restarts < MAX_RESTARTS) {
+        restartTimestamps.push(tNow);
+        restarts = restartTimestamps.length;
+        const why = exitReason();
+        setLastError(`the liquidity engine stopped unexpectedly${why ? ` (${why})` : ""}; it restarted recovery-first`);
+        clearHostRestartTimer();
+        const myGen = hostGen;
+        let cancelled = false;
+        const t = (deps.setTimeout || setTimeout)(() => {
+          if (cancelled || myGen !== hostGen) return;
+          hostRestartCancel = null;
+          if (!host && !intentionalStop && ((armedHash !== null && configStillArmed()) || recoveryOnly)) {
+            try {
+              startHost();
+              if (!producer && !recoveryOnly) startProducer();
+            } catch (e) {
+              const rWhy = scrubUrlsAndPaths(String((e && e.message) || e || "restart failed")).trim().slice(0, 200);
+              const suffix = rWhy ? ` (${rWhy})` : "";
+              const msg =
+                armedHash !== null
+                  ? `the liquidity engine could not restart${suffix}; check the settings and go live again`
+                  : `the liquidity engine could not restart${suffix}; open Provide Liquidity to start it again`;
+              if (armedHash !== null) disarm(msg);
+              else setLastError(msg);
+              recoveryOnly = false;
+              fireEngineStoppedAlert(msg);
+              onChange(atStake());
+            }
+          }
+        }, RESTART_DELAY_MS);
+        if (t && typeof t.unref === "function") t.unref();
+        hostRestartCancel = () => {
+          cancelled = true;
+          try {
+            (deps.clearTimeout || clearTimeout)(t);
+          } catch {
+            /* custom timer without clearTimeout */
+          }
+        };
+      } else if (!intentionalStop && (code !== 0 || wanted)) {
+        const why = exitReason();
+        const suffix = why ? ` (${why})` : "";
+        const msg =
+          armedHash !== null
+            ? `the liquidity engine kept stopping${suffix}; check the settings and go live again`
+            : `the liquidity engine stopped${suffix}; open Provide Liquidity to start it again`;
+        if (armedHash !== null) disarm(msg);
+        else setLastError(msg);
+        recoveryOnly = false;
+        fireEngineStoppedAlert(msg);
+      }
+      onChange(atStake());
+    };
     try {
       child = deps.spawn(deps.execPath, [deps.hostScript], {
         env: minimalEnv(platform, { ELECTRON_RUN_AS_NODE: "1" }),
@@ -749,14 +874,37 @@ function createMakerControl(depsIn) {
         windowsHide: true,
       });
       host = { child, startedAt: now() };
-      child.stdin.write(line);
+      if (child.stdin && typeof child.stdin.on === "function") child.stdin.on("error", () => {});
+      if (typeof child.on === "function") {
+        child.on("error", (err) => {
+          childError = scrubUrlsAndPaths(String((err && err.message) || err || "spawn failed")).trim().slice(0, 200);
+          handleHostExit(-1);
+        });
+      }
+      let scrubbed = false;
+      const scrubLine = () => {
+        if (!scrubbed) {
+          scrubbed = true;
+          line.fill(0);
+        }
+      };
+      try {
+        // Zero-fill only after async uv_write completes (A-H2); never mutate the Buffer while in flight.
+        child.stdin.write(line, scrubLine);
+        handedOff = true;
+      } catch (e) {
+        if (host && host.child === child) host = null;
+        try {
+          if (typeof child.kill === "function") child.kill();
+        } catch {
+          /* ignore */
+        }
+        throw e;
+      }
     } finally {
-      line.fill(0);
+      if (!handedOff) line.fill(0);
     }
     let buf = "";
-    // why this child stopped: its last reported error, else the last line it wrote to stderr (kept for the panel, never logged)
-    let childError = null;
-    let errTail = "";
     child.stdout.on("data", (c) => {
       buf += c.toString("utf8");
       if (buf.length > 1 << 20) buf = "";
@@ -779,36 +927,7 @@ function createMakerControl(depsIn) {
         errTail = (errTail + c.toString("utf8")).slice(-4096);
       });
     }
-    const exitReason = () => childError || lastStderrLine(errTail);
-    child.on("exit", (code) => {
-      if (host && host.child === child) host = null;
-      const waiters = hostExitWaiters;
-      hostExitWaiters = [];
-      for (const w of waiters) w();
-      stopProducer();
-      // SIGKILL-safe restart: the state file and the ledger are on disk, and the new host is recovery-first (executor.start).
-      // Active swaps keep their claim/refund deadlines only if the engine runs, so an unexpected exit while armed restarts it.
-      const wanted = (armedHash !== null && configStillArmed()) || recoveryOnly;
-      if (!intentionalStop && wanted && restarts < MAX_RESTARTS) {
-        restarts += 1;
-        const why = exitReason();
-        setLastError(`the liquidity engine stopped unexpectedly${why ? ` (${why})` : ""}; it restarted recovery-first`);
-        const t = (deps.setTimeout || setTimeout)(() => {
-          if (!host && !intentionalStop && ((armedHash !== null && configStillArmed()) || recoveryOnly)) {
-            startHost();
-            if (!producer && !recoveryOnly) startProducer();
-          }
-        }, RESTART_DELAY_MS);
-        if (t && typeof t.unref === "function") t.unref();
-      } else if (!intentionalStop && code !== 0) {
-        const why = exitReason();
-        const suffix = why ? ` (${why})` : "";
-        if (armedHash !== null) disarm(`the liquidity engine kept stopping${suffix}; check the settings and go live again`);
-        else setLastError(`the liquidity engine stopped${suffix}; open Provide Liquidity to start it again`);
-        recoveryOnly = false;
-      }
-      onChange(atStake());
-    });
+    child.on("exit", (code) => handleHostExit(code));
   }
 
   function onHostMessage(msg) {
@@ -830,23 +949,30 @@ function createMakerControl(depsIn) {
       errorSinceLastStatus = false;
       lastHostStatus = msg.status;
       if (hadPrevStatus && typeof deps.alert === "function") {
-        let newTaken = false;
+        let newTakenId = null;
         for (const id of nextActiveIds) {
           if (!prevActiveIds.has(id)) {
-            newTaken = true;
+            newTakenId = id;
             break;
           }
         }
-        if (newTaken) {
+        if (newTakenId !== null) {
           try {
-            deps.alert("maker_offer_taken");
+            deps.alert("maker_offer_taken", { swap_id: newTakenId });
           } catch {
             /* ignore */
           }
         }
         if (prevActiveCount > nextActiveCount && msg.status.halted !== true && !newError) {
+          let doneSwapId = null;
+          for (const id of prevActiveIds) {
+            if (!nextActiveIds.has(id)) {
+              doneSwapId = id;
+              break;
+            }
+          }
           try {
-            deps.alert("maker_swap_done");
+            deps.alert("maker_swap_done", doneSwapId ? { swap_id: doneSwapId } : undefined);
           } catch {
             /* ignore */
           }
@@ -912,6 +1038,11 @@ function createMakerControl(depsIn) {
           }
         }
       }
+      // Healthy uptime window resets the crash-loop counter so isolated exits over days/weeks never permanently disarm the maker.
+      if (host && msg.status.halted !== true && now() - host.startedAt >= RESTART_WINDOW_MS) {
+        restartTimestamps = [];
+        restarts = 0;
+      }
       const none = Array.isArray(msg.status.activeSwaps) && msg.status.activeSwaps.length === 0;
       if (drainStartedAt !== null && none) {
         drainStartedAt = null;
@@ -922,6 +1053,9 @@ function createMakerControl(depsIn) {
         pauses.delete(PAUSE.relaunch);
         stopChildren();
       }
+      const sWaiters = statusWaiters;
+      statusWaiters = [];
+      for (const w of sWaiters) w(true);
       onChange(atStake());
     } else if (msg.type === "alert") {
       const a = msg.alert && typeof msg.alert === "object" ? msg.alert : msg;
@@ -1032,6 +1166,8 @@ function createMakerControl(depsIn) {
   }
 
   function startProducer() {
+    if (producer) return;
+    clearProducerRestartTimer();
     const args = [
       "maker", "run", "--config", paths.config, "--state", paths.rustState, "--quotes-out", paths.quotesFile,
       "--write", "--live", "--i-understand-live-maker", "--interval-secs", "30",
@@ -1040,22 +1176,54 @@ function createMakerControl(depsIn) {
     const child = deps.spawn(swapCli(), args, { env: minimalEnv(platform, {}), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     producer = { child };
     let errTail = "";
-    child.on("exit", () => {
+    let spawnErr = null;
+    let producerExited = false;
+    const handleProducerExit = () => {
+      if (producerExited) return;
+      producerExited = true;
       if (!producer || producer.child !== child) return; // stopped on purpose (stopProducer cleared it first)
       producer = null;
       // `maker run` ends itself after its own run of consecutive errors (a lagging node, an unreachable price feed). Its snapshot then
       // grows stale and the engine withdraws every offer and waits; start it again, slower each time, while the engine still runs
       // (Sepolia soak: nothing restarted it, so the offers never came back).
       producerRestarts += 1;
-      const why = lastStderrLine(errTail);
+      const why = spawnErr || lastStderrLine(errTail);
       if (why) producerLastExit = why;
       const delay = Math.min(PRODUCER_RESTART_MAX_MS, PRODUCER_RESTART_BASE_MS * 2 ** Math.min(producerRestarts - 1, 6));
+      clearProducerRestartTimer();
+      const myGen = producerGen;
+      let cancelled = false;
       const t = (deps.setTimeout || setTimeout)(() => {
-        if (!producer && host && !recoveryOnly && armedHash !== null && configStillArmed()) startProducer();
+        if (cancelled || myGen !== producerGen) return;
+        producerRestartCancel = null;
+        if (!producer && host && !recoveryOnly && armedHash !== null && configStillArmed()) {
+          try {
+            startProducer();
+          } catch (e) {
+            producerLastExit = scrubUrlsAndPaths(String((e && e.message) || e || "spawn failed")).trim().slice(0, 200);
+            onChange(atStake());
+          }
+        }
       }, delay);
       if (t && typeof t.unref === "function") t.unref();
+      producerRestartCancel = () => {
+        cancelled = true;
+        try {
+          (deps.clearTimeout || clearTimeout)(t);
+        } catch {
+          /* custom timer without clearTimeout */
+        }
+      };
       onChange(atStake());
-    });
+    };
+    if (child.stdin && typeof child.stdin.on === "function") child.stdin.on("error", () => {});
+    if (typeof child.on === "function") {
+      child.on("error", (err) => {
+        spawnErr = scrubUrlsAndPaths(String((err && err.message) || err || "spawn failed")).trim().slice(0, 200);
+        handleProducerExit();
+      });
+      child.on("exit", handleProducerExit);
+    }
     if (child.stdout) child.stdout.on("data", () => {});
     if (child.stderr)
       child.stderr.on("data", (d) => {
@@ -1064,6 +1232,7 @@ function createMakerControl(depsIn) {
   }
 
   function stopProducer() {
+    clearProducerRestartTimer();
     if (!producer) return;
     const c = producer.child;
     producer = null;
@@ -1110,6 +1279,7 @@ function createMakerControl(depsIn) {
 
   function stopChildren() {
     intentionalStop = true;
+    clearHostRestartTimer();
     seenNeedsYou.clear();
     if (lastErrorSticky) setLastError(null);
     stopProducer();
@@ -1136,6 +1306,7 @@ function createMakerControl(depsIn) {
   function nodesChanged() {
     invalidateBalanceCache();
     retiredBalanceCache.clear();
+    retiredSyncCache.clear();
     const run = serial.then(async () => {
       if (!host || runningNodesKey === null || nodesKey() === runningNodesKey) return false;
       const wasRecoveryOnly = recoveryOnly;
@@ -1144,8 +1315,9 @@ function createMakerControl(depsIn) {
       recoveryOnly = wasRecoveryOnly;
       setLastError(null);
       restarts = 0;
+      restartTimestamps = [];
       producerRestarts = 0;
-      startHost();
+      if (!host) startHost();
       if (!producer && !recoveryOnly) startProducer();
       onChange(atStake());
       return true;
@@ -1223,6 +1395,7 @@ function createMakerControl(depsIn) {
       drainStartedAt = null;
       setLastError(null);
       restarts = 0;
+      restartTimestamps = [];
       producerRestarts = 0;
       producerLastExit = null;
       if (!host) startHost();
@@ -1267,6 +1440,7 @@ function createMakerControl(depsIn) {
     }
     recoveryOnly = true;
     restarts = 0;
+    restartTimestamps = [];
     pauses.add(PAUSE.relaunch);
     try {
       startHost();
@@ -1285,7 +1459,9 @@ function createMakerControl(depsIn) {
       if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
       if (!(await confirm("Clear the halt and let the engine quote again?", hash, "Only do this once you know why it halted."))) return { ok: false, cancelled: true };
       if (hash !== liveHash()) throw new MakerControlError("the confirmed settings changed while the dialog was open: nothing was changed", 409);
-      const wasRecoveryOnly = recoveryOnly && host !== null;
+      const hadPendingRestart = typeof hostRestartCancel === "function";
+      const wasRecoveryOnly = recoveryOnly && (host !== null || hadPendingRestart);
+      clearHostRestartTimer();
       if (host) await stopChildren();
       const r = await deps.run(deps.execPath, [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--clear-halt", "--json"], {
         env: { ELECTRON_RUN_AS_NODE: "1" },
@@ -1299,11 +1475,12 @@ function createMakerControl(depsIn) {
       }
       if (armedHash !== null && configStillArmed()) {
         restarts = 0;
-        startHost(); // recovery-first; quoting resumes once it has ticked clean
+        restartTimestamps = [];
+        if (!host) startHost(); // recovery-first; quoting resumes once it has ticked clean
         if (!producer) startProducer();
       } else if (wasRecoveryOnly) {
         recoveryOnly = true;
-        startHost();
+        if (!host) startHost();
       }
       onChange(atStake());
       if (!ok) {
@@ -1320,9 +1497,11 @@ function createMakerControl(depsIn) {
       if (typeof hash !== "string" || hash !== liveHash()) throw new MakerControlError("these are not the confirmed settings", 409);
       if (!(await confirm("Mark this parked swap as handled?", hash, "Only after the cold recovery address has swept its NOID back."))) return { ok: false, cancelled: true };
       if (hash !== liveHash()) throw new MakerControlError("the confirmed settings changed while the dialog was open: nothing was changed", 409);
-      const wasRunning = host !== null;
+      const hadPendingRestart = typeof hostRestartCancel === "function";
+      const wasRunning = host !== null || hadPendingRestart;
       const wasRecoveryOnly = recoveryOnly;
-      if (wasRunning) await stopChildren();
+      clearHostRestartTimer();
+      if (host) await stopChildren();
       const r = await deps.run(
         deps.execPath,
         [nodePath.join(nodePath.dirname(deps.hostScript), "maker-executor-cli.js"), "--state-dir", paths.state, "--ack-attention", swapId, "--json"],
@@ -1336,11 +1515,11 @@ function createMakerControl(depsIn) {
         }
       }
       if (wasRunning && armedHash !== null && configStillArmed()) {
-        startHost();
+        if (!host) startHost();
         if (!producer) startProducer();
       } else if (wasRunning && wasRecoveryOnly) {
         recoveryOnly = true;
-        startHost();
+        if (!host) startHost();
       }
       onChange(atStake());
       return { ok };
@@ -1481,6 +1660,7 @@ function createMakerControl(depsIn) {
       retiredBalanceCache.clear();
       retiredMetaCache.clear();
       retiredMatchCache.clear();
+      retiredSyncCache.clear();
       onChange(atStake());
       return { ok: true, retired: `${base}.json` };
     });
@@ -1632,16 +1812,53 @@ function createMakerControl(depsIn) {
     return status();
   }
 
-  function drain() {
+  async function drain() {
+    const hadDrain = pauses.has(PAUSE.drain);
+    if (host) {
+      if (drainStartedAt === null) drainStartedAt = now();
+      let settled = false;
+      let waitResolve = null;
+      const freshStatusP = new Promise((resolve) => {
+        waitResolve = (got) => {
+          if (settled) return;
+          settled = true;
+          resolve(got);
+        };
+      });
+      const wrappedWaiter = (got) => waitResolve(got);
+      statusWaiters.push(wrappedWaiter);
+      const timer = setTimeout(() => {
+        const idx = statusWaiters.indexOf(wrappedWaiter);
+        if (idx >= 0) statusWaiters.splice(idx, 1);
+        waitResolve(false);
+      }, DRAIN_STATUS_TIMEOUT_MS);
+      if (timer && typeof timer.unref === "function") timer.unref();
+      setPause(PAUSE.drain, true);
+      let sent = true;
+      if (hadDrain) sent = sendHost({ op: "status" });
+      else if (!host || !host.child || !host.child.stdin || host.child.stdin.destroyed) sent = false;
+      if (!sent) {
+        const idx = statusWaiters.indexOf(wrappedWaiter);
+        if (idx >= 0) statusWaiters.splice(idx, 1);
+        waitResolve(false);
+      }
+      await freshStatusP;
+      clearTimeout(timer);
+      const active = activeSwaps();
+      const eta = drainStartedAt === null ? 0 : Math.max(1, active.length) * DEFAULT_AVG_SWAP_S;
+      return { ...status(), drainEtaSeconds: eta };
+    }
     setPause(PAUSE.drain, true);
     drainStartedAt = now();
-    const active = activeSwaps();
-    if (active.length === 0) {
+    const onDisk = activeSwapsOnDisk();
+    if (onDisk === 0) {
       drainStartedAt = null;
       disarm(null);
-      stopChildren();
+      await stopChildren();
+      return { ...status(), drainEtaSeconds: 0 };
     }
-    return { ...status(), drainEtaSeconds: active.length === 0 ? 0 : active.length * DEFAULT_AVG_SWAP_S };
+    const count = Number.isSafeInteger(onDisk) && onDisk > 0 ? onDisk : Math.max(1, activeSwaps().length);
+    return { ...status(), drainEtaSeconds: count * DEFAULT_AVG_SWAP_S };
   }
 
   /** Whether the program has an Ethereum-type node for this network (Settings: eth.<profile>). */
@@ -2034,7 +2251,10 @@ function createMakerControl(depsIn) {
       if (!m || typeof m !== "object") continue;
       if (m.kind === "noid-key") {
         if (m.filename !== "wallet.key") continue;
-        const idx = Number.isSafeInteger(m.index) && m.index >= 0 && m.index <= 64 ? m.index : null;
+        if (m.index !== null && m.index !== undefined) {
+          if (!Number.isSafeInteger(m.index) || m.index < 0 || m.index > MAX_WALLET_KEY_INDEX) continue;
+        }
+        const idx = Number.isSafeInteger(m.index) ? m.index : null;
         valid.push({ kind: "noid-key", filename: "wallet.key", index: idx });
       } else if (m.kind === "wallet-file") {
         if (typeof m.filename !== "string" || !SAFE_WALLET_BASENAME_RE.test(m.filename) || m.filename.includes("..")) continue;
@@ -2049,6 +2269,76 @@ function createMakerControl(depsIn) {
     };
   }
 
+  /** Runs `swap-cli mm-vault sync` against a validated retired vault path. Never leaks paths or RPC URLs. */
+  async function runRetiredVaultSync(resolved, filename, { strict = true } = {}) {
+    let noid = null;
+    try {
+      noid = withSettings(() => deps.noid());
+    } catch {
+      noid = null;
+    }
+    if (!noid || !noid.primary || !noid.secondary) {
+      if (strict) throw new MakerControlError("two Parano1d nodes are needed to sync a vault", 503);
+      return { ok: false, report: null };
+    }
+    const primaryNoid = String(noid.primary).trim();
+    const secondaryNoid = String(noid.secondary).trim();
+    const args = [
+      "mm-vault", "sync",
+      "--vault", resolved,
+      "--noid-rpc", primaryNoid,
+      "--noid-rpc-2", secondaryNoid,
+      "--require-dual-node",
+      "--lock-timeout-secs", "30",
+      "--json",
+    ];
+    if ([primaryNoid, secondaryNoid].some((u) => /^https:/i.test(u))) args.push("--transport", "curl");
+    let r;
+    try {
+      r = await deps.run(swapCli(), args, { timeoutMs: 60_000 });
+    } catch (e) {
+      if (strict) {
+        const msg = scrubUrlsAndPaths(String((e && e.message) || e || "sync failed")).trim().slice(0, 200);
+        throw new MakerControlError(`retired vault sync failed: ${msg}`, 502);
+      }
+      return { ok: false, report: null };
+    }
+    if (retiredSyncCache.size >= 256) {
+      const oldestKey = retiredSyncCache.keys().next().value;
+      if (oldestKey !== undefined) retiredSyncCache.delete(oldestKey);
+    }
+    retiredSyncCache.set(filename, now());
+    retiredBalanceCache.clear();
+    retiredMetaCache.delete(filename);
+    retiredMatchCache.clear();
+    if (!r || r.code !== 0) {
+      if (strict) {
+        const rawMsg = firstLine(r && r.stderr) || firstLine(r && r.stdout) || "swap-cli refused";
+        const msg = rawMsg
+          .split(resolved).join("<vault>")
+          .split(nodePath.basename(resolved)).join("<vault>")
+          .replace(/(?:\/[A-Za-z0-9._-]+){2,}|[A-Za-z]:\\[^\s"']+/g, "<path>");
+        throw new MakerControlError(`retired vault sync failed: ${msg}`, 502);
+      }
+      return { ok: false, report: null };
+    }
+    let report = null;
+    try {
+      report = JSON.parse(String(r.stdout || "").trim());
+    } catch {
+      report = null;
+    }
+    return {
+      ok: true,
+      report,
+      closed: report ? report.closed === true : false,
+      hasPendingTx: report ? report.busy_pending_tx === true || Boolean(report.pending_txid) : false,
+      clearedPendingTxid: report && typeof report.cleared_pending_txid === "string" ? report.cleared_pending_txid : null,
+      confirmedTxid: report && typeof report.confirmed_txid === "string" ? report.confirmed_txid : null,
+      reconciledAction: report && typeof report.reconciled_action === "string" ? scrubUrlsAndPaths(report.reconciled_action).slice(0, 80) : null,
+    };
+  }
+
   /** Lists retired vaults under <data>/maker/vault/retired with cached live on-chain balance enrichment. Never returns paths or RPC URLs. */
   async function retiredVaults() {
     let dirSt;
@@ -2059,12 +2349,29 @@ function createMakerControl(depsIn) {
     }
     if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return { vaults: [] };
 
-    let entries;
+    let allEntries;
     try {
-      entries = fs.readdirSync(paths.vaultRetired).slice(0, MAX_RETIRED_ENTRIES);
+      allEntries = fs.readdirSync(paths.vaultRetired);
     } catch {
       return { vaults: [] };
     }
+
+    // Filter to actual retired vault files and sort newest-first deterministically BEFORE slicing at MAX_RETIRED_ENTRIES (A-M3 / M-5).
+    const vaultFiles = allEntries.filter(
+      (filename) => RETIRED_FILENAME_RE.test(filename) && !filename.includes("..") && !isExcludedRetiredJson(filename),
+    );
+    const retiredTs = (name) => {
+      const m = /-(\d{10,16})\.json$/.exec(name);
+      return m ? Number(m[1]) : 0;
+    };
+    vaultFiles.sort((a, b) => {
+      const tb = retiredTs(b);
+      const ta = retiredTs(a);
+      if (tb !== ta) return tb - ta;
+      return b.localeCompare(a);
+    });
+    const truncated = vaultFiles.length > MAX_RETIRED_ENTRIES;
+    const entries = vaultFiles.slice(0, MAX_RETIRED_ENTRIES);
 
     let tip = null;
     try {
@@ -2075,32 +2382,30 @@ function createMakerControl(depsIn) {
     const known = Number.isSafeInteger(tip);
 
     let noidPrimary = null;
+    let noidSecondary = null;
     try {
       withSettings(() => {
         const n = typeof deps.noid === "function" ? deps.noid() : null;
         if (n && typeof n.primary === "string" && n.primary.trim()) noidPrimary = n.primary.trim();
+        if (n && typeof n.secondary === "string" && n.secondary.trim()) noidSecondary = n.secondary.trim();
       });
     } catch {
       noidPrimary = null;
+      noidSecondary = null;
     }
 
     const baseDir = nodePath.resolve(paths.vaultRetired);
-    const parsed = [];
-    for (const filename of entries) {
-      if (!RETIRED_FILENAME_RE.test(filename) || filename.includes("..") || isExcludedRetiredJson(filename)) continue;
-      const full = nodePath.resolve(baseDir, filename);
-      const rel = nodePath.relative(baseDir, full);
-      if (!rel || rel.startsWith("..") || nodePath.isAbsolute(rel) || rel.includes(nodePath.sep) || rel.includes("/") || rel.includes("\\")) continue;
+    const readVaultEntry = (filename, full) => {
       let st;
       try {
         st = fs.lstatSync(full);
       } catch {
         retiredMetaCache.delete(filename);
-        continue;
+        return null;
       }
       if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_VAULT_FILE_BYTES) {
         retiredMetaCache.delete(filename);
-        continue;
+        return null;
       }
       let v;
       const cachedMeta = retiredMetaCache.get(filename);
@@ -2122,8 +2427,7 @@ function createMakerControl(depsIn) {
         }
         retiredMetaCache.set(filename, { size: st.size, mtimeMs: st.mtimeMs, parsed: v });
       }
-      if (!v) continue;
-
+      if (!v) return null;
       const recoverAt = v.params.recover_at;
       const startHeight = Number.isSafeInteger(v.params.start_height) ? v.params.start_height : null;
       const periodBlocks = Number.isSafeInteger(v.params.period_blocks) ? v.params.period_blocks : null;
@@ -2138,8 +2442,7 @@ function createMakerControl(depsIn) {
             ? v.initial_opening_hex
             : null;
       const currentSlot = Number.isSafeInteger(v.current_slot) && v.current_slot >= 0 ? v.current_slot : null;
-
-      parsed.push({
+      return {
         full,
         size: st.size,
         mtimeMs: st.mtimeMs,
@@ -2164,7 +2467,40 @@ function createMakerControl(depsIn) {
           hasMatchedLocalWallet: false,
           matchedWalletKind: null,
         },
-      });
+      };
+    };
+
+    const parsed = [];
+    for (const filename of entries) {
+      const full = nodePath.resolve(baseDir, filename);
+      const rel = nodePath.relative(baseDir, full);
+      if (!rel || rel.startsWith("..") || nodePath.isAbsolute(rel) || rel.includes(nodePath.sep) || rel.includes("/") || rel.includes("\\")) continue;
+      const entry = readVaultEntry(filename, full);
+      if (entry) parsed.push(entry);
+    }
+
+    // A-H1: Auto-sync retired vaults with pending_tx && !closed (rate-limited to RETIRED_SYNC_CACHE_TTL_MS per file)
+    // so finalized recoveries mark closed=true and expired recovery txs clear pending_tx cleanly.
+    const cliBin = deps.tools && Array.isArray(deps.tools.swapCli) ? deps.tools.swapCli[0] : null;
+    if (cliBin && typeof deps.run === "function" && noidPrimary && noidSecondary) {
+      const tNow = now();
+      for (let i = 0; i < parsed.length; i += 1) {
+        const p = parsed[i];
+        if (!p.item.hasPendingTx || p.item.closed) continue;
+        const lastSync = retiredSyncCache.get(p.item.filename);
+        if (lastSync !== undefined && tNow - lastSync >= 0 && tNow - lastSync < RETIRED_SYNC_CACHE_TTL_MS) continue;
+        if (retiredSyncInFlight.has(p.item.filename)) continue;
+        retiredSyncInFlight.add(p.item.filename);
+        try {
+          const syncRes = await runRetiredVaultSync(p.full, p.item.filename, { strict: false });
+          if (syncRes.ok) {
+            const refreshed = readVaultEntry(p.item.filename, p.full);
+            if (refreshed) parsed[i] = refreshed;
+          }
+        } finally {
+          retiredSyncInFlight.delete(p.item.filename);
+        }
+      }
     }
 
     if (parsed.length > 0 && noidPrimary && rpcPost) {
@@ -2179,7 +2515,6 @@ function createMakerControl(depsIn) {
     }
 
     const noidInfo = resolveNoidDataDir();
-    const cliBin = deps.tools && Array.isArray(deps.tools.swapCli) ? deps.tools.swapCli[0] : null;
     if (noidInfo && cliBin && typeof deps.run === "function") {
       let keyMtimeMs = "";
       try {
@@ -2224,7 +2559,7 @@ function createMakerControl(depsIn) {
       if (b.recoverAt !== a.recoverAt) return b.recoverAt - a.recoverAt;
       return b.filename.localeCompare(a.filename);
     });
-    return { vaults };
+    return truncated ? { vaults, truncated: true, totalVaults: vaultFiles.length } : { vaults };
   }
 
   /** Strictly resolves a retired vault filename inside paths.vaultRetired, rejecting traversal and symlinks. */
@@ -2267,6 +2602,101 @@ function createMakerControl(depsIn) {
     }
     await Promise.resolve(deps.revealFile(resolved));
     return { ok: true };
+  }
+
+  /** Runs `mm-vault sync --vault <retired>` on demand to reconcile pending recovery transactions (A-H1). */
+  async function syncRetiredVault(filename) {
+    const resolved = resolveRetiredVaultPath(filename);
+    return serialized(async () => {
+      const freshResolved = resolveRetiredVaultPath(filename);
+      const res = await runRetiredVaultSync(freshResolved || resolved, filename, { strict: true });
+      return {
+        ok: true,
+        closed: res.closed,
+        hasPendingTx: res.hasPendingTx,
+        clearedPendingTxid: res.clearedPendingTxid,
+        reconciledAction: res.reconciledAction,
+      };
+    });
+  }
+
+  /**
+   * Non-destructively archives a closed or confirmed 0-NOID retired vault (and its sidecars) into `<vaultRetired>/archived/`
+   * so swept vaults no longer clutter the recovery list while preserving forensics on disk.
+   */
+  async function archiveRetiredVault(filename) {
+    resolveRetiredVaultPath(filename);
+    return serialized(async () => {
+      const resolved = resolveRetiredVaultPath(filename);
+      const v = readPlainJsonFileBounded(fs, resolved, MAX_VAULT_FILE_BYTES);
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        throw new MakerControlError("retired vault file cannot be read", 500);
+      }
+      if (v.pending_tx) {
+        throw new MakerControlError("cannot archive a retired vault while a recovery transaction is pending; sync status first", 409);
+      }
+      if (v.closed !== true) {
+        let noidPrimary = null;
+        try {
+          withSettings(() => {
+            const n = typeof deps.noid === "function" ? deps.noid() : null;
+            if (n && typeof n.primary === "string" && n.primary.trim()) noidPrimary = n.primary.trim();
+          });
+        } catch {
+          noidPrimary = null;
+        }
+        const openingHex =
+          typeof v.current_opening_hex === "string" && v.current_opening_hex
+            ? v.current_opening_hex
+            : typeof v.initial_opening_hex === "string" && v.initial_opening_hex
+              ? v.initial_opening_hex
+              : null;
+        const currentSlot = Number.isSafeInteger(v.current_slot) && v.current_slot >= 0 ? v.current_slot : null;
+        if (!rpcPost || !noidPrimary || !openingHex) {
+          throw new MakerControlError("cannot verify zero balance for an unclosed vault right now", 409);
+        }
+        const liveMicro = await queryVaultBalanceMicro(rpcPost, noidPrimary, openingHex, currentSlot);
+        if (liveMicro !== "0") {
+          throw new MakerControlError("cannot archive a retired vault with a non-zero or unverified balance", 409);
+        }
+      }
+      const baseDir = nodePath.resolve(paths.vaultRetired);
+      const archiveDir = nodePath.join(baseDir, "archived");
+      if (fs.existsSync(archiveDir) || isLink(archiveDir)) {
+        const aSt = fs.lstatSync(archiveDir);
+        if (!aSt || aSt.isSymbolicLink() || !aSt.isDirectory()) {
+          throw new MakerControlError("retired archive folder is not a regular directory", 409);
+        }
+      } else if (typeof deps.makeDirs === "function") {
+        deps.makeDirs(archiveDir);
+      } else {
+        fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+        if (platform !== "win32") fs.chmodSync(archiveDir, 0o700);
+      }
+      const stem = filename.slice(0, -5);
+      const sidecarExact = new Set([filename, `${stem}.maker-state.json`, `${stem}.maker-config.json`, `${stem}.maker-ui.json`]);
+      const toMove = fs.readdirSync(baseDir).filter((f) => sidecarExact.has(f) || f.startsWith(`${filename}.`)).sort();
+      const verified = toMove.map((f) => {
+        const from = nodePath.resolve(baseDir, f);
+        const rel = nodePath.relative(baseDir, from);
+        if (!rel || rel.startsWith("..") || nodePath.isAbsolute(rel) || rel.includes(nodePath.sep) || rel.includes("/") || rel.includes("\\")) {
+          throw new MakerControlError("invalid companion file beside retired vault", 409);
+        }
+        const st = fs.lstatSync(from);
+        if (!st || st.isSymbolicLink() || !st.isFile()) {
+          throw new MakerControlError("companion entry beside retired vault is not a regular file", 409);
+        }
+        return { f, from };
+      });
+      for (const { f, from } of verified) {
+        fs.renameSync(from, nodePath.join(archiveDir, f));
+      }
+      retiredBalanceCache.clear();
+      retiredMetaCache.delete(filename);
+      retiredMatchCache.clear();
+      retiredSyncCache.delete(filename);
+      return { ok: true, archived: filename };
+    });
   }
 
   /** Recovers NOID from an unlocked retired vault using auto-matched local Parano1d credentials, native file picker, or isolated 64-hex secret prompt. */
@@ -2327,6 +2757,38 @@ function createMakerControl(depsIn) {
         retiredMatchCache.clear();
         if (!r || r.code !== 0) {
           const rawMsg = firstLine(r && r.stderr) || firstLine(r && r.stdout) || "swap-cli refused";
+          if (mode === "retry-pending" && /mm-vault\s+sync|validity window expired|already observed on chain/i.test(rawMsg)) {
+            const syncRes = await runRetiredVaultSync(resolved, filename, { strict: false });
+            if (syncRes.ok) {
+              if (syncRes.closed) {
+                return {
+                  ok: true,
+                  synced: true,
+                  closed: true,
+                  pendingCleared: true,
+                  txid: syncRes.confirmedTxid || null,
+                  sweptNoid: null,
+                  recoveryRecipient: null,
+                };
+              }
+              if (!syncRes.hasPendingTx) {
+                return {
+                  ok: true,
+                  synced: true,
+                  closed: false,
+                  pendingCleared: true,
+                  clearedPendingTxid: syncRes.clearedPendingTxid,
+                  txid: null,
+                  sweptNoid: null,
+                  recoveryRecipient: null,
+                };
+              }
+              throw new MakerControlError(
+                "recovery transaction is still awaiting 18-block finality on chain; wait a few minutes and sync again",
+                409,
+              );
+            }
+          }
           let msg = rawMsg.split(resolved).join("<vault>");
           if (usedPath) {
             msg = msg.split(usedPath).join("<wallet>").split(nodePath.basename(usedPath)).join("<wallet>");
@@ -2396,7 +2858,9 @@ function createMakerControl(depsIn) {
         const confirmed = await Promise.resolve(deps.askColdKeyConfirm());
         if (confirmed !== true) return { ok: false, cancelled: true };
         const credArgs = ["--recovery-key-file", keyPath];
-        if (Number.isSafeInteger(index) && index >= 0) credArgs.push("--recovery-index", String(index));
+        if (Number.isSafeInteger(index) && index >= 0 && index <= MAX_WALLET_KEY_INDEX) {
+          credArgs.push("--recovery-index", String(index));
+        }
         return await runRecoverCmd(credArgs, { usedPath: keyPath });
       };
 
@@ -2447,6 +2911,8 @@ function createMakerControl(depsIn) {
     addresses,
     retiredVaults,
     revealRetiredVault,
+    syncRetiredVault,
+    archiveRetiredVault,
     recoverRetiredVault,
     fundVault,
     renewVault,

@@ -68,6 +68,21 @@ function makeSwap(overrides = {}) {
         : DEVNET_USDC_MINT_B58;
   const phase = overrides.phase || "created";
   const terminal = new Set(["settled", "refunded", "aborted", "lost"]).has(phase);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const defaultVerdict =
+    overrides.lastVerdict !== undefined
+      ? overrides.lastVerdict
+      : role === "bob" && phase === "noid_funded" && overrides.noidFundedFinal === true
+        ? {
+            action: "lock_sol",
+            reason: null,
+            blockers: [],
+            noidTip: 1050,
+            solTime: nowSec,
+            checkedAt: nowSec,
+            fresh: true,
+          }
+        : null;
   return {
     id: overrides.id || "swap-001",
     role,
@@ -88,8 +103,11 @@ function makeSwap(overrides = {}) {
     amountMicronoid: "50000000", // 50 NOID
     solAmountUnits: asset === "sol" ? "500000000" : "100000000", // 0.5 SOL or 100 USDC
     hashlock: "11".repeat(32),
-    contractRoot: "22".repeat(32),
+    contractRoot: "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg",
+    lockByHeight: 1100,
+    deadlineHeight: 1500,
     noidFundedFinal: false,
+    lastVerdict: defaultVerdict,
     clientRSelftestPassed: false,
     hasRevealedSecret: false,
     hasSolKey: true,
@@ -458,7 +476,8 @@ test("04. Full Bob USDC walkthrough: selftest -> waiting_deposit -> lock -> secr
       runTick: async () => {
         events.push("tick");
         tickHook();
-        return { ok: true, swap };
+        const kind = swap.phase === "noid_funded" && swap.noidFundedFinal ? "lock_sol" : "wait";
+        return { ok: true, swap, tick: { action: { kind }, noid_tip: 1050 } };
       },
       runSelftest: async () => {
         events.push("selftest");
@@ -500,7 +519,21 @@ test("04. Full Bob USDC walkthrough: selftest -> waiting_deposit -> lock -> secr
     // Tick 2: Alice funds NOID (final) -> counterparty_funded notify + deposit not ready => waiting_deposit
     nowMs += 10_000;
     tickHook = () => {
-      swap = { ...swap, phase: "noid_funded", noidFundedFinal: true };
+      const checkedAt = Math.floor(nowMs / 1000);
+      swap = {
+        ...swap,
+        phase: "noid_funded",
+        noidFundedFinal: true,
+        lastVerdict: {
+          action: "lock_sol",
+          reason: null,
+          blockers: [],
+          noidTip: 1050,
+          solTime: checkedAt,
+          checkedAt,
+          fresh: true,
+        },
+      };
     };
     r = await ap.stepAll();
     assert.equal(r[0].action, "waiting_deposit");
@@ -923,6 +956,7 @@ function writeDiskSwapFile(solDir, id, overrides = {}) {
   const asset = overrides.asset || "sol";
   const profile = overrides.profile || "sol-devnet";
   const mint = asset === "sol" ? NATIVE_SOL_MINT_B58 : DEVNET_USDC_MINT_B58;
+  const nowSec = Math.floor(Date.now() / 1000);
   const raw = {
     version: 1,
     chain: "solana",
@@ -930,11 +964,22 @@ function writeDiskSwapFile(solDir, id, overrides = {}) {
     phase: overrides.phase || "noid_funded",
     created_at: 1796550000,
     noid_funded_final: overrides.noid_funded_final !== undefined ? overrides.noid_funded_final : true,
+    last_verdict:
+      overrides.last_verdict !== undefined
+        ? overrides.last_verdict
+        : {
+            action: "lock_sol",
+            reason: null,
+            blockers: [],
+            noid_tip: 1050,
+            sol_time: nowSec,
+            checked_at: nowSec,
+          },
     client_r_selftest: overrides.client_r_selftest !== undefined ? overrides.client_r_selftest : { passed_at: 1796550010 },
     public: {
       contract_version: 1,
-      contract_root: "22".repeat(32),
-      claim_authority: "33".repeat(32),
+      contract_root: "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg",
+      claim_authority: "o1qjnr505ua8gg63enxsjq9a4rsvlfg3nkx7zy5pfsdudy9ktuajlq786367",
       hashlock: "11".repeat(32),
       alice_noid: "o1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq234567",
       bob_noid: "o1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq765432",
@@ -1934,6 +1979,253 @@ test("17. [HIGH-2] Recover closedBy txid from .sol.json.wallet-recover.json afte
     fs.writeFileSync(symRecover, JSON.stringify({ version: 1, kind: "fund", txid: REC_TXID }), { mode: 0o600 });
     await apC.stepSwap("alice-h2-c");
     assert.deepEqual(tickClosedC, [null, null, null], "non-recover SendKind in .wallet-recover.json MUST be rejected");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("18. [P0-1] Autopilot fails closed on Bob-unsafe verdict, thrown tick, and stale/missing verdict (NEVER locks)", async () => {
+  const env = makeEnv();
+  try {
+    let nowMs = 1_800_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    let actionCalls = 0;
+
+    // 18a. Engine tick says "wait" (Bob unsafe: 30-day seller timelock) even though noidFundedFinal=true
+    const unsafeSwap = makeSwap({
+      id: "bob-unsafe-ap",
+      role: "bob",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      clientRSelftestPassed: true,
+      lastVerdict: {
+        action: "wait",
+        reason: "(I1) Bob unsafe: D - H_now = 127 blocks, needs >= 129640",
+        blockers: ["(I1) Bob unsafe: D - H_now = 127 blocks, needs >= 129640"],
+        noidTip: 1050,
+        solTime: nowSec,
+        checkedAt: nowSec,
+        fresh: true,
+      },
+    });
+    const apUnsafe = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      tickCooldownMs: 0,
+      now: () => nowMs,
+      readSwap: () => unsafeSwap,
+      getRpcConfig: () => defaultRpcCfg(),
+      runTick: async () => ({
+        ok: true,
+        swap: unsafeSwap,
+        tick: {
+          action: { kind: "wait", reason: "(I1) Bob unsafe: D - H_now = 127 blocks, needs >= 129640" },
+          blockers: ["(I1) Bob unsafe: D - H_now = 127 blocks, needs >= 129640"],
+          noid_tip: 1050,
+        },
+      }),
+      runDepositPlan: async () => ({ ready: true, escrow_already_locked: false }),
+      runAction: async () => {
+        actionCalls += 1;
+        return { ok: true, sent: true };
+      },
+    });
+    apUnsafe.arm({
+      swapId: "bob-unsafe-ap",
+      statements: allStatementsFor(unsafeSwap),
+      typedAmount: "0.5 SOL",
+    });
+    const rUnsafe = await apUnsafe.stepSwap("bob-unsafe-ap");
+    assert.equal(rUnsafe.action, "waiting_verdict");
+    assert.match(rUnsafe.reason, /Bob unsafe/i);
+    assert.equal(actionCalls, 0, "Bob-unsafe verdict MUST never lock");
+
+    // 18b. Live tick throws -> MUST fail closed (Claude 03:M-1), even if stale/fresh persisted verdict exists!
+    const throwSwap = makeSwap({
+      id: "bob-throw-ap",
+      role: "bob",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      clientRSelftestPassed: true,
+      lastVerdict: {
+        action: "lock_sol",
+        reason: null,
+        blockers: [],
+        noidTip: 1050,
+        solTime: nowSec,
+        checkedAt: nowSec,
+        fresh: true,
+      },
+    });
+    const apThrow = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      tickCooldownMs: 0,
+      now: () => nowMs,
+      readSwap: () => throwSwap,
+      getRpcConfig: () => defaultRpcCfg(),
+      runTick: async () => {
+        throw new Error("RPC timeout during safety refresh");
+      },
+      runDepositPlan: async () => ({ ready: true, escrow_already_locked: false }),
+      runAction: async () => {
+        actionCalls += 1;
+        return { ok: true, sent: true };
+      },
+    });
+    apThrow.arm({
+      swapId: "bob-throw-ap",
+      statements: allStatementsFor(throwSwap),
+      typedAmount: "0.5 SOL",
+    });
+    const rThrow = await apThrow.stepSwap("bob-throw-ap");
+    assert.equal(rThrow.action, "waiting_tick_error");
+    assert.equal(actionCalls, 0, "thrown tick MUST never fall through to lock");
+
+    // 18c. Stale persisted verdict (>120s) without a fresh tick -> MUST refuse lock
+    const staleSwap = makeSwap({
+      id: "bob-stale-ap",
+      role: "bob",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      clientRSelftestPassed: true,
+      lastVerdict: {
+        action: "lock_sol",
+        reason: null,
+        blockers: [],
+        noidTip: 1050,
+        solTime: nowSec - 200,
+        checkedAt: nowSec - 200,
+        fresh: false,
+      },
+    });
+    const apStale = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      now: () => nowMs,
+      readSwap: () => staleSwap,
+      getRpcConfig: () => defaultRpcCfg(),
+      runDepositPlan: async () => ({ ready: true, escrow_already_locked: false }),
+      runAction: async () => {
+        actionCalls += 1;
+        return { ok: true, sent: true };
+      },
+    });
+    apStale.arm({
+      swapId: "bob-stale-ap",
+      statements: allStatementsFor(staleSwap),
+      typedAmount: "0.5 SOL",
+    });
+    const rStale = await apStale.stepSwap("bob-stale-ap");
+    assert.equal(rStale.action, "waiting_verdict");
+    assert.equal(rStale.code, "VERDICT_STALE");
+    assert.equal(actionCalls, 0, "stale verdict MUST never lock");
+
+    // 18d. Unusable Parano1d RPC on current tick -> MUST refuse lock (`waiting_rpc`) even with fresh (<120s) verdict!
+    const noNoidRpcSwap = makeSwap({
+      id: "bob-nonoid-ap",
+      role: "bob",
+      asset: "sol",
+      phase: "noid_funded",
+      noidFundedFinal: true,
+      clientRSelftestPassed: true,
+      lastVerdict: {
+        action: "lock_sol",
+        reason: null,
+        blockers: [],
+        noidTip: 1050,
+        solTime: nowSec,
+        checkedAt: nowSec,
+        fresh: true,
+      },
+    });
+    const apNoNoidRpc = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      now: () => nowMs,
+      readSwap: () => noNoidRpcSwap,
+      getRpcConfig: () => defaultRpcCfg({ noidRpc: "", noidRpc2: "" }),
+      runDepositPlan: async () => ({ ready: true, escrow_already_locked: false }),
+      runAction: async () => {
+        actionCalls += 1;
+        return { ok: true, sent: true };
+      },
+    });
+    apNoNoidRpc.arm({
+      swapId: "bob-nonoid-ap",
+      statements: allStatementsFor(noNoidRpcSwap),
+      typedAmount: "0.5 SOL",
+    });
+    const rNoNoid = await apNoNoidRpc.stepSwap("bob-nonoid-ap");
+    assert.equal(rNoNoid.action, "waiting_rpc");
+    assert.equal(actionCalls, 0, "missing Parano1d RPC MUST never lock off prior verdict");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("19. [AG B-M2] Settled SPL swap closes empty 0-balance source ATA to reclaim rent BEFORE draining SOL", async () => {
+  const env = makeEnv();
+  try {
+    let swap = makeSwap({
+      id: "bob-usdc-rent",
+      role: "bob",
+      asset: "usdc",
+      phase: "sol_locked",
+      noidFundedFinal: true,
+      clientRSelftestPassed: true,
+    });
+    let ataExists = true;
+    let solLamports = "3000000";
+    const sweepCalls = [];
+
+    const ap = createSolAutopilot({
+      solDir: env.solDir,
+      liveJsPath: env.liveJsPath,
+      readSwap: () => swap,
+      getRpcConfig: () => defaultRpcCfg(),
+      runDepositPlan: async () => ({
+        ready: true,
+        token_balance_units: "0",
+        ata_exists: ataExists,
+        ata_frozen: false,
+        sol_balance_lamports: solLamports,
+      }),
+      runSweep: async (_s, asset, to, _rpc, extra) => {
+        sweepCalls.push({ asset, to, send: extra.send, closeAta: extra.closeAta });
+        return { ok: true, sent: extra.send, confirmed: extra.send };
+      },
+    });
+    ap.arm({
+      swapId: "bob-usdc-rent",
+      statements: allStatementsFor(swap),
+      typedAmount: "100 USDC",
+      autoSweep: true,
+      sweepTo: PAYOUT_BOB_B58,
+    });
+    swap = { ...swap, phase: "settled", isTerminal: true };
+
+    // Tick 1: 0 USDC but empty ATA exists -> runs close-only USDC sweep FIRST (does NOT sweep SOL yet)
+    const r1 = await ap.stepSwap("bob-usdc-rent");
+    assert.equal(r1.ok, true);
+    assert.equal(ap.status("bob-usdc-rent").last_step, "close_spl_ata");
+    assert.deepEqual(
+      sweepCalls.map((c) => `${c.asset}:${c.send ? "send" : "dry"}:close=${c.closeAta}`),
+      ["usdc:dry:close=true", "usdc:send:close=true"]
+    );
+
+    // Tick 2: ATA closed & rent reclaimed into SOL balance -> now sweeps ALL SOL and disarms!
+    ataExists = false;
+    solLamports = "5034280";
+    const r2 = await ap.stepSwap("bob-usdc-rent");
+    assert.equal(r2.action, "swept_done");
+    assert.deepEqual(
+      sweepCalls.slice(-2).map((c) => `${c.asset}:${c.send ? "send" : "dry"}`),
+      ["sol:dry", "sol:send"]
+    );
   } finally {
     env.cleanup();
   }

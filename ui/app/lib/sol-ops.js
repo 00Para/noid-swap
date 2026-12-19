@@ -27,6 +27,7 @@ const childProcess = require("node:child_process");
 const secrets = require("./secrets");
 const solInvitation = require("./sol-invitation");
 const NR = require("./noidremote");
+const qr = require("./qr");
 const { decodeBech32m } = require("./bech32");
 const { HttpJsonRpc } = require("./rpc");
 
@@ -36,6 +37,23 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const DEVNET_SUGGESTED_PROGRAM_ID = "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU";
 
 const SOL_PROFILES = Object.freeze(["sol-devnet", "sol-rehearsal", "sol-mainnet"]);
+const SOL_VERDICT_MAX_AGE_SECS = 120;
+const VERDICT_MAX_FUTURE_SKEW_SECS = 60;
+const SOL_PROFILE_MAX_LOCK_SECS = Object.freeze({
+  "sol-mainnet": 5_400,
+  "sol-devnet": 2_100,
+  "sol-rehearsal": 1_500,
+});
+const SOL_PROFILE_MAX_BUNDLE_WINDOW_SECS = Object.freeze({
+  "sol-mainnet": 7_200,
+  "sol-devnet": 3_000,
+  "sol-rehearsal": 2_100,
+});
+const SOL_PROFILE_I1_PARAMS = Object.freeze({
+  "sol-mainnet": Object.freeze({ tauFastS: 20, deltaDetectS: 120, twoPAuthS: 40, bPost: 254 }),
+  "sol-devnet": Object.freeze({ tauFastS: 20, deltaDetectS: 60, twoPAuthS: 40, bPost: 34 }),
+  "sol-rehearsal": Object.freeze({ tauFastS: 20, deltaDetectS: 60, twoPAuthS: 40, bPost: 34 }),
+});
 const SOL_ASSETS = Object.freeze(["sol", "usdc", "usdt"]);
 const SOL_HTLC_ACTIONS = Object.freeze(["lock", "claim", "refund", "close"]);
 const SOL_ALL_ACTIONS = Object.freeze([
@@ -954,6 +972,176 @@ function buildFundNoidInfo(pub, noidAmount, maxFeeNoid, walletMeta = null) {
   };
 }
 
+/**
+ * Sanitize optional top-level `last_verdict` persisted by `swap-cli sol tick --write`.
+ * Never exposes secrets; computes freshness against `nowSec`.
+ */
+function sanitizeLastVerdict(rawVerdict, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!rawVerdict || typeof rawVerdict !== "object" || Array.isArray(rawVerdict)) return null;
+  const scrub = (text) => {
+    const cleaned = stripControlChars(String(text || "")).trim();
+    if (!cleaned) return "";
+    return scrubUrlCreds(cleaned).slice(0, 500);
+  };
+  const action =
+    typeof rawVerdict.action === "string" && rawVerdict.action.trim()
+      ? stripControlChars(rawVerdict.action.trim()).slice(0, 64)
+      : null;
+  const reason =
+    typeof rawVerdict.reason === "string" && rawVerdict.reason.trim()
+      ? scrub(rawVerdict.reason)
+      : null;
+  const blockers = Array.isArray(rawVerdict.blockers)
+    ? rawVerdict.blockers
+        .filter((b) => typeof b === "string" && b.trim())
+        .map((b) => scrub(b))
+        .filter(Boolean)
+        .slice(0, 32)
+    : [];
+  const noidTip =
+    Number.isSafeInteger(rawVerdict.noid_tip) && rawVerdict.noid_tip >= 0 ? rawVerdict.noid_tip : null;
+  const solTime =
+    Number.isSafeInteger(rawVerdict.sol_time) && rawVerdict.sol_time > 0 ? rawVerdict.sol_time : null;
+  const recommendedTimelock =
+    Number.isSafeInteger(rawVerdict.recommended_timelock) && rawVerdict.recommended_timelock > 0
+      ? rawVerdict.recommended_timelock
+      : null;
+  const checkedAt =
+    typeof rawVerdict.checked_at === "number" &&
+    Number.isFinite(rawVerdict.checked_at) &&
+    Number.isSafeInteger(rawVerdict.checked_at) &&
+    rawVerdict.checked_at > 0
+      ? rawVerdict.checked_at
+      : null;
+  const ageSecs = checkedAt !== null && Number.isFinite(nowSec) ? nowSec - checkedAt : null;
+  const fresh =
+    checkedAt !== null &&
+    ageSecs !== null &&
+    ageSecs <= SOL_VERDICT_MAX_AGE_SECS &&
+    checkedAt <= nowSec + VERDICT_MAX_FUTURE_SKEW_SECS;
+
+  return {
+    action,
+    reason,
+    blockers,
+    noidTip,
+    solTime,
+    recommendedTimelock,
+    checkedAt,
+    ageSecs,
+    fresh,
+  };
+}
+
+/**
+ * Fail-closed lock safety verdict gate (`P0-1`, Claude `03:C-1`, `03:M-1`).
+ * Requires a fresh engine verdict with exact `expectedAction` (`"lock_sol"`) and zero blockers.
+ */
+function evaluateLockVerdict(lastVerdict, expectedAction = "lock_sol", opts = {}) {
+  const nowSec = Number.isFinite(opts.nowSec) ? opts.nowSec : Math.floor(Date.now() / 1000);
+  const maxAgeSecs = Number.isFinite(opts.maxAgeSecs) ? opts.maxAgeSecs : SOL_VERDICT_MAX_AGE_SECS;
+  if (!lastVerdict || typeof lastVerdict !== "object") {
+    return {
+      ok: false,
+      code: "VERDICT_MISSING",
+      reason: "Safety verdict missing — refresh swap status (Tick --write) before locking on Solana.",
+      blockers: [],
+    };
+  }
+  const blockers = Array.isArray(lastVerdict.blockers) ? lastVerdict.blockers : [];
+  if (lastVerdict.checkedAt === null || !Number.isFinite(lastVerdict.checkedAt)) {
+    return {
+      ok: false,
+      code: "VERDICT_INVALID_TIME",
+      reason: "Safety verdict is missing a valid checked_at timestamp — refresh swap status.",
+      blockers,
+    };
+  }
+  if (lastVerdict.checkedAt > nowSec + VERDICT_MAX_FUTURE_SKEW_SECS) {
+    return {
+      ok: false,
+      code: "VERDICT_INVALID_TIME",
+      reason: "Safety verdict timestamp is in the future — check your system clock and refresh swap status.",
+      blockers,
+    };
+  }
+  const ageSecs = nowSec - lastVerdict.checkedAt;
+  if (ageSecs > maxAgeSecs) {
+    return {
+      ok: false,
+      code: "VERDICT_STALE",
+      reason: `Safety verdict is stale (${ageSecs}s old, max ${maxAgeSecs}s) — refresh swap status before locking on Solana.`,
+      blockers,
+      ageSecs,
+    };
+  }
+  if (lastVerdict.action !== expectedAction || blockers.length > 0) {
+    const parts = [];
+    if (lastVerdict.reason) parts.push(lastVerdict.reason);
+    for (const b of blockers) {
+      if (!parts.includes(b)) parts.push(b);
+    }
+    const detail =
+      parts.length > 0
+        ? parts.join("; ")
+        : `Engine safety verdict is "${lastVerdict.action || "unknown"}", not "${expectedAction}".`;
+    return {
+      ok: false,
+      code: "VERDICT_BLOCKED",
+      reason: `Refusing Solana lock: ${detail}`,
+      blockers,
+      action: lastVerdict.action || null,
+    };
+  }
+  return { ok: true, code: "OK", reason: null, blockers: [], ageSecs };
+}
+
+/**
+ * Enforce profile maximum refund window (at bundle import or lock time) and dynamic `(I1)` safety
+ * when `deadlineHeight` and `noidTip` are known (P0-1, Claude `03:C-1`, `03:M-1`).
+ */
+function assertSafeSolTimelockWindow(profile, timelockSec, nowSec, opts = {}) {
+  const mode = opts.mode || "lock";
+  const tl = Number(timelockSec);
+  if (!Number.isSafeInteger(tl) || tl <= 0) {
+    throw solError("Invalid Solana refund timelock (must be a positive Unix timestamp in seconds)", {
+      status: 400,
+      code: "UNSAFE_TIMELOCK",
+    });
+  }
+  const refNow = Number.isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000);
+  if (tl <= refNow) {
+    throw solError(`Refusing Solana timelock ${tl}: refund time is not in the future (now ${refNow})`, {
+      status: 400,
+      code: "UNSAFE_TIMELOCK",
+    });
+  }
+  const windowS = tl - refNow;
+  const maxMap = mode === "bundle" ? SOL_PROFILE_MAX_BUNDLE_WINDOW_SECS : SOL_PROFILE_MAX_LOCK_SECS;
+  const maxWindowS = Object.prototype.hasOwnProperty.call(maxMap, profile) ? maxMap[profile] : 5_400;
+  if (windowS > maxWindowS) {
+    throw solError(
+      `Refusing unsafe Solana refund window (${windowS}s > ${profile} maximum ${maxWindowS}s): seller's refund timelock ${tl} is too far away`,
+      { status: mode === "bundle" ? 400 : 409, code: "UNSAFE_TIMELOCK" }
+    );
+  }
+  const deadlineHeight = Number.isSafeInteger(opts.deadlineHeight) ? opts.deadlineHeight : null;
+  const noidTip = Number.isSafeInteger(opts.noidTip) ? opts.noidTip : null;
+  const i1 = Object.prototype.hasOwnProperty.call(SOL_PROFILE_I1_PARAMS, profile)
+    ? SOL_PROFILE_I1_PARAMS[profile]
+    : null;
+  if (i1 && deadlineHeight !== null && noidTip !== null) {
+    const needed = Math.ceil((windowS + i1.deltaDetectS + i1.twoPAuthS) / i1.tauFastS) + i1.bPost;
+    const available = Math.max(0, deadlineHeight - noidTip);
+    if (available < needed) {
+      throw solError(
+        `(I1) Bob unsafe for timelock ${tl} (window ${windowS}s): Parano1d deadline slack ${available} blocks < required ${needed} blocks`,
+        { status: 409, code: "BOB_UNSAFE" }
+      );
+    }
+  }
+}
+
 function deriveNextAction(summary, opts = {}) {
   const {
     role,
@@ -1102,6 +1290,22 @@ function deriveNextAction(summary, opts = {}) {
           detail: "Counterparty's NOID funding was seen on Parano1d. Wait for 18 blocks of finality before locking on Solana.",
         };
       }
+      const lv =
+        summary.lockVerdict ||
+        evaluateLockVerdict(summary.lastVerdict, "lock_sol", {
+          nowSec: Number.isFinite(opts.nowSec) ? opts.nowSec : Math.floor(Date.now() / 1000),
+          maxAgeSecs: SOL_VERDICT_MAX_AGE_SECS,
+        });
+      if (!lv.ok) {
+        return {
+          kind: "wait",
+          label: lv.code === "VERDICT_BLOCKED" ? "Lock blocked by safety check" : "Refresh status before locking",
+          detail: lv.reason,
+          blockers: lv.blockers || [],
+          verdictCode: lv.code,
+          verdictBlocked: lv.code === "VERDICT_BLOCKED",
+        };
+      }
       return {
         kind: "lock",
         label: `Lock ${solAmount} ${symbol}`,
@@ -1212,10 +1416,35 @@ function readSolSwapPublic(filePath, opts = {}) {
   const rawWallet = raw.wallet && typeof raw.wallet === "object" && !Array.isArray(raw.wallet) ? raw.wallet : null;
   const hasNoidWallet = Boolean(rawWallet && typeof rawWallet.address === "string" && rawWallet.address.length > 0);
   const noidWalletAddress = hasNoidWallet ? stripControlChars(rawWallet.address) : null;
+  if (noidWalletAddress !== null && !qr.isAllowedQrAddress(noidWalletAddress, "noid")) {
+    throw solError("Swap file has invalid Parano1d wallet address", { status: 400 });
+  }
   const noidPayout =
     hasNoidWallet && typeof rawWallet.payout === "string" && rawWallet.payout.length > 0
       ? stripControlChars(rawWallet.payout)
       : null;
+  const aliceReceiver = stripControlChars(sol.alice_receiver);
+  const bobSender = stripControlChars(sol.bob_sender);
+  if (!qr.isAllowedQrAddress(aliceReceiver, "sol") || !qr.isAllowedQrAddress(bobSender, "sol")) {
+    throw solError("Swap file has invalid Solana party address", { status: 400 });
+  }
+  const contractRoot = stripControlChars(pub.contract_root);
+  if (!qr.isAllowedQrAddress(contractRoot, "noid")) {
+    throw solError("Swap file has invalid Parano1d contract_root address", { status: 400 });
+  }
+  const solKeyPubkey =
+    raw.sol_key && typeof raw.sol_key === "object" && typeof raw.sol_key.pubkey === "string"
+      ? stripControlChars(raw.sol_key.pubkey)
+      : null;
+  if (solKeyPubkey !== null && !qr.isAllowedQrAddress(solKeyPubkey, "sol")) {
+    throw solError("Swap file has invalid Solana key pubkey", { status: 400 });
+  }
+  const nowSec = Number.isFinite(opts.nowSec) ? opts.nowSec : Math.floor(Date.now() / 1000);
+  const lastVerdict = sanitizeLastVerdict(raw.last_verdict, nowSec);
+  const lockVerdict = evaluateLockVerdict(lastVerdict, "lock_sol", {
+    nowSec,
+    maxAgeSecs: SOL_VERDICT_MAX_AGE_SECS,
+  });
   const fundNoid = buildFundNoidInfo(pub, noidAmount, maxFeeNoid, {
     hasNoidWallet,
     noidWalletAddress,
@@ -1240,8 +1469,8 @@ function readSolSwapPublic(filePath, opts = {}) {
     isNative: assetLower === "sol",
     mint: stripControlChars(sol.mint),
     programId: stripControlChars(sol.program_id),
-    aliceReceiver: stripControlChars(sol.alice_receiver),
-    bobSender: stripControlChars(sol.bob_sender),
+    aliceReceiver,
+    bobSender,
     timelock: Number.isSafeInteger(sol.timelock) ? sol.timelock : null,
     solAmountUnits: solUnits,
     solAmount,
@@ -1250,7 +1479,7 @@ function readSolSwapPublic(filePath, opts = {}) {
     maxFeeMicronoid: maxFeeMicro,
     maxFeeNoid,
     contractVersion: pub.contract_version,
-    contractRoot: stripControlChars(pub.contract_root),
+    contractRoot,
     claimAuthority: stripControlChars(pub.claim_authority),
     hashlock: stripControlChars(pub.hashlock),
     aliceNoid: stripControlChars(pub.alice_noid),
@@ -1268,14 +1497,14 @@ function readSolSwapPublic(filePath, opts = {}) {
       ? raw.noid_funded_slot.slice(0, 2)
       : null,
     noidFundedFinal: raw.noid_funded_final === true,
+    lastVerdict,
+    lockVerdict,
     clientRSelftestPassed: Boolean(raw.client_r_selftest),
     clientRSelftest: sanitizeClientRSelftest(raw.client_r_selftest),
     hasSealedSecret: Boolean(raw.sealed_secret),
     hasRevealedSecret: typeof raw.revealed_secret_hex === "string" && raw.revealed_secret_hex.length > 0,
-    hasSolKey: Boolean(raw.sol_key && typeof raw.sol_key === "object" && typeof raw.sol_key.pubkey === "string"),
-    solKeyPubkey: raw.sol_key && typeof raw.sol_key === "object" && typeof raw.sol_key.pubkey === "string"
-      ? stripControlChars(raw.sol_key.pubkey)
-      : null,
+    hasSolKey: Boolean(solKeyPubkey),
+    solKeyPubkey,
     hasNoidWallet,
     noidWalletAddress,
     noidPayout,
@@ -1285,7 +1514,7 @@ function readSolSwapPublic(filePath, opts = {}) {
     fundNoid,
   };
 
-  summary.nextAction = deriveNextAction(summary, opts);
+  summary.nextAction = deriveNextAction(summary, { ...opts, nowSec });
   summary.expectedConfirms = {
     lock: expectedConfirmText(summary, "lock"),
     claim: expectedConfirmText(summary, "claim"),
@@ -2444,6 +2673,39 @@ async function keygenAndCreateSwap(params, deps = {}) {
       bundlePathToUse = tmpBundleFile;
     } else {
       throw solError("When you give SOL or USDC, the other person's file is required", { status: 400 });
+    }
+
+    // P0-1 (Claude 03:C-1): Refuse unsafe seller refund windows (e.g. 30-day timelock trap) at bundle import!
+    const importNowSec =
+      typeof deps.now === "function" ? Math.floor(deps.now() / 1000) : Math.floor(Date.now() / 1000);
+    let parsedBundleForCheck = null;
+    try {
+      const rawBundleText =
+        params.bundle !== undefined && params.bundle !== null
+          ? typeof params.bundle === "string"
+            ? params.bundle
+            : JSON.stringify(params.bundle)
+          : fsMod.readFileSync(bundlePathToUse, "utf8");
+      parsedBundleForCheck = JSON.parse(rawBundleText);
+    } catch {
+      parsedBundleForCheck = null;
+    }
+    const bundleTimelock =
+      parsedBundleForCheck &&
+      typeof parsedBundleForCheck === "object" &&
+      !Array.isArray(parsedBundleForCheck)
+        ? (parsedBundleForCheck.sol && parsedBundleForCheck.sol.timelock) ??
+          (parsedBundleForCheck.public &&
+            parsedBundleForCheck.public.sol &&
+            parsedBundleForCheck.public.sol.timelock) ??
+          parsedBundleForCheck.timelock ??
+          null
+        : null;
+    if (bundleTimelock !== null && bundleTimelock !== undefined) {
+      assertSafeSolTimelockWindow(policy.profile, bundleTimelock, importNowSec, { mode: "bundle" });
+    }
+    if (timelockStr !== null) {
+      assertSafeSolTimelockWindow(policy.profile, Number(timelockStr), importNowSec, { mode: "bundle" });
     }
 
     const args = [
@@ -4276,9 +4538,52 @@ async function runSolHtlcAction(params, deps = {}) {
     if (params.remoteNoid === true || (typeof primaryNoidParam === "string" && NR.isRemoteNoidUrl(primaryNoidParam))) {
       assertSolSwapWithinRemoteCaps(swap);
     }
+    // P0-1 (Claude 03:C-1, 03:M-1): Strictly gate BOTH lock preview and send on fresh `last_verdict.action === "lock_sol"`
+    // with empty blockers, `(I1)` lock_by_height check, and safe refund window check (including buyer-typed timelocks!).
+    const nowSec = typeof deps.now === "function" ? Math.floor(deps.now() / 1000) : Math.floor(Date.now() / 1000);
+    const lv = evaluateLockVerdict(swap.lastVerdict, "lock_sol", {
+      nowSec,
+      maxAgeSecs: SOL_VERDICT_MAX_AGE_SECS,
+    });
+    if (!lv.ok) {
+      throw solError(lv.reason, {
+        status: 409,
+        code: lv.code,
+        blockers: lv.blockers || [],
+        maybeSent: false,
+      });
+    }
+    if (
+      swap.lockByHeight !== null &&
+      swap.lastVerdict &&
+      swap.lastVerdict.noidTip !== null &&
+      swap.lastVerdict.noidTip > swap.lockByHeight
+    ) {
+      throw solError(
+        `Refusing Solana lock: Parano1d tip ${swap.lastVerdict.noidTip} exceeds lock_by_height ${swap.lockByHeight} ((I1) violated)`,
+        { status: 409, code: "LOCK_BY_EXCEEDED", maybeSent: false }
+      );
+    }
     if (params.timelock !== undefined && params.timelock !== null) {
       if (!POS_UINT_RE.test(String(params.timelock))) throw solError("timelock must be positive integer", { status: 400 });
       baseLiveArgs.push("--timelock", String(params.timelock));
+    }
+    const effectiveTimelock =
+      params.timelock !== undefined && params.timelock !== null
+        ? Number(String(params.timelock))
+        : swap.timelock !== null
+          ? swap.timelock
+          : swap.lastVerdict && swap.lastVerdict.recommendedTimelock !== null
+            ? swap.lastVerdict.recommendedTimelock
+            : null;
+    if (effectiveTimelock !== null) {
+      const refSolTime =
+        swap.lastVerdict && swap.lastVerdict.solTime !== null ? swap.lastVerdict.solTime : nowSec;
+      assertSafeSolTimelockWindow(swap.profile, effectiveTimelock, refSolTime, {
+        mode: "lock",
+        deadlineHeight: swap.deadlineHeight,
+        noidTip: swap.lastVerdict ? swap.lastVerdict.noidTip : null,
+      });
     }
     if (params.minLockSecs !== undefined && params.minLockSecs !== null) {
       if (!POS_UINT_RE.test(String(params.minLockSecs))) throw solError("min_lock_secs must be positive integer", { status: 400 });
@@ -5366,6 +5671,12 @@ module.exports = {
   SOL_IN_CONTRACT,
 
   // Containment, sanitization & decimals
+  SOL_VERDICT_MAX_AGE_SECS,
+  SOL_PROFILE_MAX_LOCK_SECS,
+  SOL_PROFILE_MAX_BUNDLE_WINDOW_SECS,
+  sanitizeLastVerdict,
+  evaluateLockVerdict,
+  assertSafeSolTimelockWindow,
   containSolSwapPath,
   scrubUrlCreds,
   scrubOsPaths,

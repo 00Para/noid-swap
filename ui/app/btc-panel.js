@@ -396,7 +396,15 @@
     if (!qrApi || !raw) return null;
     let svgEl = null;
     try {
-      svgEl = qrApi.renderSvgElement(raw, caption ? { label: caption, ariaLabel: caption } : undefined);
+      const qrOpts = {};
+      if (caption) {
+        qrOpts.label = caption;
+        qrOpts.ariaLabel = caption;
+      }
+      if (opts && typeof opts.chain === "string" && opts.chain) {
+        qrOpts.chain = opts.chain;
+      }
+      svgEl = qrApi.renderSvgElement(raw, Object.keys(qrOpts).length ? qrOpts : undefined);
     } catch {
       return null;
     }
@@ -1044,7 +1052,24 @@
       }
       const res = await apiJson("POST", "/api/btc/swaps/tick", body);
       if (res && res.swap) updateSwapInList(res.swap);
-      setNotice("ok", `Updated progress for ${swap.id}.`);
+      const updated = (res && res.swap) || ui.selectedSwap;
+      const v = updated && updated.lastVerdict;
+      const lv = updated && updated.lockVerdict;
+      if (
+        updated &&
+        updated.role === "bob" &&
+        updated.phase === "noid_funded" &&
+        ((lv && lv.code === "VERDICT_BLOCKED") ||
+          (v && ((Array.isArray(v.blockers) && v.blockers.length > 0) || (v.action !== "lock_btc" && v.reason))))
+      ) {
+        const why =
+          (lv && lv.reason) ||
+          (v && (v.reason || (Array.isArray(v.blockers) ? v.blockers.join("; ") : ""))) ||
+          "Locking is blocked by safety checks.";
+        setNotice("warn", why);
+      } else {
+        setNotice("ok", `Updated progress for ${swap.id}.`);
+      }
       setLog("ok", res);
     });
   }
@@ -2022,7 +2047,7 @@
   function renderFundNoidBox(swap) {
     const fn = swap && swap.fundNoid;
     if (!fn) return null;
-    const isAliceInitial = swap.role === "alice" && swap.phase === "created";
+    const isAliceInitial = swap.role === "alice" && swap.phase === "created" && !swap.isTerminal;
     const contractRoot = fn.contractRoot || fn.contract_root || "";
     const amountMicro = fn.amountMicronoid || fn.amount_micronoid || "";
     const amountNoid = fn.amountNoid || swap.noidAmount || "";
@@ -2067,10 +2092,13 @@
           text: "Copy",
         })
       ),
-      renderQrControl("noid-root", contractRoot, "Parano1d deposit address", swap.id, {
-        defaultOpen: isAliceInitial,
-        amountText: amountNoid ? `Send exact amount: ${amountNoid} NOID` : "",
-      })
+      isAliceInitial
+        ? renderQrControl("noid-root", contractRoot, "Parano1d deposit address", swap.id, {
+            chain: "noid",
+            defaultOpen: true,
+            amountText: amountNoid ? `Send exact amount: ${amountNoid} NOID` : "",
+          })
+        : null
     );
   }
 
@@ -2234,15 +2262,88 @@
           )
         : null;
 
-    // Bitcoin deposit QR card for the swap's P2WSH lock address:
-    // ONLY open the QR once Bob's Lock safety gate passes (noid_funded && eqValid && noidFundedFinal).
-    // Never show a P2WSH deposit QR for Alice or after the swap has ended.
+    // Bitcoin deposit box & QR for the swap's P2WSH lock address (P0-2: Claude 03:C-2, 03:M-2, 03:M-7 + AG B-H1):
+    // For Bob (buyer): NEVER render the P2WSH deposit address, Copy button, or QR code unless:
+    //   1) non-terminal, phase === "noid_funded", equiv valid, noidFundedFinal === true
+    //   2) fresh engine `lastVerdict` approved `lock_btc` with empty blockers
+    //   3) NO `lock_btc` pending intent AND NO funding tx observed (prevents pre-finality & double-payment!)
     const eqValid = Boolean(swap.equivStatus && swap.equivStatus.validForProfile);
-    const showBtcP2wshQr = swap.role === "bob" && !swap.isTerminal;
+    const v = swap.lastVerdict && typeof swap.lastVerdict === "object" ? swap.lastVerdict : null;
+    const lv = swap.lockVerdict && typeof swap.lockVerdict === "object" ? swap.lockVerdict : null;
+    const nowSecClient = Math.floor(Date.now() / 1000);
+    const clientTimeFresh = Boolean(
+      v &&
+        Number.isFinite(v.checkedAt) &&
+        nowSecClient - v.checkedAt <= 180 &&
+        v.checkedAt <= nowSecClient + 60
+    );
+    const verdictFreshOk =
+      clientTimeFresh &&
+      (lv
+        ? lv.ok === true
+        : Boolean(
+            v &&
+              v.action === "lock_btc" &&
+              !(Array.isArray(v.blockers) && v.blockers.length > 0) &&
+              v.fresh !== false
+          ));
+    const hasLockIntent = Boolean(swap.pendingIntent && swap.pendingIntent.kind === "lock_btc");
+    const hasFundingTx = Boolean(swap.observedFundingTxid || swap.observedOutpoint);
+    const btcLockSent =
+      swap.role === "bob" &&
+      !swap.isTerminal &&
+      (swap.phase === "btc_locked" || swap.phase === "btc_claimed" || hasLockIntent || hasFundingTx);
     const btcLockReady =
-      showBtcP2wshQr && swap.phase === "noid_funded" && eqValid && Boolean(swap.noidFundedFinal);
-    const btcDepositQr = swap.p2wshAddress
-      ? makeEl(
+      swap.role === "bob" &&
+      !swap.isTerminal &&
+      swap.phase === "noid_funded" &&
+      eqValid &&
+      Boolean(swap.noidFundedFinal) &&
+      verdictFreshOk &&
+      !hasLockIntent &&
+      !hasFundingTx;
+
+    const bobWaitMessage = (() => {
+      if (swap.phase === "noid_funded" && eqValid && Boolean(swap.noidFundedFinal) && !verdictFreshOk) {
+        if (lv && lv.reason) return lv.reason;
+        if (v && v.reason) return `Lock blocked by safety check: ${v.reason}`;
+        if (v && Array.isArray(v.blockers) && v.blockers.length > 0) {
+          return `Lock blocked by safety check: ${v.blockers.join("; ")}`;
+        }
+        return "Refresh progress to obtain a fresh safety verdict before locking BTC — do not send BTC yet.";
+      }
+      return "Wait until NOID is funded, final, and safety-verified — do not send BTC yet.";
+    })();
+
+    const btcDepositQr = (() => {
+      if (!swap.p2wshAddress) return null;
+      if (swap.role === "bob") {
+        if (swap.isTerminal) return null;
+        if (btcLockSent) {
+          return makeEl(
+            "div",
+            { class: "btc-code-box" },
+            makeEl("div", { class: "btc-kv-k", text: "Bitcoin swap lock address" }),
+            makeEl("div", {
+              id: "btc-p2wsh-sent-note",
+              class: "btc-hint",
+              text: "Payment sent — do not pay again.",
+            })
+          );
+        }
+        if (!btcLockReady) {
+          return makeEl(
+            "div",
+            { class: "btc-code-box" },
+            makeEl("div", { class: "btc-kv-k", text: "Bitcoin swap lock address" }),
+            makeEl("div", {
+              id: "btc-p2wsh-wait-note",
+              class: "btc-hint",
+              text: bobWaitMessage,
+            })
+          );
+        }
+        return makeEl(
           "div",
           { class: "btc-code-box" },
           makeEl("div", { class: "btc-kv-k", text: "Bitcoin swap lock address" }),
@@ -2251,28 +2352,38 @@
             { class: "btc-copy-row" },
             makeEl("div", { id: "btc-p2wsh-addr", class: "btc-mono-val", text: swap.p2wshAddress }),
             makeEl("button", {
+              id: "btc-copy-p2wsh-btn",
               type: "button",
               class: "btn ghost sm",
               onclick: () => copyString(swap.p2wshAddress, "Bitcoin swap address"),
               text: "Copy",
             })
           ),
-          showBtcP2wshQr && !btcLockReady
-            ? makeEl("div", {
-                id: "btc-p2wsh-wait-note",
-                class: "btc-hint",
-                text: "Wait until NOID is funded and final — do not send BTC yet.",
-              })
-            : null,
-          showBtcP2wshQr
-            ? renderQrControl("p2wsh", swap.p2wshAddress, "Bitcoin swap lock address", swap.id, {
-                defaultOpen: btcLockReady,
-                amountText:
-                  btcLockReady && swap.btcAmount ? `Lock exact amount: ${swap.btcAmount} BTC` : "",
-              })
-            : null
+          renderQrControl("p2wsh", swap.p2wshAddress, "Bitcoin swap lock address", swap.id, {
+            chain: "btc",
+            defaultOpen: true,
+            amountText: swap.btcAmount ? `Lock exact amount: ${swap.btcAmount} BTC` : "",
+          })
+        );
+      }
+      // Alice (seller): reference-only P2WSH address, NEVER a deposit QR.
+      return makeEl(
+        "div",
+        { class: "btc-code-box" },
+        makeEl("div", { class: "btc-kv-k", text: "Bitcoin swap lock address" }),
+        makeEl(
+          "div",
+          { class: "btc-copy-row" },
+          makeEl("div", { id: "btc-p2wsh-addr", class: "btc-mono-val", text: swap.p2wshAddress }),
+          makeEl("button", {
+            type: "button",
+            class: "btn ghost sm",
+            onclick: () => copyString(swap.p2wshAddress, "Bitcoin swap address"),
+            text: "Copy",
+          })
         )
-      : null;
+      );
+    })();
 
     const pendingIntentBox = renderPendingIntentBox(swap);
 

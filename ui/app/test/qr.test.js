@@ -497,3 +497,57 @@ test("known ISO/IEC 18004 Byte-mode V1-M codewords for 'A' match exact RS(26,16)
   assert.equal(decoded, "A");
   assert.ok(mask >= 0 && mask <= 7);
 });
+
+test("[AG B-M1] isAllowedQrAddress & SVG renderers enforce strict per-chain address-only grammar", () => {
+  const validByChain = {
+    noid: "o1myesz750uxepkx3hfekln7pp7h0f7prn2lu5taswn940g3mws0yqedcswg",
+    evm: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+    btc: "bc1q050pzk5rhgck75kyvymgeva80pka5g005mh6fz7vv6qxhaml3ajscrlwxt",
+    sol: "5EkE2FAs3WyU9DiQAsAngf5X2LCypfCmroDVqXBS8aHU",
+  };
+  for (const [chain, addr] of Object.entries(validByChain)) {
+    assert.equal(qr.isAllowedQrAddress(addr), true, `accepts valid ${chain} address without chain hint`);
+    assert.equal(qr.isAllowedQrAddress(addr, chain), true, `accepts valid ${chain} address for chain=${chain}`);
+    assert.ok(typeof qr.renderSvgMarkup(addr, { chain }) === "string", `renders SVG for valid ${chain}`);
+    // Cross-chain mismatch must fail closed
+    for (const other of Object.keys(validByChain)) {
+      if (other !== chain) {
+        assert.equal(qr.isAllowedQrAddress(addr, other), false, `${chain} address rejected for chain=${other}`);
+        assert.equal(qr.renderSvgMarkup(addr, { chain: other }), null, `${chain} SVG rejected for chain=${other}`);
+      }
+    }
+  }
+  // Signet and regtest Bitcoin bech32 addresses are accepted under btc
+  assert.equal(qr.isAllowedQrAddress("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "btc"), true);
+  assert.equal(qr.isAllowedQrAddress("bcrt1q050pzk5rhgck75kyvymgeva80pka5g005mh6fz7vv6qxhaml3ajsw88a7t", "btc"), true);
+  // Unknown chain fails closed
+  assert.equal(qr.isAllowedQrAddress(validByChain.btc, "doge"), false);
+  assert.equal(qr.renderSvgMarkup(validByChain.btc, { chain: "doge" }), null);
+
+  // Payment URIs, query strings, whitespace, control/Bidi chars, and oversized payloads MUST be rejected
+  const malicious = [
+    `bitcoin:${validByChain.btc}?amount=1.5`,
+    `solana:${validByChain.sol}?amount=100`,
+    `ethereum:${validByChain.evm}?value=1e18`,
+    `https://evil.example/${validByChain.btc}`,
+    `${validByChain.btc}?amount=1`,
+    `${validByChain.sol} `,
+    ` ${validByChain.evm}`,
+    `${validByChain.btc}\u202e`,
+    `\u202e${validByChain.sol}`,
+    `${validByChain.noid}\n`,
+    "o1" + "q".repeat(95),
+    "not-an-address",
+    "javascript:alert(1)",
+  ];
+  const fakeDoc = {
+    createElementNS() {
+      throw new Error("createElementNS must NOT be called for rejected QR payload");
+    },
+  };
+  for (const bad of malicious) {
+    assert.equal(qr.isAllowedQrAddress(bad), false, `must reject ${JSON.stringify(bad)}`);
+    assert.equal(qr.renderSvgMarkup(bad), null, `renderSvgMarkup must return null for ${JSON.stringify(bad)}`);
+    assert.equal(qr.renderSvgElement(fakeDoc, bad), null, `renderSvgElement must return null for ${JSON.stringify(bad)}`);
+  }
+});

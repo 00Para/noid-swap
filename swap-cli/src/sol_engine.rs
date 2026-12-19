@@ -25,7 +25,7 @@ use sol_htlc::state::LockStatus;
 
 use crate::params::{self, ClaimHeight, RotationGuard};
 use crate::sol_params::{SolGates, SolProfileName};
-use crate::sol_swapfile::{SolPhase, SolSwapFile};
+use crate::sol_swapfile::{SolLastVerdict, SolPhase, SolSwapFile};
 use crate::state::Role;
 use crate::watch::sol::{ObservedSolLock, QueriedAccount, SolObservation};
 use crate::watch::NoidObservation;
@@ -59,6 +59,36 @@ pub enum SolAction {
     Lost { reason: String },
 }
 
+impl SolAction {
+    /// Canonical lowercase snake_case action kind (shared with persisted `last_verdict`).
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            SolAction::Wait { .. } => "wait",
+            SolAction::FundNoid { .. } => "fund_noid",
+            SolAction::LockSol { .. } => "lock_sol",
+            SolAction::RevealSol { .. } => "reveal_sol",
+            SolAction::ClaimNoid { .. } => "claim_noid",
+            SolAction::RefundSol { .. } => "refund_sol",
+            SolAction::RefundNoid => "refund_noid",
+            SolAction::CloseSol { .. } => "close_sol",
+            SolAction::Done { .. } => "done",
+            SolAction::Abort { .. } => "abort",
+            SolAction::Lost { .. } => "lost",
+        }
+    }
+
+    /// Human-readable reason for terminal or wait actions.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            SolAction::Wait { reason }
+            | SolAction::Done { reason }
+            | SolAction::Abort { reason }
+            | SolAction::Lost { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// Output of one [`decide`] evaluation.
 ///
 /// `learned_secret` is skipped during JSON serialization so printing a decision can NEVER
@@ -69,18 +99,68 @@ pub struct SolDecision {
     pub next_phase: SolPhase,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
+    /// First Parano1d height at which the funded NOID instance was observed closed (18-block finality gate).
+    /// `None` whenever the instance is open (clears stale close height after a reorg).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_noid_closed_height: Option<u64>,
     #[serde(skip_serializing)]
     pub learned_secret: Option<[u8; 32]>,
 }
 
+/// Conservative minimum Parano1d tip across configured nodes.
+pub fn min_noid_tip(noid: &NoidObservation) -> u64 {
+    match noid.second.as_deref() {
+        Some(s2) => noid.tip.min(s2.tip),
+        None => noid.tip,
+    }
+}
+
+/// Conservative maximum Parano1d tip across configured nodes.
+pub fn max_noid_tip(noid: &NoidObservation) -> u64 {
+    match noid.second.as_deref() {
+        Some(s2) => noid.tip.max(s2.tip),
+        None => noid.tip,
+    }
+}
+
+/// Build the persisted [`SolLastVerdict`] for `sol tick --write`.
+pub fn build_last_verdict(
+    decision: &SolDecision,
+    noid: &NoidObservation,
+    sol: &SolObservation,
+    now_unix: u64,
+) -> SolLastVerdict {
+    let sol_max_bt = sol.consensus_max_block_time();
+    let sol_time = if sol_max_bt > 0 { Some(sol_max_bt) } else { None };
+    let recommended_timelock = match &decision.action {
+        SolAction::LockSol { timelock, .. } => Some(*timelock),
+        _ => None,
+    };
+    SolLastVerdict {
+        action: decision.action.kind().to_string(),
+        reason: decision.action.reason().map(str::to_string),
+        blockers: decision.blockers.clone(),
+        noid_tip: min_noid_tip(noid),
+        checked_at: now_unix,
+        sol_time,
+        recommended_timelock,
+    }
+}
+
 struct NoidView {
     open: bool,
+    /// P1-9: True if the second Parano1d node reports a unique matching open instance.
+    second_open: bool,
     ambiguous: bool,
     /// `(slot_index, creation_id)` of the unique matching open instance, if any (`CRITICAL-3`).
     instance_id: Option<(u32, u64)>,
     closed_definitely: bool,
     closed_by_bob: bool,
     closed_by_alice: bool,
+    /// First Parano1d height at which closure was observed (`None` when instance is open / reorged back).
+    observed_closed_height: Option<u64>,
+    /// True only when closure is 18 full Parano1d blocks deep on BOTH nodes with zero dual-node issues.
+    close_final: bool,
     dual_issue: Option<String>,
     tip_time_issue: Option<String>,
     truncated: bool,
@@ -102,6 +182,16 @@ fn inspect_noid(
         .collect();
 
     let open = matches.len() == 1;
+    let second_open = noid.second.as_deref().is_some_and(|s2| {
+        s2.all_instances()
+            .into_iter()
+            .filter(|inst| {
+                inst.instance.amount_micronoid == file.public.amount_micronoid
+                    && inst.matches_opening == Some(true)
+            })
+            .count()
+            == 1
+    });
     let ambiguous = matches.len() > 1;
     let instance_id = if matches.len() == 1 {
         Some((
@@ -121,13 +211,33 @@ fn inspect_noid(
         );
 
     let closed_definitely = funding_finalized && matches.is_empty() && !noid.instances_truncated;
+    let cons_tip = min_noid_tip(noid);
+
+    // P1-4 (`02:M3`) & P1-9: Track first observed close height only when neither node sees the instance open;
+    // clear to None if the instance reappears on a reorg or is still visible on the second node!
+    let observed_closed_height = if open || second_open {
+        None
+    } else if closed_definitely {
+        let close_h = noid
+            .confirmed_tx
+            .as_ref()
+            .map(|tx| tx.height)
+            .or(file.noid_closed_at_height)
+            .unwrap_or(cons_tip);
+        Some(close_h)
+    } else if funding_finalized {
+        file.noid_closed_at_height
+    } else {
+        None
+    };
 
     let (closed_by_bob, closed_by_alice) = if closed_definitely {
         match &noid.confirmed_tx {
             Some(tx) if tx.height < file.public.deadline_height => (true, false),
             Some(_) => (false, true),
             None => {
-                if noid.tip < file.public.deadline_height {
+                let close_h = observed_closed_height.unwrap_or(cons_tip);
+                if close_h < file.public.deadline_height {
                     (true, false)
                 } else {
                     (false, false)
@@ -138,7 +248,7 @@ fn inspect_noid(
         (false, false)
     };
 
-    // HIGH-2: Check Parano1d tip header freshness whenever tip_time > 0.
+    // HIGH-2 & S14 (`02:L4`): Fail closed on missing, zero, or stale Parano1d tip header time!
     let tip_time_issue = match noid.tip_time {
         Some(t) if t > 0 => {
             let lag = now_unix.saturating_sub(t);
@@ -150,11 +260,14 @@ fn inspect_noid(
                 None
             }
         }
-        _ => None,
+        _ => Some(
+            "Parano1d tip header time unknown (missing or zero); refusing spend without fresh tip_time"
+                .into(),
+        ),
     };
 
     // HIGH-2: Surface `noid.second_error`, enforce dual-NOID requirement when required,
-    // and cross-check second node tip, instance identity, truncation, and tip_time.
+    // and cross-check second node tip, instance identity, truncation, and tip_time (fail closed on missing/zero).
     let dual_issue = if let Some(err) = &noid.second_error {
         Some(format!("second Parano1d RPC failed: {err}"))
     } else if let Some(s2) = noid.second.as_deref() {
@@ -188,17 +301,22 @@ fn inspect_noid(
             ))
         } else if s2.instances_truncated {
             Some("second Parano1d RPC instance list is truncated".into())
-        } else if let Some(t2) = s2.tip_time.filter(|&t| t > 0) {
-            let lag2 = now_unix.saturating_sub(t2);
-            if lag2 > MAX_NOID_TIP_LAG_S {
-                Some(format!(
-                    "second Parano1d RPC tip header time trails wall clock by {lag2}s (limit {MAX_NOID_TIP_LAG_S}s)"
-                ))
-            } else {
-                None
-            }
         } else {
-            None
+            match s2.tip_time {
+                Some(t2) if t2 > 0 => {
+                    let lag2 = now_unix.saturating_sub(t2);
+                    if lag2 > MAX_NOID_TIP_LAG_S {
+                        Some(format!(
+                            "second Parano1d RPC tip header time trails wall clock by {lag2}s (limit {MAX_NOID_TIP_LAG_S}s)"
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => Some(
+                    "second Parano1d RPC tip header time unknown (missing or zero)".into(),
+                ),
+            }
         }
     } else if gates.requires_second_node
         && (!noid.single_node_ok || gates.name == SolProfileName::SolMainnet)
@@ -218,17 +336,39 @@ fn inspect_noid(
         None
     };
 
+    let close_final = closed_definitely
+        && dual_issue.is_none()
+        && observed_closed_height.is_some_and(|ch| params::noid_final(cons_tip, ch));
+
     NoidView {
         open,
+        second_open,
         ambiguous,
         instance_id,
         closed_definitely,
         closed_by_bob,
         closed_by_alice,
+        observed_closed_height,
+        close_final,
         dual_issue,
         tip_time_issue,
         truncated: noid.instances_truncated,
     }
+}
+
+fn noid_close_unfinal_reason(noid: &NoidObservation, noid_view: &NoidView) -> String {
+    let cons_tip = min_noid_tip(noid);
+    let close_h = noid_view.observed_closed_height.unwrap_or(cons_tip);
+    if let Some(d) = &noid_view.dual_issue {
+        return format!(
+            "Parano1d NOID close at height {close_h} waiting for dual-node agreement: {d}"
+        );
+    }
+    let need = close_h.saturating_add(params::NOID_FINALITY_DEPTH);
+    format!(
+        "Parano1d NOID close at height {close_h} is not yet final (tip {cons_tip}, need >= {need} for {}-block finality)",
+        params::NOID_FINALITY_DEPTH
+    )
 }
 
 /// Public wrapper verifying an [`ObservedSolLock`] against a [`SolSwapFile`]'s committed terms (`HIGH-8`).
@@ -511,6 +651,7 @@ pub fn decide_with_genesis_override(
             next_phase: SolPhase::Aborted,
             blockers: vec!["malformed Solana Base58 pubkey in swap file".into()],
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     };
@@ -531,7 +672,7 @@ pub fn decide_with_genesis_override(
         blockers.push("multiple matching NOID contract instances observed on Parano1d".into());
     }
 
-    match file.role {
+    let mut dec = match file.role {
         Role::Alice => decide_alice(
             file,
             gates,
@@ -564,7 +705,13 @@ pub fn decide_with_genesis_override(
             blockers,
             warnings,
         ),
-    }
+    };
+    dec.observed_noid_closed_height = if file.phase.is_terminal() {
+        file.noid_closed_at_height
+    } else {
+        noid_view.observed_closed_height
+    };
+    dec
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -594,7 +741,8 @@ fn decide_alice(
                 next_phase: SolPhase::Lost,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         SolPhase::Aborted => {
@@ -605,7 +753,8 @@ fn decide_alice(
                 next_phase: SolPhase::Aborted,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         SolPhase::Settled => {
@@ -614,7 +763,8 @@ fn decide_alice(
                 next_phase: SolPhase::Settled,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         SolPhase::Refunded => {
@@ -623,7 +773,8 @@ fn decide_alice(
                 next_phase: SolPhase::Refunded,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         _ => {}
@@ -645,17 +796,25 @@ fn decide_alice(
         && !noid_view.closed_by_alice
     {
         let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
-        if noid_view.dual_issue.is_some() || !sol_dual.is_empty() {
+        if noid_view.dual_issue.is_some() || !sol_dual.is_empty() || !noid_view.close_final {
             if let Some(d) = &noid_view.dual_issue {
                 blockers.push(d.clone());
             }
             blockers.extend(sol_dual);
+            let reason = if blockers.is_empty() {
+                let r = noid_close_unfinal_reason(noid, noid_view);
+                blockers.push(r.clone());
+                r
+            } else {
+                blockers[0].clone()
+            };
             return SolDecision {
-                action: SolAction::Wait { reason: blockers[0].clone() },
+                action: SolAction::Wait { reason },
                 next_phase: file.phase,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         return SolDecision {
@@ -665,6 +824,7 @@ fn decide_alice(
             next_phase: SolPhase::Lost,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -687,7 +847,8 @@ fn decide_alice(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             // HIGH-3: Guard against spoofed primary RPC returning `Claimed` without a valid preimage!
@@ -704,22 +865,31 @@ fn decide_alice(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             if noid_view.closed_definitely {
                 let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
-                if !sol_dual.is_empty() || noid_view.dual_issue.is_some() {
+                if !sol_dual.is_empty() || noid_view.dual_issue.is_some() || !noid_view.close_final {
                     blockers.extend(sol_dual);
                     if let Some(d) = &noid_view.dual_issue {
                         blockers.push(d.clone());
                     }
+                    let reason = if blockers.is_empty() {
+                        let r = noid_close_unfinal_reason(noid, noid_view);
+                        blockers.push(r.clone());
+                        r
+                    } else {
+                        blockers[0].clone()
+                    };
                     return SolDecision {
-                        action: SolAction::Wait { reason: blockers[0].clone() },
+                        action: SolAction::Wait { reason },
                         next_phase: SolPhase::SolClaimed,
                         blockers,
                         warnings,
-                        learned_secret: None,
+                        observed_noid_closed_height: None,
+            learned_secret: None,
                     };
                 }
                 return SolDecision {
@@ -730,7 +900,8 @@ fn decide_alice(
                     next_phase: SolPhase::Settled,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             if noid_view.open && noid.tip >= file.public.deadline_height {
@@ -743,7 +914,8 @@ fn decide_alice(
                     next_phase: SolPhase::SolClaimed,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             return SolDecision {
@@ -753,7 +925,8 @@ fn decide_alice(
                 next_phase: SolPhase::SolClaimed,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
     }
@@ -762,17 +935,25 @@ fn decide_alice(
     //     on Solana (`sol_lock.is_none()`): transition cleanly to `Settled` (`Done`), NEVER `Lost`!
     if file.phase == SolPhase::SolClaimed && noid_view.closed_definitely && sol_lock.is_none() {
         let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
-        if !sol_dual.is_empty() || noid_view.dual_issue.is_some() {
+        if !sol_dual.is_empty() || noid_view.dual_issue.is_some() || !noid_view.close_final {
             blockers.extend(sol_dual);
             if let Some(d) = &noid_view.dual_issue {
                 blockers.push(d.clone());
             }
+            let reason = if blockers.is_empty() {
+                let r = noid_close_unfinal_reason(noid, noid_view);
+                blockers.push(r.clone());
+                r
+            } else {
+                blockers[0].clone()
+            };
             return SolDecision {
-                action: SolAction::Wait { reason: blockers[0].clone() },
+                action: SolAction::Wait { reason },
                 next_phase: SolPhase::SolClaimed,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         return SolDecision {
@@ -783,6 +964,7 @@ fn decide_alice(
             next_phase: SolPhase::Settled,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -805,18 +987,48 @@ fn decide_alice(
                 "unfinalized Parano1d NOID funding disappeared (reorg); returning to Created".into(),
             );
         }
-        if noid.tip > file.public.lock_by_height {
+        // P1-2 (`B-H4`): Never transition to terminal Aborted on primary-only tip or with dual-node/tip_time issues!
+        let min_tip = min_noid_tip(noid);
+        let max_tip = max_noid_tip(noid);
+        let noid_clean = noid_view.dual_issue.is_none() && noid_view.tip_time_issue.is_none();
+        if min_tip > file.public.lock_by_height && noid_clean {
             return SolDecision {
                 action: SolAction::Abort {
                     reason: format!(
-                        "Parano1d tip {} exceeded lock_by_height {} before NOID was funded",
-                        noid.tip, file.public.lock_by_height
+                        "Parano1d tip {min_tip} exceeded lock_by_height {} before NOID was funded",
+                        file.public.lock_by_height
                     ),
                 },
                 next_phase: SolPhase::Aborted,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
+            };
+        }
+        if max_tip > file.public.lock_by_height {
+            if let Some(d) = &noid_view.dual_issue {
+                blockers.push(d.clone());
+            }
+            if let Some(t_err) = &noid_view.tip_time_issue {
+                blockers.push(t_err.clone());
+            }
+            let reason = format!(
+                "Parano1d tip (max {max_tip}, min {min_tip}) exceeded lock_by_height {} without clean dual-node agreement; refusing to fund or terminally abort",
+                file.public.lock_by_height
+            );
+            blockers.push(reason.clone());
+            return SolDecision {
+                action: SolAction::Wait { reason },
+                next_phase: if unfinalized_noid_reorg && noid_view.dual_issue.is_some() {
+                    file.phase
+                } else {
+                    SolPhase::Created
+                },
+                blockers,
+                warnings,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         if let Some(t_err) = &noid_view.tip_time_issue {
@@ -826,7 +1038,8 @@ fn decide_alice(
                 next_phase: SolPhase::Created,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         return SolDecision {
@@ -837,22 +1050,34 @@ fn decide_alice(
             next_phase: SolPhase::Created,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
 
-    // 5. NOID was finalized and is now definitely closed without Solana Claimed (`CRITICAL-4`).
+    // 5. NOID was finalized and is now definitely closed without Solana Claimed (`CRITICAL-4`, `P1-4`).
     if noid_view.closed_definitely {
-        if noid_view.closed_by_alice || (!alice_revealed && noid.tip >= file.public.deadline_height)
+        if noid_view.closed_by_alice
+            || (!alice_revealed && min_noid_tip(noid) >= file.public.deadline_height)
         {
-            if let Some(d) = &noid_view.dual_issue {
-                blockers.push(d.clone());
+            if noid_view.dual_issue.is_some() || !noid_view.close_final {
+                if let Some(d) = &noid_view.dual_issue {
+                    blockers.push(d.clone());
+                }
+                let reason = if blockers.is_empty() {
+                    let r = noid_close_unfinal_reason(noid, noid_view);
+                    blockers.push(r.clone());
+                    r
+                } else {
+                    blockers[0].clone()
+                };
                 return SolDecision {
-                    action: SolAction::Wait { reason: blockers[0].clone() },
+                    action: SolAction::Wait { reason },
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             return SolDecision {
@@ -862,27 +1087,36 @@ fn decide_alice(
                 next_phase: SolPhase::Refunded,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         if noid_view.closed_by_bob {
-            // CRITICAL-4: Only transition Alice to `Lost` when `alice_revealed == true`
-            // (or `phase == SolLocked` AND `sol_lock` is `Refunded` / gone) with corroborated views!
+            // CRITICAL-4 & P1-4: Only transition Alice to `Lost` when `alice_revealed == true`
+            // (or `phase == SolLocked` AND `sol_lock` is `Refunded` / gone) with corroborated, 18-block final views!
             let sol_refunded_or_gone = sol_lock.is_none()
                 || sol_lock.is_some_and(|l| l.account.status == LockStatus::Refunded);
             if alice_revealed || (file.phase == SolPhase::SolLocked && sol_refunded_or_gone) {
                 let sol_dual = sol_dual_issues(sol, gates, expected_genesis_override);
-                if noid_view.dual_issue.is_some() || !sol_dual.is_empty() {
+                if noid_view.dual_issue.is_some() || !sol_dual.is_empty() || !noid_view.close_final {
                     if let Some(d) = &noid_view.dual_issue {
                         blockers.push(d.clone());
                     }
                     blockers.extend(sol_dual);
+                    let reason = if blockers.is_empty() {
+                        let r = noid_close_unfinal_reason(noid, noid_view);
+                        blockers.push(r.clone());
+                        r
+                    } else {
+                        blockers[0].clone()
+                    };
                     return SolDecision {
-                        action: SolAction::Wait { reason: blockers[0].clone() },
+                        action: SolAction::Wait { reason },
                         next_phase: file.phase,
                         blockers,
                         warnings,
-                        learned_secret: None,
+                        observed_noid_closed_height: None,
+            learned_secret: None,
                     };
                 }
                 return SolDecision {
@@ -892,7 +1126,8 @@ fn decide_alice(
                     next_phase: SolPhase::Lost,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             // If Solana lock is still Open, fall through to Section 6 so Alice can evaluate claiming!
@@ -904,7 +1139,8 @@ fn decide_alice(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
         }
@@ -1117,7 +1353,8 @@ fn decide_alice(
                     next_phase: SolPhase::SolLocked,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
 
@@ -1128,7 +1365,8 @@ fn decide_alice(
                     next_phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
 
@@ -1137,7 +1375,8 @@ fn decide_alice(
                 next_phase,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
     }
@@ -1160,6 +1399,7 @@ fn decide_alice(
             next_phase,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -1178,7 +1418,8 @@ fn decide_alice(
         next_phase,
         blockers,
         warnings,
-        learned_secret: None,
+        observed_noid_closed_height: None,
+            learned_secret: None,
     }
 }
 
@@ -1209,7 +1450,8 @@ fn decide_bob(
                 next_phase: SolPhase::Aborted,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         SolPhase::Lost => {
@@ -1220,7 +1462,8 @@ fn decide_bob(
                 next_phase: SolPhase::Lost,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         _ => {}
@@ -1254,7 +1497,8 @@ fn decide_bob(
                         next_phase: file.phase,
                         blockers,
                         warnings,
-                        learned_secret: learned,
+                        observed_noid_closed_height: None,
+            learned_secret: learned,
                     };
                 }
                 if !dual_issues.is_empty() {
@@ -1264,7 +1508,8 @@ fn decide_bob(
                         next_phase: file.phase,
                         blockers,
                         warnings,
-                        learned_secret: learned,
+                        observed_noid_closed_height: None,
+            learned_secret: learned,
                     };
                 }
                 return SolDecision {
@@ -1274,7 +1519,8 @@ fn decide_bob(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: learned,
+                    observed_noid_closed_height: None,
+            learned_secret: learned,
                 };
             }
             let msg = "terminal swap file unexpectedly observes an Open Solana lock; refusing to regress phase".to_string();
@@ -1284,7 +1530,8 @@ fn decide_bob(
                 next_phase: file.phase,
                 blockers,
                 warnings,
-                learned_secret: learned,
+                observed_noid_closed_height: None,
+            learned_secret: learned,
             };
         }
         if !dual_issues.is_empty() {
@@ -1294,7 +1541,8 @@ fn decide_bob(
                 next_phase: file.phase,
                 blockers,
                 warnings,
-                learned_secret: learned,
+                observed_noid_closed_height: None,
+            learned_secret: learned,
             };
         }
         return SolDecision {
@@ -1304,6 +1552,7 @@ fn decide_bob(
             next_phase: file.phase,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: learned,
         };
     }
@@ -1312,16 +1561,35 @@ fn decide_bob(
     //    INVARIANT: EVERY path inside this block MUST return with `learned_secret: Some(secret)`
     //    and MUST NEVER fall through or regress `next_phase`!
     if let Some(secret) = extract_verified_secret(file, sol) {
-        if noid_view.closed_definitely {
+        let primary_hides_instance =
+            !noid_view.open && !noid_view.ambiguous && !noid_view.truncated && noid_view.second_open;
+        if primary_hides_instance {
+            // P1-9: Primary hides the funded instance while second node shows it live -> warn and keep ClaimNoid!
+            warnings.push(
+                "WARNING: primary Parano1d node hides the funded instance, but second node shows it live: proceeding with urgent ClaimNoid (P1-9)"
+                    .into(),
+            );
+        }
+        if noid_view.closed_definitely && !primary_hides_instance {
             if noid_view.closed_by_alice {
-                if let Some(d) = &noid_view.dual_issue {
-                    blockers.push(d.clone());
+                if noid_view.dual_issue.is_some() || !noid_view.close_final {
+                    if let Some(d) = &noid_view.dual_issue {
+                        blockers.push(d.clone());
+                    }
+                    let reason = if blockers.is_empty() {
+                        let r = noid_close_unfinal_reason(noid, noid_view);
+                        blockers.push(r.clone());
+                        r
+                    } else {
+                        blockers[0].clone()
+                    };
                     return SolDecision {
-                        action: SolAction::Wait { reason: blockers[0].clone() },
+                        action: SolAction::Wait { reason },
                         next_phase: SolPhase::SolClaimed,
                         blockers,
                         warnings,
-                        learned_secret: Some(secret),
+                        observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                     };
                 }
                 return SolDecision {
@@ -1331,20 +1599,32 @@ fn decide_bob(
                     next_phase: SolPhase::Lost,
                     blockers,
                     warnings,
-                    learned_secret: Some(secret),
+                    observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                 };
             }
 
-            // HIGH-5: ONLY transition to `Settled` when `noid_view.closed_by_bob == true`!
+            // HIGH-5 & P1-4 (`02:M3`): ONLY transition to terminal `Settled` (and offer `CloseSol`)
+            // when `noid_view.closed_by_bob == true` AND the close is 18 blocks deep on BOTH Parano1d nodes!
             if noid_view.closed_by_bob {
-                if let Some(d) = &noid_view.dual_issue {
-                    blockers.push(d.clone());
+                if noid_view.dual_issue.is_some() || !noid_view.close_final {
+                    if let Some(d) = &noid_view.dual_issue {
+                        blockers.push(d.clone());
+                    }
+                    let reason = if blockers.is_empty() {
+                        let r = noid_close_unfinal_reason(noid, noid_view);
+                        blockers.push(r.clone());
+                        r
+                    } else {
+                        blockers[0].clone()
+                    };
                     return SolDecision {
-                        action: SolAction::Wait { reason: blockers[0].clone() },
+                        action: SolAction::Wait { reason },
                         next_phase: SolPhase::SolClaimed,
                         blockers,
                         warnings,
-                        learned_secret: Some(secret),
+                        observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                     };
                 }
                 let dual_issues = sol_dual_issues(sol, gates, expected_genesis_override);
@@ -1369,7 +1649,8 @@ fn decide_bob(
                                 next_phase: SolPhase::Settled,
                                 blockers,
                                 warnings,
-                                learned_secret: Some(secret),
+                                observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                             };
                         }
                         if !dual_issues.is_empty() {
@@ -1379,7 +1660,8 @@ fn decide_bob(
                                 next_phase: SolPhase::Settled,
                                 blockers,
                                 warnings,
-                                learned_secret: Some(secret),
+                                observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                             };
                         }
                         return SolDecision {
@@ -1389,7 +1671,8 @@ fn decide_bob(
                             next_phase: SolPhase::Settled,
                             blockers,
                             warnings,
-                            learned_secret: Some(secret),
+                            observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                         };
                     }
                     let msg = "NOID claimed by Bob, but Solana lock is not Claimed/Refunded; waiting for Solana RPC sync before CloseSol".to_string();
@@ -1399,7 +1682,8 @@ fn decide_bob(
                         next_phase: SolPhase::Settled,
                         blockers,
                         warnings,
-                        learned_secret: Some(secret),
+                        observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                     };
                 }
                 if !dual_issues.is_empty() {
@@ -1409,7 +1693,8 @@ fn decide_bob(
                         next_phase: SolPhase::Settled,
                         blockers,
                         warnings,
-                        learned_secret: Some(secret),
+                        observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                     };
                 }
                 return SolDecision {
@@ -1419,7 +1704,8 @@ fn decide_bob(
                     next_phase: SolPhase::Settled,
                     blockers,
                     warnings,
-                    learned_secret: Some(secret),
+                    observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                 };
             }
 
@@ -1431,13 +1717,15 @@ fn decide_bob(
                 next_phase: SolPhase::SolClaimed,
                 blockers,
                 warnings,
-                learned_secret: Some(secret),
+                observed_noid_closed_height: None,
+            learned_secret: Some(secret),
             };
         }
 
-        // NOID is still open -> claim NOID before deadline (with T6 rotation guard — MEDIUM-8)!
-        if noid_view.open {
-            let next_call_h = noid.tip.saturating_add(1);
+        // NOID is still open (on primary, or on second when primary hides it) -> claim NOID before deadline (with T6 rotation guard — MEDIUM-8)!
+        // P1-2 & P1-9: Use conservative min_noid_tip so a single lying primary claiming tip >= D cannot block Bob's claim!
+        if noid_view.open || primary_hides_instance {
+            let next_call_h = min_noid_tip(noid).saturating_add(1);
             if next_call_h >= file.public.deadline_height {
                 let msg = format!(
                     "Parano1d next call height {next_call_h} >= deadline_height {}; claim branch closed",
@@ -1449,7 +1737,8 @@ fn decide_bob(
                     next_phase: SolPhase::SolClaimed,
                     blockers,
                     warnings,
-                    learned_secret: Some(secret),
+                    observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                 };
             }
             // MEDIUM-8: T6 epoch-rotation guard & H-guard when deadline - tip leaves room (`OnTarget`) to wait across boundary.
@@ -1467,7 +1756,8 @@ fn decide_bob(
                         next_phase: SolPhase::SolClaimed,
                         blockers,
                         warnings,
-                        learned_secret: Some(secret),
+                        observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                     };
                 }
                 if let RotationGuard::WaitForBoundary { blocks } =
@@ -1482,7 +1772,8 @@ fn decide_bob(
                         next_phase: SolPhase::SolClaimed,
                         blockers,
                         warnings,
-                        learned_secret: Some(secret),
+                        observed_noid_closed_height: None,
+            learned_secret: Some(secret),
                     };
                 }
             }
@@ -1491,7 +1782,8 @@ fn decide_bob(
                 next_phase: SolPhase::SolClaimed,
                 blockers,
                 warnings,
-                learned_secret: Some(secret),
+                observed_noid_closed_height: None,
+            learned_secret: Some(secret),
             };
         }
 
@@ -1512,6 +1804,7 @@ fn decide_bob(
             next_phase: SolPhase::SolClaimed,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: Some(secret),
         };
     } else if sol_lock.is_some_and(|l| l.account.status == LockStatus::Claimed) {
@@ -1523,6 +1816,7 @@ fn decide_bob(
             next_phase: file.phase,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -1545,7 +1839,8 @@ fn decide_bob(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             let dual_issues = sol_dual_issues(sol, gates, expected_genesis_override);
@@ -1556,7 +1851,8 @@ fn decide_bob(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
             return SolDecision {
@@ -1566,7 +1862,8 @@ fn decide_bob(
                 next_phase: SolPhase::Refunded,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
     }
@@ -1589,7 +1886,8 @@ fn decide_bob(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
 
@@ -1680,7 +1978,8 @@ fn decide_bob(
                         next_phase,
                         blockers,
                         warnings,
-                        learned_secret: None,
+                        observed_noid_closed_height: None,
+            learned_secret: None,
                     };
                 }
                 return SolDecision {
@@ -1688,7 +1987,8 @@ fn decide_bob(
                     next_phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
 
@@ -1699,7 +1999,8 @@ fn decide_bob(
                     next_phase: file.phase,
                     blockers,
                     warnings,
-                    learned_secret: None,
+                    observed_noid_closed_height: None,
+            learned_secret: None,
                 };
             }
 
@@ -1713,7 +2014,8 @@ fn decide_bob(
                 next_phase: SolPhase::SolLocked,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
     }
@@ -1733,6 +2035,7 @@ fn decide_bob(
             next_phase: file.phase,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -1749,6 +2052,7 @@ fn decide_bob(
             next_phase: file.phase,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -1761,6 +2065,7 @@ fn decide_bob(
             next_phase: file.phase,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -1771,23 +2076,54 @@ fn decide_bob(
             next_phase: file.phase,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
 
     if !noid_view.open {
-        if noid.tip > file.public.lock_by_height {
+        // P1-2 (`B-H4`): Never abort on primary-only tip or with dual-node/tip_time issues!
+        let min_tip = min_noid_tip(noid);
+        let max_tip = max_noid_tip(noid);
+        let noid_clean = noid_view.dual_issue.is_none() && noid_view.tip_time_issue.is_none();
+        if min_tip > file.public.lock_by_height && noid_clean {
             return SolDecision {
                 action: SolAction::Abort {
                     reason: format!(
-                        "NOID not funded and Parano1d tip {} exceeded lock_by_height {}",
-                        noid.tip, file.public.lock_by_height
+                        "NOID not funded and Parano1d tip {min_tip} exceeded lock_by_height {}",
+                        file.public.lock_by_height
                     ),
                 },
                 next_phase: SolPhase::Aborted,
                 blockers,
                 warnings,
-                learned_secret: None,
+                observed_noid_closed_height: None,
+            learned_secret: None,
+            };
+        }
+        if max_tip > file.public.lock_by_height {
+            if let Some(d) = &noid_view.dual_issue {
+                blockers.push(d.clone());
+            }
+            if let Some(t_err) = &noid_view.tip_time_issue {
+                blockers.push(t_err.clone());
+            }
+            let reason = format!(
+                "Parano1d tip (max {max_tip}, min {min_tip}) exceeded lock_by_height {} without clean dual-node agreement; refusing terminal abort",
+                file.public.lock_by_height
+            );
+            blockers.push(reason.clone());
+            return SolDecision {
+                action: SolAction::Wait { reason },
+                next_phase: if file.phase == SolPhase::NoidFunded && noid_view.dual_issue.is_some() {
+                    file.phase
+                } else {
+                    SolPhase::Created
+                },
+                blockers,
+                warnings,
+                observed_noid_closed_height: None,
+            learned_secret: None,
             };
         }
         return SolDecision {
@@ -1797,6 +2133,7 @@ fn decide_bob(
             next_phase: SolPhase::Created,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -1829,16 +2166,19 @@ fn decide_bob(
             next_phase: SolPhase::NoidFunded,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     };
 
-    if !params::noid_final(noid.tip, funded_h) {
+    let min_tip = min_noid_tip(noid);
+    let max_tip = max_noid_tip(noid);
+
+    if !params::noid_final(min_tip, funded_h) {
         return SolDecision {
             action: SolAction::Wait {
                 reason: format!(
-                    "waiting for Parano1d NOID funding finality: tip {} < funded {} + {}",
-                    noid.tip,
+                    "waiting for Parano1d NOID funding finality: tip {min_tip} < funded {} + {}",
                     funded_h,
                     params::NOID_FINALITY_DEPTH
                 ),
@@ -1846,6 +2186,7 @@ fn decide_bob(
             next_phase: SolPhase::NoidFunded,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -1857,11 +2198,14 @@ fn decide_bob(
         blockers.push(t_err.clone());
     }
 
-    // (I1) lock-by height check
-    if noid.tip > file.public.lock_by_height {
+    let noid_abort_clean = noid_view.dual_issue.is_none() && noid_view.tip_time_issue.is_none();
+
+    // P1-2 (`B-H4`): (I1) lock-by height check — require dual-node agreement & min_tip > lock_by_height
+    // before terminal Aborted; use max_tip to block new LockSol!
+    if min_tip > file.public.lock_by_height && noid_abort_clean {
         let reason = format!(
-            "(I1) Parano1d tip {} exceeded lock_by_height {}; Bob cannot safely lock Solana",
-            noid.tip, file.public.lock_by_height
+            "(I1) Parano1d tip {min_tip} exceeded lock_by_height {}; Bob cannot safely lock Solana",
+            file.public.lock_by_height
         );
         blockers.push(reason.clone());
         return SolDecision {
@@ -1869,18 +2213,23 @@ fn decide_bob(
             next_phase: SolPhase::Aborted,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
+    } else if max_tip > file.public.lock_by_height {
+        blockers.push(format!(
+            "(I1) Parano1d tip {max_tip} exceeded lock_by_height {} (waiting for dual-node agreement before aborting)",
+            file.public.lock_by_height
+        ));
     }
 
-    // MEDIUM-8: Enforce `B_bob` window (`noid.tip <= funded_h + NOID_FINALITY_DEPTH + gates.b_bob`).
+    // MEDIUM-8 & P1-2 (`B-H4`): Enforce `B_bob` window (`tip <= funded_h + NOID_FINALITY_DEPTH + gates.b_bob`).
     let bob_window_end = funded_h
         .saturating_add(params::NOID_FINALITY_DEPTH)
         .saturating_add(gates.b_bob);
-    if noid.tip > bob_window_end {
+    if min_tip > bob_window_end && noid_abort_clean {
         let reason = format!(
-            "Parano1d tip {} exceeded Bob's lock window funded_h ({funded_h}) + NF ({}) + B_bob ({}) = {bob_window_end}; aborting",
-            noid.tip,
+            "Parano1d tip {min_tip} exceeded Bob's lock window funded_h ({funded_h}) + NF ({}) + B_bob ({}) = {bob_window_end}; aborting",
             params::NOID_FINALITY_DEPTH,
             gates.b_bob
         );
@@ -1890,8 +2239,15 @@ fn decide_bob(
             next_phase: SolPhase::Aborted,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
+    } else if max_tip > bob_window_end {
+        blockers.push(format!(
+            "Parano1d tip {max_tip} exceeded Bob's lock window funded_h ({funded_h}) + NF ({}) + B_bob ({}) = {bob_window_end} (waiting for dual-node agreement before aborting)",
+            params::NOID_FINALITY_DEPTH,
+            gates.b_bob
+        ));
     }
 
     // MEDIUM-8: Enforce client-R self-test before `LockSol` on `SolMainnet` & `SolDevnet`.
@@ -2025,7 +2381,7 @@ fn decide_bob(
     if let Err(e) = gates.check_i3(timelock, max_block_time) {
         blockers.push(e.to_string());
     }
-    if let Err(e) = gates.check_i1(file.public.deadline_height, noid.tip, timelock, max_block_time)
+    if let Err(e) = gates.check_i1(file.public.deadline_height, max_tip, timelock, max_block_time)
     {
         blockers.push(e.to_string());
     }
@@ -2036,6 +2392,7 @@ fn decide_bob(
             next_phase: SolPhase::NoidFunded,
             blockers,
             warnings,
+            observed_noid_closed_height: None,
             learned_secret: None,
         };
     }
@@ -2057,7 +2414,8 @@ fn decide_bob(
         next_phase: SolPhase::NoidFunded,
         blockers,
         warnings,
-        learned_secret: None,
+        observed_noid_closed_height: None,
+            learned_secret: None,
     }
 }
 
@@ -2147,6 +2505,7 @@ mod tests {
         };
         NoidObservation {
             observed_at: Some(1_700_000_000),
+            tip_time: Some(1_700_000_000),
             tip,
             next_call_height: tip + 1,
             instances,
@@ -2328,16 +2687,27 @@ mod tests {
         let json_str = serde_json::to_string(&d_b3).unwrap();
         assert!(!json_str.contains(&hex::encode(secret.bytes())));
 
-        // 6. Bob claims NOID -> NOID instance closed -> Alice is Settled/Done, Bob gets CloseSol to reclaim rent!
+        // 6. Bob claims NOID -> unfinalized (< 18 blocks) stays SolClaimed/Wait; at 18 blocks deep
+        //    Alice is Settled/Done and Bob gets CloseSol to reclaim rent (`P1-4`)!
         bob.phase = SolPhase::SolClaimed;
         alice.phase = SolPhase::SolClaimed;
-        let closed_noid = noid_obs(
+        let unfinal_noid = noid_obs(
             h0 + 30,
             None,
             Some(ConfirmedTx { txid: "aa".repeat(32), height: h0 + 28 }),
         );
+        let d_b_unfinal = decide(&bob, &unfinal_noid, &claimed_sol, (t0 + 200) as u64);
+        assert!(matches!(d_b_unfinal.action, SolAction::Wait { .. }), "{d_b_unfinal:?}");
+        assert_eq!(d_b_unfinal.next_phase, SolPhase::SolClaimed);
+        assert_eq!(d_b_unfinal.observed_noid_closed_height, Some(h0 + 28));
+
+        let closed_noid = noid_obs(
+            h0 + 28 + params::NOID_FINALITY_DEPTH,
+            None,
+            Some(ConfirmedTx { txid: "aa".repeat(32), height: h0 + 28 }),
+        );
         let d_a3 = decide(&alice, &closed_noid, &claimed_sol, (t0 + 200) as u64);
-        assert!(matches!(d_a3.action, SolAction::Done { .. }));
+        assert!(matches!(d_a3.action, SolAction::Done { .. }), "{d_a3:?}");
         assert_eq!(d_a3.next_phase, SolPhase::Settled);
 
         let d_b4 = decide(&bob, &closed_noid, &claimed_sol, (t0 + 200) as u64);
@@ -3104,13 +3474,14 @@ mod tests {
                 tx_signature: None,
             })
             .unwrap();
-        let closed_by_bob = noid_obs_single(
-            d - 5,
+        let mut closed_by_bob = noid_obs_single(
+            d - 10 + params::NOID_FINALITY_DEPTH,
             None,
             Some(ConfirmedTx { txid: "cc".repeat(32), height: d - 10 }),
         );
+        closed_by_bob.tip_time = Some((timelock + 50) as u64);
         let d_lost = decide(&alice, &closed_by_bob, &refunded_sol, (timelock + 50) as u64);
-        assert!(matches!(d_lost.action, SolAction::Lost { .. }));
+        assert!(matches!(d_lost.action, SolAction::Lost { .. }), "{d_lost:?}");
         assert_eq!(d_lost.next_phase, SolPhase::Lost);
     }
 
@@ -3358,7 +3729,7 @@ mod tests {
         alice.phase = SolPhase::SolClaimed;
         alice.noid_funded_final = true;
         let closed_noid = noid_obs_single(
-            h0 + 30,
+            h0 + 28 + params::NOID_FINALITY_DEPTH,
             None,
             Some(ConfirmedTx { txid: "bb".repeat(32), height: h0 + 28 }),
         );
@@ -3761,5 +4132,192 @@ mod tests {
         );
         assert!(matches!(d_m_ov.action, SolAction::Wait { .. }));
         assert!(d_m_ov.blockers.iter().any(|b| b.contains("forbidden on sol-mainnet")), "{d_m_ov:?}");
+    }
+
+    // ------------------------------------------------------------ v0.8.2 Security Regressions
+
+    #[test]
+    fn v082_p1_4_sol_holds_sol_claimed_until_18_block_finality_and_reverts_on_reorg() {
+        let (secret, _, mut bob) = make_pair(SolProfileName::SolDevnet, SolAsset::Sol, 5_000_000);
+        let h0 = bob.public.h_create;
+        let t0 = 1_700_000_000i64;
+        let timelock = t0 + 1_200;
+        bob.phase = SolPhase::SolClaimed;
+        bob.noid_funded_at_height = Some(h0 + 2);
+        bob.noid_funded_slot = Some((0, 1));
+        bob.noid_funded_final = true;
+        let cl = make_lock(
+            NATIVE_SOL_MINT,
+            5_000_000,
+            bob.public.hashlock,
+            timelock,
+            LockStatus::Claimed,
+            *secret.bytes(),
+            ESCROW_RENT_LAMPORTS,
+        );
+        let sol = SolObservation {
+            primary: base_snap(DEVNET_GENESIS_HASH, 120, t0 + 200, true, Some(cl.clone()), Some(1)),
+            second: Some(base_snap(DEVNET_GENESIS_HASH, 120, t0 + 200, true, Some(cl), Some(1))),
+            second_error: None,
+            single_node_ok: false,
+        };
+        let now = (t0 + 200) as u64;
+
+        // Claim included at h0+28, tip h0+28: ONE confirmation -> MUST stay SolClaimed & hold CloseSol!
+        let inc_1 = noid_obs(
+            h0 + 28,
+            None,
+            Some(ConfirmedTx { txid: "aa".repeat(32), height: h0 + 28 }),
+        );
+        let d1 = decide(&bob, &inc_1, &sol, now);
+        assert_eq!(d1.next_phase, SolPhase::SolClaimed, "{d1:?}");
+        assert!(matches!(d1.action, SolAction::Wait { .. }), "{d1:?}");
+        assert_eq!(d1.observed_noid_closed_height, Some(h0 + 28));
+        bob.phase = d1.next_phase;
+        bob.noid_closed_at_height = d1.observed_noid_closed_height;
+
+        // Reorg drops the claim and restores the NOID instance -> clears noid_closed_at_height & reverts to ClaimNoid!
+        let d_reorg = decide(&bob, &noid_obs(h0 + 30, Some(10_000_000), None), &sol, now);
+        assert_eq!(d_reorg.next_phase, SolPhase::SolClaimed);
+        assert_eq!(d_reorg.observed_noid_closed_height, None);
+        assert!(matches!(d_reorg.action, SolAction::ClaimNoid { .. }), "{d_reorg:?}");
+        bob.noid_closed_at_height = d_reorg.observed_noid_closed_height;
+
+        // Re-included at h0+31, still only 17 blocks deep at h0+48 -> still Wait!
+        let inc_17 = noid_obs(
+            h0 + 31 + params::NOID_FINALITY_DEPTH - 1,
+            None,
+            Some(ConfirmedTx { txid: "bb".repeat(32), height: h0 + 31 }),
+        );
+        let d_17 = decide(&bob, &inc_17, &sol, now);
+        assert_eq!(d_17.next_phase, SolPhase::SolClaimed);
+        assert!(matches!(d_17.action, SolAction::Wait { .. }));
+
+        // At full 18 blocks deep (h0+49) on BOTH nodes -> Settled + CloseSol!
+        let inc_18 = noid_obs(
+            h0 + 31 + params::NOID_FINALITY_DEPTH,
+            None,
+            Some(ConfirmedTx { txid: "bb".repeat(32), height: h0 + 31 }),
+        );
+        let d_18 = decide(&bob, &inc_18, &sol, now);
+        assert_eq!(d_18.next_phase, SolPhase::Settled);
+        assert!(matches!(d_18.action, SolAction::CloseSol { .. }), "{d_18:?}");
+    }
+
+    #[test]
+    fn v082_s14_lock_sol_fails_closed_when_noid_tip_time_missing_or_zero() {
+        let (_, _, mut bob) = make_pair(SolProfileName::SolDevnet, SolAsset::Sol, 5_000_000);
+        let h0 = bob.public.h_create;
+        let t0 = 1_700_000_000i64;
+        bob.phase = SolPhase::NoidFunded;
+        bob.noid_funded_at_height = Some(h0 + 2);
+        bob.noid_funded_slot = Some((0, 1));
+        let sol = SolObservation {
+            primary: base_snap(DEVNET_GENESIS_HASH, 100, t0, true, None, Some(1_000_000)),
+            second: Some(base_snap(DEVNET_GENESIS_HASH, 101, t0, true, None, Some(1_000_000))),
+            second_error: None,
+            single_node_ok: false,
+        };
+
+        // Missing tip_time on both nodes -> MUST return Wait (NOT LockSol)!
+        let mut n_none = noid_obs(h0 + 20, Some(10_000_000), None);
+        n_none.tip_time = None;
+        n_none.second.as_mut().unwrap().tip_time = None;
+        let d = decide(&bob, &n_none, &sol, t0 as u64);
+        assert!(matches!(d.action, SolAction::Wait { .. }), "expected Wait on missing tip_time, got {d:?}");
+        assert!(d.blockers.iter().any(|b| b.contains("tip header time unknown")), "{d:?}");
+
+        // Zero tip_time on second node only -> MUST also fail closed!
+        let mut n_zero_s2 = noid_obs(h0 + 20, Some(10_000_000), None);
+        n_zero_s2.second.as_mut().unwrap().tip_time = Some(0);
+        let d2 = decide(&bob, &n_zero_s2, &sol, t0 as u64);
+        assert!(matches!(d2.action, SolAction::Wait { .. }), "{d2:?}");
+        assert!(d2.blockers.iter().any(|b| b.contains("second Parano1d RPC tip header time unknown")), "{d2:?}");
+    }
+
+    #[test]
+    fn v082_p1_2_and_p0_1_dual_node_abort_guard_and_last_verdict() {
+        let (_, alice, mut bob) = make_pair(SolProfileName::SolDevnet, SolAsset::Sol, 5_000_000);
+        let h0 = bob.public.h_create;
+        let t0 = 1_700_000_000i64;
+        let lock_by = bob.public.lock_by_height;
+        let sol = SolObservation {
+            primary: base_snap(DEVNET_GENESIS_HASH, 100, t0, true, None, Some(1_000_000)),
+            second: Some(base_snap(DEVNET_GENESIS_HASH, 101, t0, true, None, Some(1_000_000))),
+            second_error: None,
+            single_node_ok: false,
+        };
+
+        // Primary lies tip > lock_by_height, second honestly below lock_by_height -> NEVER Aborted!
+        let mut lying_unfunded = noid_obs(h0 + 10, None, None);
+        lying_unfunded.tip = lock_by + 5;
+        let d_a = decide(&alice, &lying_unfunded, &sol, t0 as u64);
+        assert_ne!(d_a.next_phase, SolPhase::Aborted);
+        assert!(matches!(d_a.action, SolAction::Wait { .. }), "{d_a:?}");
+
+        let d_b = decide(&bob, &lying_unfunded, &sol, t0 as u64);
+        assert_ne!(d_b.next_phase, SolPhase::Aborted);
+        assert!(matches!(d_b.action, SolAction::Wait { .. }), "{d_b:?}");
+
+        // Bob in NoidFunded with primary lying tip > lock_by_height & bob_window_end -> Wait (NOT Aborted, NOT LockSol)!
+        bob.phase = SolPhase::NoidFunded;
+        bob.noid_funded_at_height = Some(h0 + 2);
+        bob.noid_funded_slot = Some((0, 1));
+        bob.noid_funded_final = true;
+        let mut lying_funded = noid_obs(h0 + 22, Some(10_000_000), None);
+        lying_funded.tip = lock_by + 50;
+        let d_b2 = decide(&bob, &lying_funded, &sol, t0 as u64);
+        assert_eq!(d_b2.next_phase, SolPhase::NoidFunded);
+        assert!(matches!(d_b2.action, SolAction::Wait { .. }), "{d_b2:?}");
+        let v = build_last_verdict(&d_b2, &lying_funded, &sol, t0 as u64);
+        assert_eq!(v.action, "wait");
+        assert_eq!(v.noid_tip, h0 + 22);
+        assert!(!v.blockers.is_empty());
+        assert_eq!(v.recommended_timelock, None);
+
+        // P0-1: Seller's 30-day timelock -> verdict records "wait" with "(I1) Bob unsafe" blocker!
+        let mut bob_unsafe = bob.clone();
+        bob_unsafe.public.sol.timelock = Some(t0 + 30 * 86_400);
+        let d_unsafe = decide(&bob_unsafe, &noid_obs(h0 + 22, Some(10_000_000), None), &sol, t0 as u64);
+        assert_eq!(d_unsafe.action.kind(), "wait");
+        let v_unsafe = build_last_verdict(&d_unsafe, &noid_obs(h0 + 22, Some(10_000_000), None), &sol, t0 as u64);
+        assert_eq!(v_unsafe.action, "wait");
+        assert!(v_unsafe.blockers.iter().any(|b| b.contains("Bob unsafe")), "{v_unsafe:?}");
+    }
+
+    #[test]
+    fn v082_phase2_p1_9_bob_claims_noid_when_primary_hides_instance_while_second_shows_open() {
+        let (secret, _, mut bob) = make_pair(SolProfileName::SolDevnet, SolAsset::Sol, 5_000_000);
+        let h0 = bob.public.h_create;
+        let t0 = 1_700_000_000i64;
+        let timelock = t0 + 3600;
+        let claimed = make_lock(
+            NATIVE_SOL_MINT,
+            5_000_000,
+            bob.public.hashlock,
+            timelock,
+            LockStatus::Claimed,
+            *secret.bytes(),
+            ESCROW_RENT_LAMPORTS,
+        );
+        let sol = SolObservation {
+            primary: base_snap(DEVNET_GENESIS_HASH, 200, t0, true, Some(claimed.clone()), Some(1_000_000)),
+            second: Some(base_snap(DEVNET_GENESIS_HASH, 200, t0, true, Some(claimed), Some(1_000_000))),
+            second_error: None,
+            single_node_ok: false,
+        };
+        bob.phase = SolPhase::SolClaimed;
+        bob.noid_funded_final = true;
+        bob.revealed_secret_hex = Some(hex::encode(secret.bytes()));
+
+        // Primary lies `instances: []` (hides funded instance), while second honestly shows it live -> ClaimNoid!
+        let mut noid = noid_obs(h0 + 30, Some(10_000_000), None);
+        noid.instances.clear();
+        noid.instance = None;
+        let d = decide(&bob, &noid, &sol, t0 as u64);
+        assert!(matches!(d.action, SolAction::ClaimNoid { .. }), "Bob must ClaimNoid via second node: {d:?}");
+        assert_eq!(d.next_phase, SolPhase::SolClaimed);
+        assert_eq!(d.observed_noid_closed_height, None);
+        assert!(d.warnings.iter().any(|w| w.contains("hides the funded instance")), "{:?}", d.warnings);
     }
 }

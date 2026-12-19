@@ -291,17 +291,17 @@ const OP_L1_FEE_PAD_NUM = 2n;
 const ARB_DUMMY_SECRET = "0x" + "11".repeat(32);
 const ARB_MAX_L1_GAS_COMPONENT = 5_000_000n;
 const ERC20_DECIMALS = 6;
-// Review V2-6: HTLCPoseidonV2.claim needs about 0.50 - 0.55 M gas and refuses below MIN_CLAIM_GAS = 540,000; the tool sends it with a limit well above
-// both, and never estimates (an estimate would send the secret to the node). Unused gas is not charged: only limit x maxFee must be in the balance.
-const POSEIDON_CLAIM_GAS_LIMIT = 1_000_000n;
+// Review V2-6 / AG EVM-M1 / Claude 01:L-1: HTLCPoseidonV2.claim hit ~689k-889k gas on Sepolia under EIP-8037
+// state-creation repricing; fixed 1,200,000 limit gives wide margin ahead of mainnet EIP-8037 without ever estimating
+// (an estimate would send the secret to the node). Unused gas is not charged.
+const POSEIDON_CLAIM_GAS_LIMIT = 1_200_000n;
 // HTLCPoseidonERC20.claim: MIN_CLAIM_GAS = 1,050,000, RECOMMENDED_CLAIM_GAS_LIMIT = 1,250,000; fixed 1.5M limit gives wide margin under EIP-8037 state-creation repricing for proxied cold ERC-20 transfer (unused gas is not charged).
 const POSEIDON_ERC20_CLAIM_GAS_LIMIT = 1_500_000n;
 // Review V2-7: claim(bytes32,bytes32) calldata = 4 + 32 + 32 bytes; the contract refuses (and the secret is already out) anything longer.
 const POSEIDON_CLAIM_CALLDATA_BYTES = 68;
-// REVIEW-6 R6-8: the sha256 claim is sent with a fixed gas limit too, and never estimated (an estimate would send the secret to the node before the claim
-// itself). HTLC.sol's claim is a hash, a storage write and one ETH transfer: the fuzz run (eth/FUZZ.md) measured at most 120,993 gas, so 200,000 clears it with
-// a wide margin and, like the poseidon limit, costs only what is used (the balance must cover limit x fee cap at signing).
-const SHA256_CLAIM_GAS_LIMIT = 200_000n;
+// REVIEW-6 R6-8 / Claude 01:L-2: sha256 claim is sent with a fixed gas limit and never estimated (would reveal secret).
+// Raised from 200,000 to 600,000 so EIP-8037 state-creation repricing (~462k to a fresh receiver on Sepolia) never OOG-reverts after publishing s.
+const SHA256_CLAIM_GAS_LIMIT = 600_000n;
 // Swap wallet, piece 2b (amendment C): the gas CEILINGS the reserve of Bob's key is computed from. The lock and the refund are estimated, not fixed, so these are not limits
 // of a transaction: they sit above what the live runs measured (poseidon lock 600,174 estimated, 583,853 mined; poseidon refund 158,608; sha256 lock 149,197 and refund 66,577
 // on the local chain) so the reserve covers them with room. The claim's gas is the fixed limit above.
@@ -337,8 +337,26 @@ const ALLOWED_CHAIN_IDS = new Set([...TESTNET_CHAIN_IDS]);
 const MAINNET_WARNING = "warning: --mainnet is in effect: this command can spend real funds on a mainnet EVM chain\n";
 const GWEI = 10n ** 9n;
 const LOG_RANGE_MAX = 5000; // blocks per eth_getLogs request: cleanly under public RPC caps; auto-splits down to LOG_RANGE_MIN
-const LOG_RANGE_MIN = 100;
-const LOG_MAX_CHUNKS = 200;
+const LOG_RANGE_MIN = 10; // AG EVM-M2: allow splitting down to 10-block windows on restrictive RPCs
+const LOG_MAX_CHUNKS = 200; // default L1 chunk cap
+function logMaxChunksForChain(chainId) {
+  if (chainId === undefined || chainId === null) return LOG_MAX_CHUNKS;
+  const id = typeof chainId === "bigint" ? chainId : BigInt(chainId);
+  if (id === 42161n || id === 421614n) return 2000; // Arbitrum One / Sepolia (~0.25s blocks)
+  if (
+    id === 10n ||
+    id === 11155420n ||
+    id === 8453n ||
+    id === 84532n ||
+    id === 56n ||
+    id === 97n ||
+    id === 137n ||
+    id === 80002n
+  ) {
+    return 500; // OP, Base, BSC, Polygon
+  }
+  return LOG_MAX_CHUNKS;
+}
 const LOG_RANGE_LIMIT_RE =
   /ranges?\s+over|block\s+range|range\s+limit|invalid\s+params|limit\s+exceeded|exceeded|too\s+large|too\s+many(?!\s+requests\b)|more\s+than|max(?:imum)?\s+(?:block\s+)?range|payload\s+too\s+large|entity\s+too\s+large|http\s*(?:status\s*|error\s*)?(?:400|413)\b|status(?:\s+code)?\s*[:=]?\s*(?:400|413)\b|server\s+response\s+(?:400|413)\b/i;
 const DEFAULT_MARGIN_S = 1800; // M_A, docs/protocol-design.md section 4.3
@@ -3793,16 +3811,63 @@ function isLogRangeLimitError(e) {
   return texts.some((t) => typeof t === "string" && LOG_RANGE_LIMIT_RE.test(t));
 }
 
-/** eth_getLogs in ranges of at most `maxRange` blocks (inclusive bounds), oldest first, with adaptive binary-split chunking down to LOG_RANGE_MIN. */
-async function getLogsChunked(provider, filter, fromBlock, toBlock, maxRange = LOG_RANGE_MAX, check = null) {
+/**
+ * eth_getLogs in ranges of at most `maxRange` blocks (inclusive bounds), with adaptive binary-split chunking
+ * down to `LOG_RANGE_MIN` (10). Failed range-split retries do NOT count against the chunk cap (AG EVM-M2).
+ * Optional 6th arg may be a `check(part, cur, end)` callback OR `{ check, maxChunks, chainId, reverse, stopOnMatch }`.
+ */
+async function getLogsChunked(provider, filter, fromBlock, toBlock, maxRange = LOG_RANGE_MAX, checkOrOpts = null) {
+  const opts = typeof checkOrOpts === "function" ? { check: checkOrOpts } : checkOrOpts || {};
+  const check = typeof opts.check === "function" ? opts.check : null;
+  const maxChunks =
+    Number.isInteger(opts.maxChunks) && opts.maxChunks > 0
+      ? opts.maxChunks
+      : logMaxChunksForChain(opts.chainId);
+  const reverse = opts.reverse === true;
+  const stopMatcher =
+    typeof opts.stopOnMatch === "function"
+      ? opts.stopOnMatch
+      : opts.stopOnMatch === true
+        ? (part) => part.length > 0
+        : null;
+
   const out = [];
   let step = Math.max(1, Number(maxRange) || LOG_RANGE_MAX);
-  let cur = fromBlock;
   let chunks = 0;
+
+  if (reverse) {
+    let curEnd = toBlock;
+    while (curEnd >= fromBlock) {
+      if (chunks >= maxChunks) {
+        throw new UserError(`eth_getLogs scan exceeded ${maxChunks} chunks (range ${fromBlock}..${toBlock}, step ${step})`);
+      }
+      const curStart = Math.max(curEnd - step + 1, fromBlock);
+      let part;
+      try {
+        part = await provider.getLogs({ ...filter, fromBlock: curStart, toBlock: curEnd });
+      } catch (e) {
+        const curSpan = curEnd - curStart + 1;
+        if (isLogRangeLimitError(e) && step > LOG_RANGE_MIN && curSpan > LOG_RANGE_MIN && curEnd > curStart) {
+          step = Math.max(LOG_RANGE_MIN, Math.floor(curSpan / 2));
+          continue;
+        }
+        throw e;
+      }
+      chunks += 1;
+      if (check) check(part, curStart, curEnd);
+      if (part.length > 0) {
+        out.push(...part);
+        if (stopMatcher && stopMatcher(part)) break;
+      }
+      curEnd = curStart - 1;
+    }
+    return out;
+  }
+
+  let cur = fromBlock;
   while (cur <= toBlock) {
-    chunks += 1;
-    if (chunks > LOG_MAX_CHUNKS) {
-      throw new UserError(`eth_getLogs scan exceeded ${LOG_MAX_CHUNKS} chunks (range ${fromBlock}..${toBlock}, step ${step})`);
+    if (chunks >= maxChunks) {
+      throw new UserError(`eth_getLogs scan exceeded ${maxChunks} chunks (range ${fromBlock}..${toBlock}, step ${step})`);
     }
     const end = Math.min(cur + step - 1, toBlock);
     let part;
@@ -3816,8 +3881,10 @@ async function getLogsChunked(provider, filter, fromBlock, toBlock, maxRange = L
       }
       throw e;
     }
+    chunks += 1;
     if (check) check(part, cur, end);
     out.push(...part);
+    if (stopMatcher && stopMatcher(part)) break;
     cur = end + 1;
   }
   return out;
@@ -3859,13 +3926,30 @@ async function resolveFromBlock(provider, contractAddr, args, latest) {
  * (`hashlock` or `lockAddr`). (The sha256 kind's pre-lock check still reads every Locked log: it has no provider-cap rule, so nobody can stop it
  * by padding. The poseidon kind uses `lockedEventsBySender`, REVIEW-7 R7-1.)
  */
-async function lockedEvents(provider, contractAddr, lockId, fromBlock, toBlock, kind = "sha256") {
+async function lockedEvents(provider, contractAddr, lockId, fromBlock, toBlock, kind = "sha256", logOpts = null) {
   const iface = htlcInterface(kind);
   const topic0 = iface.getEvent("Locked").topicHash.toLowerCase();
   const wantId = lockId ? String(lockId).toLowerCase() : null;
   const topics = [topic0];
   if (lockId) topics.push(lockId);
-  const logs = await getLogsChunked(provider, { address: contractAddr, topics }, fromBlock, toBlock, LOG_RANGE_MAX);
+  const wantAddr = String(contractAddr).toLowerCase();
+  const effectiveLogOpts =
+    logOpts && logOpts.stopOnMatch === true
+      ? {
+          ...logOpts,
+          stopOnMatch: (part) =>
+            part.some((log) => {
+              if (!log || log.removed) return false;
+              const t = (log.topics || []).map((x) => String(x).toLowerCase());
+              if (String(log.address).toLowerCase() !== wantAddr || t.length !== 4 || t[0] !== topic0) {
+                return false;
+              }
+              if (wantId !== null && t[1] !== wantId) return false;
+              return true;
+            }),
+        }
+      : logOpts;
+  const logs = await getLogsChunked(provider, { address: contractAddr, topics }, fromBlock, toBlock, LOG_RANGE_MAX, effectiveLogOpts);
   const out = [];
   for (const log of logs) {
     if (log.removed) continue;
@@ -3892,11 +3976,11 @@ async function lockedEvents(provider, contractAddr, lockId, fromBlock, toBlock, 
  * by padding the contract). Every log is checked again locally (contract, event, sender topic, lock id recomputed from its own fields), so a
  * provider that ignores the topic filter cannot slip another sender's lock in.
  */
-async function lockedEventsBySender(provider, contractAddr, sender, fromBlock, toBlock, kind = "poseidon") {
+async function lockedEventsBySender(provider, contractAddr, sender, fromBlock, toBlock, kind = "poseidon", logOpts = null) {
   const iface = htlcInterface(kind);
   const topic0 = iface.getEvent("Locked").topicHash.toLowerCase();
   const senderTopic = ethers.zeroPadValue(sender, 32).toLowerCase();
-  const logs = await getLogsChunked(provider, { address: contractAddr, topics: [topic0, null, senderTopic] }, fromBlock, toBlock, LOG_RANGE_MAX);
+  const logs = await getLogsChunked(provider, { address: contractAddr, topics: [topic0, null, senderTopic] }, fromBlock, toBlock, LOG_RANGE_MAX, logOpts);
   const out = [];
   for (const log of logs) {
     if (log.removed) continue;
@@ -3918,13 +4002,13 @@ async function lockedEventsBySender(provider, contractAddr, sender, fromBlock, t
  * log is checked again locally (contract, event, the topics asked for, the lock id recomputed from its own fields), so a provider that ignores a topic filter cannot slip another
  * party's lock in. `who` is { sender?, receiver? } (at least one). `sweep` uses it for the locks of one swap.
  */
-async function lockedEventsFor(provider, contractAddr, who, fromBlock, toBlock, kind) {
+async function lockedEventsFor(provider, contractAddr, who, fromBlock, toBlock, kind, logOpts = null) {
   if (!who.sender && !who.receiver) throw new Error("lockedEventsFor: a sender or a receiver is required");
   const iface = htlcInterface(kind);
   const topic0 = iface.getEvent("Locked").topicHash.toLowerCase();
   const senderTopic = who.sender ? ethers.zeroPadValue(who.sender, 32).toLowerCase() : null;
   const receiverTopic = who.receiver ? ethers.zeroPadValue(who.receiver, 32).toLowerCase() : null;
-  const logs = await getLogsChunked(provider, { address: contractAddr, topics: [topic0, null, senderTopic, receiverTopic] }, fromBlock, toBlock, LOG_RANGE_MAX);
+  const logs = await getLogsChunked(provider, { address: contractAddr, topics: [topic0, null, senderTopic, receiverTopic] }, fromBlock, toBlock, LOG_RANGE_MAX, logOpts);
   const out = [];
   for (const log of logs) {
     if (log.removed) continue;
@@ -4240,8 +4324,8 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
   // count, without knowing the address; and the only thing it still guarded was "an earlier lock of this sender". Locks of other senders are
   // therefore not read for poseidon kinds (`foreignLocksSameHashlock` stays empty; they cannot hurt: the lock pays only the fixed receiver).
   const events = poseidon
-    ? await lockedEventsBySender(provider, contractAddr, sender, fromBlock, blk.number, kind)
-    : await lockedEvents(provider, contractAddr, null, fromBlock, blk.number, kind);
+    ? await lockedEventsBySender(provider, contractAddr, sender, fromBlock, blk.number, kind, { chainId: target.chainId })
+    : await lockedEvents(provider, contractAddr, null, fromBlock, blk.number, kind, { chainId: target.chainId });
   const same = events.filter((e) => String(e.word).toLowerCase() === hashlock);
   const own = same.filter((e) => String(e.args.sender).toLowerCase() === sender.toLowerCase());
   const foreignLocksSameHashlock = same
@@ -4539,7 +4623,9 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     const phase2Nonce = approveRes !== null ? approveRes.resp.nonce + 1 : isFreshKey && currentAllowance === amount ? 1 : undefined;
     const phase2Fees = phase2Nonce !== undefined ? { ...fp.fees, nonce: phase2Nonce } : fp.fees;
     const rawGasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
-    const finalGas = erc20NewLockGasLimit(rawGasLimit);
+    const finalGas = erc20NewLockGasLimit(rawGasLimit, {
+      isArbitrum: Boolean(chain && chain.feeModel === "arbitrum_l1_gas"),
+    });
     let reachedBroadcast = false;
     const preSend = async (populated) => {
       if (sw !== null) checkApproval(approvedTerms, sw.intent.decided_at, args);
@@ -4600,7 +4686,8 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
     // estimated here and the record is written in the pre-send step.
     const stuckUser = findUserLockSent(target.chainId, sender, hashlock);
     if (stuckUser !== null) throw lockSentRefusal(stuckUser);
-    const gasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
+    const rawGasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
+    const gasLimit = nativeNewLockGasLimit(rawGasLimit);
     let reachedBroadcast = false;
     const preSend = async (populated) => {
       await receiverCodeCheck("just before signing");
@@ -4652,7 +4739,8 @@ async function lockChecked(provider, signer, args, sw, lockLock) {
       );
     }
     // The gas is estimated here (the same estimate execute would make), so that execute can write the record as the very last step before the broadcast.
-    const gasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
+    const rawGasLimit = await signer.estimateGas({ ...tx, ...fp.fees });
+    const gasLimit = nativeNewLockGasLimit(rawGasLimit);
     let reachedBroadcast = false;
     const preSend = async (populated) => {
       // The slow steps since the first check (the nonce reads, the gas estimate, populating the transaction) can take long on a stalled endpoint: the approval is
@@ -5007,9 +5095,9 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
     // The contract states its own floor and recommendation (views without the secret). The fixed limit must clear both.
     const c = new ethers.Contract(contractAddr, htlcInterface(kind, target.chainId), provider);
     const [minGas, recGas] = await Promise.all([c.MIN_CLAIM_GAS(), c.RECOMMENDED_CLAIM_GAS_LIMIT()]);
-    if (minGas > 540000n || recGas < 650000n || recGas > POSEIDON_CLAIM_GAS_LIMIT) {
+    if (minGas > 950_000n || recGas < 650_000n || recGas > POSEIDON_CLAIM_GAS_LIMIT) {
       throw new UserError(
-        `refusing: the contract states MIN_CLAIM_GAS ${minGas} and RECOMMENDED_CLAIM_GAS_LIMIT ${recGas}; this tool expects a floor of at most 540000 and a recommendation between 650000 and ${POSEIDON_CLAIM_GAS_LIMIT} (its fixed gas limit)`
+        `refusing: the contract states MIN_CLAIM_GAS ${minGas} and RECOMMENDED_CLAIM_GAS_LIMIT ${recGas}; this tool expects a floor of at most 950000 and a recommendation between 650000 and ${POSEIDON_CLAIM_GAS_LIMIT} (its fixed gas limit)`
       );
     }
     claimGas = POSEIDON_CLAIM_GAS_LIMIT;
@@ -5132,7 +5220,11 @@ async function claimChecked(provider, signer, args, { contractAddr, lockId, marg
   }
   // F3: the lock must be final. Find its Locked event and compare its block with the `finalized` block.
   const fromBlock = await resolveFromBlock(provider, contractAddr, args, blk.number);
-  const events = await lockedEvents(provider, contractAddr, lockId, fromBlock, blk.number, kind);
+  const events = await lockedEvents(provider, contractAddr, lockId, fromBlock, blk.number, kind, {
+    chainId: target.chainId,
+    reverse: true,
+    stopOnMatch: true,
+  });
   if (events.length !== 1) {
     throw new UserError(
       events.length === 0
@@ -5849,7 +5941,7 @@ async function sweep(provider, signer, args0) {
   const fromBlock = await resolveFromBlock(provider, contractAddr, merged, blk.number);
   if (fromBlock > blk.number) throw new UserError(`--from-block ${fromBlock} is beyond the latest block ${blk.number}`);
   const who = sw.role === "bob" ? { sender: me } : { sender: sw.bobSender, receiver: me };
-  const events = (await lockedEventsFor(provider, contractAddr, who, fromBlock, blk.number, kind)).filter((e) => String(e.word).toLowerCase() === sw.hashlock);
+  const events = (await lockedEventsFor(provider, contractAddr, who, fromBlock, blk.number, kind, { chainId: target.chainId })).filter((e) => String(e.word).toLowerCase() === sw.hashlock);
   const seen = [];
   for (const e of events) {
     const l = await fetchLock(provider, contractAddr, e.args.lockId, kind, blk.number);
@@ -6325,11 +6417,20 @@ async function estimateErc20SweepGas(provider, tokenAddr, from, to, amount, cap 
   return gas;
 }
 
-/** Signed gas limit for Phase 2 ERC-20 `newLock`: max(estimate + 20%, estimate + 35,000), capped at `LOCK_GAS_RESERVE.poseidon_erc20` unless `estimate` itself exceeds it. */
-function erc20NewLockGasLimit(estimate) {
-  const padded = (estimate * 120n + 99n) / 100n;
-  const withFloor = padded > estimate + 35_000n ? padded : estimate + 35_000n;
-  if (estimate <= LOCK_GAS_RESERVE.poseidon_erc20 && withFloor > LOCK_GAS_RESERVE.poseidon_erc20) {
+/** Signed gas limit for native `newLock`: max(estimate + 20%, estimate + 35,000) so Arbitrum Nitro L1-data ticks never OOG after writing lock-sent (AG EVM-M3). */
+function nativeNewLockGasLimit(estimate) {
+  const est = BigInt(estimate);
+  const padded = (est * 120n + 99n) / 100n;
+  return padded > est + 35_000n ? padded : est + 35_000n;
+}
+
+/** Signed gas limit for Phase 2 ERC-20 `newLock`: max(estimate + 20%, estimate + 35,000), capped at `LOCK_GAS_RESERVE.poseidon_erc20` on non-Arbitrum chains unless `estimate` exceeds it; Arbitrum Nitro lifts the 1,000,000 clamp (AG EVM-M3). */
+function erc20NewLockGasLimit(estimate, opts = {}) {
+  const est = BigInt(estimate);
+  const padded = (est * 120n + 99n) / 100n;
+  const withFloor = padded > est + 35_000n ? padded : est + 35_000n;
+  const isArbitrum = Boolean(opts && (opts.isArbitrum === true || opts.feeModel === "arbitrum_l1_gas"));
+  if (!isArbitrum && est <= LOCK_GAS_RESERVE.poseidon_erc20 && withFloor > LOCK_GAS_RESERVE.poseidon_erc20) {
     return LOCK_GAS_RESERVE.poseidon_erc20;
   }
   return withFloor;
@@ -6454,7 +6555,7 @@ async function status(provider, _signer, args) {
     throw nodeReadFailure(e, "the lock");
   }
   const topics = ["Locked", "Claimed", "Refunded"].map((n) => iface.getEvent(n).topicHash);
-  const logs = await read("the lock's events", () => getLogsChunked(provider, { address: contractAddr, topics: [topics, lockId] }, fromBlock, blk.number));
+  const logs = await read("the lock's events", () => getLogsChunked(provider, { address: contractAddr, topics: [topics, lockId] }, fromBlock, blk.number, LOG_RANGE_MAX, { chainId: target.chainId }));
   const events = [];
   let revealed = null;
   for (const log of logs) {
@@ -6698,14 +6799,14 @@ async function main(argv) {
 module.exports = {
   keygen, keygenStdout, balance, keyAddress, signMessage, verifyMessage, MESSAGE_DOMAIN, MESSAGE_DOMAINS, deploy, lock, claim, refund, send, sweep, reserve, status,
   loadSigner, checkKeyFileMode, receiverCodeVerdict, readReceiverCode, signerFromKeyText, readKeyStdin, LOCK_GAS_RESERVE, REFUND_GAS_RESERVE, TRANSFER_GAS, SWEEP_GAS_CAP, sweepGasLimit, RESERVE_FLOOR_WEI, lockedEventsFor, withMargin, computeLockIdLocal, computeLockIdErc20Local, parseArgs, UserError, explain, ALLOWED_CHAIN_IDS, MAINNET_WARNING,
-  getLogsChunked, findDeploymentBlock, readBlockTimestamp, readSecret, verifyTarget, redact, LOG_RANGE_MAX, DEFAULT_MARGIN_S, PROFILE_MAX_ETH_WEI, PROFILE_MAX_ERC20_UNITS,
+  getLogsChunked, logMaxChunksForChain, findDeploymentBlock, readBlockTimestamp, readSecret, verifyTarget, redact, LOG_RANGE_MAX, LOG_RANGE_MIN, LOG_MAX_CHUNKS, DEFAULT_MARGIN_S, PROFILE_MAX_ETH_WEI, PROFILE_MAX_ERC20_UNITS,
   appendRevealFee, readRevealFees, revealFeesPath, readRevealSidecar, readRevealSidecarOf, leftoverSidecarTmpFiles, writeRevealSidecar, revealSidecarPath, REVEAL_SIDECAR_SUFFIX, claimLockPath, CLAIM_LOCK_SUFFIX, execute, makeProvider, sendGuard,
   pidLiveness, checkProducerMemory, NO_SWAP_LOCK_WARNING,
   approvalText, approvalTermsHash, checkApproval, MAX_OBSERVATION_AGE_S, APPROVAL_FUTURE_SKEW_S, APPROVAL_FIRST_LINE, APPROVAL_V2_FIRST_LINE, lockLockPath, LOCK_LOCK_SUFFIX, lockSentPath, LOCK_SENT_SUFFIX,
   userLockSentDir, userLockSentPath, setUserLockSentHomeForTests,
   SendOutcomeError, sendOutcomeText, envProxyRefusal, boundedUrlOf,
   POSEIDON_CLAIM_GAS_LIMIT, POSEIDON_ERC20_CLAIM_GAS_LIMIT, SHA256_CLAIM_GAS_LIMIT, APPROVE_GAS_RESERVE, ERC20_SWEEP_GAS_CAP, ETH_SWEEP_GAS_RESERVE, ERC20_DECIMALS,
-  ERC20_IFACE, ALLOWED_ERC20_TOKENS, allowedErc20Tokens, tokenSymbolFor, assertAllowedErc20Token, erc20BalanceOf, erc20Allowance, erc20NewLockGasLimit, erc20SweepGasLimit, readErc20BoolView, readErc20ClaimPreflight,
+  ERC20_IFACE, ALLOWED_ERC20_TOKENS, allowedErc20Tokens, tokenSymbolFor, assertAllowedErc20Token, erc20BalanceOf, erc20Allowance, nativeNewLockGasLimit, erc20NewLockGasLimit, erc20SweepGasLimit, readErc20BoolView, readErc20ClaimPreflight,
   isPoseidonKind, isErc20Kind, LOCK_KINDS,
   RevertedTx, receiptFeeWei, feesWei, POSEIDON_CLAIM_CALLDATA_BYTES, localAddr, localLockWord, artifactCodeHash, acceptedArtifactCodeHashes, kindOf, assertPoseidonClaimCalldata, htlcInterface,
   EVM_CHAINS, MAINNET_CHAIN_IDS, TESTNET_CHAIN_IDS, chainById, chainByProfile, isMainnetChain, isMainnetProfile, erc20DecimalsFor, formatErc20Units, requiredErc20SafetyViews,

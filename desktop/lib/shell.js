@@ -24,6 +24,7 @@
 const path = require("node:path");
 const nodefs = require("node:fs");
 const nodeos = require("node:os");
+const crypto = require("node:crypto");
 const { AsyncLocalStorage } = require("node:async_hooks");
 
 const { createGuard } = require("./hardening");
@@ -601,8 +602,8 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
         vault,
         execPath: proc.execPath,
         hostScript: path.join(rootDir, "ui", "app", "lib", "maker-host.js"),
-        // a new halt of the engine: one fixed-text OS alert (notify.js rate-limits it)
-        alert: (kind) => notifier.notify(kind),
+        // Forward maker swap_id (or alert code) normalized to notify.js's SWAP_ID format so distinct swap/alarm alerts are not wrongly deduplicated (A-L1 / L-1).
+        alert: (kind, detail) => notifier.notify(kind, makerAlertSwapId(detail)),
         platform,
         withSettings: withMakerSettings,
         rpcPost: deps.post || httpPost,
@@ -934,4 +935,26 @@ function createShell({ electron, argv, version, proc = process, modules = {}, de
   return { start, trace, parseCommandLine, get window() { return windowCtl; }, get tempDir() { return tempDir; } };
 }
 
-module.exports = { createShell, parseCommandLine, updateRepoOf, updateAnswerWords, UPDATE_QUESTION, OWN_SWITCHES, REFUSED_SWITCH_NAMES, APP_ID };
+/**
+ * Normalizes a maker alert's `detail` (`{ swap_id, code }` or raw string) into a 32-hex ID accepted by `notify.js`'s `SWAP_ID`,
+ * so per-swap alerts and distinct alarm codes (e.g. `ENGINE_STOPPED`) are rate-limited independently rather than collapsed to `null`.
+ */
+function makerAlertSwapId(detail) {
+  const raw =
+    typeof detail === "string"
+      ? detail.trim()
+      : detail && typeof detail === "object" && typeof detail.swap_id === "string"
+        ? detail.swap_id.trim()
+        : "";
+  if (raw) {
+    if (/^[0-9a-f]{32}$/.test(raw)) return raw;
+    return crypto.createHash("sha256").update("maker-swap:").update(raw).digest("hex").slice(0, 32);
+  }
+  const code = detail && typeof detail === "object" && typeof detail.code === "string" ? detail.code.trim() : "";
+  if (code) {
+    return crypto.createHash("sha256").update("maker-code:").update(code).digest("hex").slice(0, 32);
+  }
+  return null;
+}
+
+module.exports = { createShell, parseCommandLine, updateRepoOf, updateAnswerWords, makerAlertSwapId, UPDATE_QUESTION, OWN_SWITCHES, REFUSED_SWITCH_NAMES, APP_ID };

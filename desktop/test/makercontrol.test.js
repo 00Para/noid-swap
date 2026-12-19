@@ -121,11 +121,18 @@ function rig(t, over = {}) {
     child.lines = [];
     child.stdin = {
       destroyed: false,
-      write(b) {
+      write(b, cb) {
         const text = Buffer.isBuffer(b) ? b.toString("utf8") : String(b);
         child.lines.push(text.includes('"secrets"') ? "<init>" : text);
         if (text.includes('"secrets"')) child.initFields = JSON.parse(text.replace(/,"secrets":\{.*$/s, "}")); // public fields only
+        if (text.includes('"op":"pause"') && text.includes('"drain"') && !child.holdDrainStatus) {
+          child.say({ activeSwaps: Array.isArray(child.fakeActiveSwaps) ? child.fakeActiveSwaps : [] });
+        }
+        if (text.includes('"op":"status"') && !child.holdDrainStatus) {
+          child.say({ activeSwaps: Array.isArray(child.fakeActiveSwaps) ? child.fakeActiveSwaps : [] });
+        }
         if (text.includes('"op":"stop"')) setImmediate(() => child.emit("exit", 0));
+        if (typeof cb === "function") cb();
       },
     };
     child.kill = () => setImmediate(() => child.emit("exit", null));
@@ -2339,4 +2346,544 @@ test("M1: retiredVaults() probes noidDataDir safely and recoverRetiredVault() ha
   assert.ok(retryCall.args.includes("--retry-pending"));
   assert.equal(retryCall.args.includes("--passphrase-stdin"), false);
   assert.equal(retryCall.opts.timeoutMs, 240_000);
+});
+
+// =========================================================================
+// v0.8.2 Security & Reliability Fixes (P1-6, P1-7, P1-8, P2 A-M1..M3, M-3..M-5)
+// =========================================================================
+
+test("v0.8.2 P1-6 (A-H1): syncRetiredVault(), auto-sync on pending retired vaults, retry-pending expiry sync, and archiveRetiredVault()", async (t) => {
+  let nowMs = 1_800_500_000_000;
+  let liveVaultBalance = "0";
+  const rpcPost = async (_url, body) => {
+    if (body && body.method === "paranoid_getObjectInstances") {
+      return { jsonrpc: "2.0", id: 1, result: { slots: liveVaultBalance === "0" ? [] : [{ slot_index: 1, value: liveVaultBalance, empty: false }] } };
+    }
+    return { jsonrpc: "2.0", id: 1, result: [] };
+  };
+  const syncCalls = [];
+  let syncMode = "clear-expired";
+  const r = rig(t, {
+    now: () => nowMs,
+    rpcPost,
+    run: async (_bin, args) => {
+      if (args[0] === "mm-vault" && args[1] === "sync") {
+        const vp = args[args.indexOf("--vault") + 1];
+        syncCalls.push(args.slice());
+        const v = JSON.parse(fs.readFileSync(vp, "utf8"));
+        if (syncMode === "clear-expired") {
+          v.pending_tx = null;
+          v.closed = false;
+          fs.writeFileSync(vp, JSON.stringify(v));
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, closed: false, busy_pending_tx: false, cleared_pending_txid: "aa".repeat(32), reconciled_action: "cleared_expired_pending_tx" }),
+            stderr: "",
+          };
+        }
+        if (syncMode === "finalize-close") {
+          v.pending_tx = null;
+          v.closed = true;
+          v.current_balance_micronoid = 0;
+          fs.writeFileSync(vp, JSON.stringify(v));
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, closed: true, busy_pending_tx: false, confirmed_txid: "bb".repeat(32), reconciled_action: "confirmed_recover" }),
+            stderr: "",
+          };
+        }
+        if (syncMode === "still-awaiting") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, closed: false, busy_pending_tx: true, pending_txid: "cc".repeat(32), reconciled_action: "awaiting_recover_finality" }),
+            stderr: "",
+          };
+        }
+        return { code: 1, stdout: "", stderr: `sync error at ${vp} https://user:pw@rpc.example/key` };
+      }
+      if (args[0] === "mm-vault" && args[1] === "recover" && args.includes("--retry-pending")) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "pending recover aaaa validity window expired (next block 500200 > effective_last_valid_height 500144); wait for finality and run `mm-vault sync`",
+        };
+      }
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+  });
+
+  fs.mkdirSync(r.ctl.paths.vaultRetired, { recursive: true, mode: 0o700 });
+  const mkVault = (id, extra = {}) => ({
+    schema: "no1d-mm-vault-state-v1",
+    vault_id: id,
+    params: { start_height: TIP - 5000, period_blocks: 2880, recover_at: TIP - 10, recovery_key_hex: COLD, spending_key_hex: HOT, budget_micronoid: 100_000_000, max_payout_micronoid: 10_000_000 },
+    initial_root_address: "o1" + "a".repeat(58),
+    current_root_address: "o1" + "b".repeat(58),
+    initial_opening_hex: "11".repeat(32),
+    current_opening_hex: "11".repeat(32),
+    current_balance_micronoid: 10_000_000,
+    closed: false,
+    pending_tx: { kind: "recover", txid: "aa".repeat(32) },
+    ...extra,
+  });
+
+  // 1. Path traversal / bad filename rejected by syncRetiredVault & archiveRetiredVault
+  for (const bad of ["../escape.json", "a/b.json", "bad.maker-state.json", "notjson.txt", ""]) {
+    await assert.rejects(r.ctl.syncRetiredVault(bad), (e) => e instanceof mc.MakerControlError && e.status === 400);
+    await assert.rejects(r.ctl.archiveRetiredVault(bad), (e) => e instanceof mc.MakerControlError && e.status === 400);
+  }
+
+  // 2. Auto-sync in retiredVaults() runs mm-vault sync on hasPendingTx && !closed and refreshes state; rate-limited for 45s
+  const pendingFile = path.join(r.ctl.paths.vaultRetired, "pending-auto.json");
+  fs.writeFileSync(pendingFile, JSON.stringify(mkVault("v-pending-auto")));
+  syncMode = "still-awaiting";
+  let list = await r.ctl.retiredVaults();
+  assert.equal(syncCalls.length, 1, "retiredVaults() auto-syncs pending retired vault");
+  assert.ok(syncCalls[0].includes("--require-dual-node"));
+  assert.equal(list.vaults[0].hasPendingTx, true);
+
+  // Within 45s TTL, repeated poll does NOT re-run mm-vault sync
+  nowMs += 10_000;
+  await r.ctl.retiredVaults();
+  assert.equal(syncCalls.length, 1, "auto-sync is rate-limited within 45s TTL");
+
+  // After TTL expires, sync clears expired pending_tx -> hasPendingTx flips false
+  nowMs += 40_000;
+  syncMode = "clear-expired";
+  list = await r.ctl.retiredVaults();
+  assert.equal(syncCalls.length, 2);
+  assert.equal(list.vaults[0].hasPendingTx, false, "cleared expired pending_tx unlocks recovery UI");
+  assert.equal(list.vaults[0].closed, false);
+
+  // 3. Explicit syncRetiredVault() reconciles and scrubs errors
+  fs.writeFileSync(pendingFile, JSON.stringify(mkVault("v-pending-auto")));
+  syncMode = "finalize-close";
+  const syncOut = await r.ctl.syncRetiredVault("pending-auto.json");
+  assert.equal(syncOut.ok, true);
+  assert.equal(syncOut.closed, true);
+  assert.equal(syncOut.hasPendingTx, false);
+  assert.equal(syncOut.reconciledAction, "confirmed_recover");
+
+  syncMode = "fail";
+  await assert.rejects(
+    r.ctl.syncRetiredVault("pending-auto.json"),
+    (e) => e instanceof mc.MakerControlError && e.status === 502 && !e.message.includes(r.dataDir) && !e.message.includes("rpc.example"),
+  );
+
+  // 4. retry-pending expiry automatically runs mm-vault sync and clears expired pending tx
+  const retryFile = path.join(r.ctl.paths.vaultRetired, "retry-expired.json");
+  fs.writeFileSync(retryFile, JSON.stringify(mkVault("v-retry-expired")));
+  syncMode = "clear-expired";
+  const retryCleared = await r.ctl.recoverRetiredVault("retry-expired.json", { mode: "retry-pending" });
+  assert.equal(retryCleared.ok, true);
+  assert.equal(retryCleared.synced, true);
+  assert.equal(retryCleared.pendingCleared, true);
+  assert.equal(retryCleared.closed, false);
+
+  // retry-pending when still awaiting finality throws calm 409
+  fs.writeFileSync(retryFile, JSON.stringify(mkVault("v-retry-expired")));
+  syncMode = "still-awaiting";
+  await assert.rejects(
+    r.ctl.recoverRetiredVault("retry-expired.json", { mode: "retry-pending" }),
+    (e) => e instanceof mc.MakerControlError && e.status === 409 && /18-block finality/i.test(e.message),
+  );
+
+  // 5. archiveRetiredVault(): refuses pending or non-zero unclosed vaults; moves closed / verified-zero vault + sidecars to archived/
+  await assert.rejects(
+    r.ctl.archiveRetiredVault("retry-expired.json"),
+    (e) => e instanceof mc.MakerControlError && e.status === 409 && /pending/i.test(e.message),
+  );
+  const zeroFile = path.join(r.ctl.paths.vaultRetired, "swept-zero.json");
+  const zeroSidecar1 = path.join(r.ctl.paths.vaultRetired, "swept-zero.maker-state.json");
+  const zeroSidecar2 = path.join(r.ctl.paths.vaultRetired, "swept-zero.json.successors.jsonl");
+  fs.writeFileSync(zeroFile, JSON.stringify(mkVault("v-swept-zero", { pending_tx: null, closed: false })));
+  fs.writeFileSync(zeroSidecar1, "{}");
+  fs.writeFileSync(zeroSidecar2, "");
+
+  liveVaultBalance = "5000000";
+  await assert.rejects(
+    r.ctl.archiveRetiredVault("swept-zero.json"),
+    (e) => e instanceof mc.MakerControlError && e.status === 409 && /non-zero/i.test(e.message),
+  );
+
+  liveVaultBalance = "0";
+  const archRes = await r.ctl.archiveRetiredVault("swept-zero.json");
+  assert.deepEqual(archRes, { ok: true, archived: "swept-zero.json" });
+  assert.equal(fs.existsSync(zeroFile), false);
+  assert.equal(fs.existsSync(zeroSidecar1), false);
+  assert.equal(fs.existsSync(zeroSidecar2), false);
+  assert.ok(fs.existsSync(path.join(r.ctl.paths.vaultRetired, "archived", "swept-zero.json")));
+  assert.ok(fs.existsSync(path.join(r.ctl.paths.vaultRetired, "archived", "swept-zero.maker-state.json")));
+  assert.ok(fs.existsSync(path.join(r.ctl.paths.vaultRetired, "archived", "swept-zero.json.successors.jsonl")));
+});
+
+test("v0.8.2 P1-7 (A-H2): startHost() zero-fills init secret buffer only in async stdin.write callback (and in finally on sync throw)", async (t) => {
+  let capturedBuf = null;
+  let flushWrite = null;
+  const r = rig(t, {
+    spawn: (bin, args) => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      child.stdin = new EventEmitter();
+      child.stdin.destroyed = false;
+      child.stdin.write = (buf, cb) => {
+        capturedBuf = buf;
+        flushWrite = () => cb();
+        return true;
+      };
+      return child;
+    },
+  });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  assert.ok(Buffer.isBuffer(capturedBuf), "init line passed as Buffer");
+  assert.equal(capturedBuf.every((b) => b === 0), false, "buffer MUST NOT be zeroed synchronously while async write is in flight");
+  assert.ok(capturedBuf.toString("utf8").includes('"secrets":{'), "secrets intact until write callback fires");
+  flushWrite();
+  assert.equal(capturedBuf.every((b) => b === 0), true, "buffer zero-filled inside write callback");
+
+  // Synchronous throw in stdin.write -> finally zeroes buffer immediately and cleans up host
+  let thrownBuf = null;
+  let killed = false;
+  const rThrow = rig(t, {
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {
+        killed = true;
+      };
+      child.stdin = new EventEmitter();
+      child.stdin.destroyed = false;
+      child.stdin.write = (buf) => {
+        thrownBuf = buf;
+        throw new Error("EPIPE sync");
+      };
+      return child;
+    },
+  });
+  const { hash: h2 } = await rThrow.ctl.setDraft(draft);
+  await assert.rejects(rThrow.ctl.requestLive(h2), /EPIPE sync/);
+  assert.ok(Buffer.isBuffer(thrownBuf));
+  assert.equal(thrownBuf.every((b) => b === 0), true, "sync throw before handoff zero-fills buffer in finally");
+  assert.equal(killed, true);
+  assert.equal(rThrow.ctl.status().engineRunning, false);
+});
+
+test("v0.8.2 P1-8 (A-H3 / M-6): error listeners on host, host.stdin, producer, and try/catch guarded restart timers", async (t) => {
+  const timers = [];
+  const alerts = [];
+  let failNextSecret = false;
+  let failNextProducerSpawn = false;
+  const children = [];
+  const r = rig(t, {
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return { unref() {} };
+    },
+    alert: (kind, detail) => alerts.push({ kind, detail }),
+    vault: {
+      makerSecrets: () => {
+        if (failNextSecret) throw new Error("vault locked at /Users/cash/secret");
+        return require("../lib/derive").makerSecrets(Buffer.alloc(32, 7));
+      },
+    },
+    spawn: (bin, args) => {
+      if (bin === "swap-cli" && failNextProducerSpawn) throw new Error("ENOENT /opt/swap-cli");
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child.stdin.destroyed = false;
+      child.stdin.write = (b, cb) => {
+        if (typeof cb === "function") cb();
+      };
+      child.kill = () => {};
+      children.push({ bin, args, child });
+      return child;
+    },
+  });
+
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const hostChild = children.find((c) => c.bin === "electron").child;
+  const prodChild = children.find((c) => c.bin === "swap-cli").child;
+
+  assert.ok(hostChild.listenerCount("error") >= 1, "host child has error listener");
+  assert.ok(hostChild.stdin.listenerCount("error") >= 1, "host stdin has error listener");
+  assert.ok(prodChild.listenerCount("error") >= 1, "producer child has error listener");
+
+  // Emitting EPIPE on host.stdin must NOT throw
+  assert.doesNotThrow(() => hostChild.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" })));
+
+  // Emitting error on producer handles cleanly and schedules backoff restart; throwing inside producer restart timer does NOT crash
+  assert.doesNotThrow(() => prodChild.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" })));
+  assert.match(r.ctl.status().producerLastExit, /ENOENT/);
+  failNextProducerSpawn = true;
+  assert.doesNotThrow(() => timers.at(-1).fn());
+  failNextProducerSpawn = false;
+
+  // Emitting error on host schedules restart; throwing inside host restart timer does NOT crash, disarms, and fires alarm
+  assert.doesNotThrow(() => hostChild.emit("error", Object.assign(new Error("spawn ENOENT /usr/bin/electron"), { code: "ENOENT" })));
+  const restartTimer = timers.at(-1);
+  assert.equal(restartTimer.ms, 3000);
+  failNextSecret = true;
+  assert.doesNotThrow(() => restartTimer.fn());
+  assert.equal(r.ctl.status().armed, false, "failed restart timer cleanly disarms");
+  assert.doesNotMatch(r.ctl.status().lastError, /\/Users\/cash/);
+  assert.ok(alerts.some((a) => a.kind === "alarm" && a.detail && a.detail.code === "ENGINE_STOPPED"), "failed restart fires alarm");
+});
+
+test("v0.8.2 P2 (A-M1): drain() queries fresh host status instead of trusting stale 5s cache, and checks disk when !host", async (t) => {
+  const r = rig(t);
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const host = r.spawns.find((s) => s.bin === "electron").child;
+
+  // Stale cached status says 0 active swaps
+  host.say({ activeSwaps: [] });
+  // Meanwhile a brand-new swap was accepted on the host 1 second ago
+  host.fakeActiveSwaps = [{ swap_id: "aa".repeat(16), asset: "ETH", network: "sepolia", phase: "funding_final", funded: true, fill_noid_micro: "1000000" }];
+
+  const drainOut = await r.ctl.drain();
+  assert.equal(r.ctl.status().engineRunning, true, "drain() must NOT stop host while fresh status reports an active swap");
+  assert.equal(r.ctl.status().draining, true);
+  assert.equal(host.lines.some((l) => l.includes('"op":"stop"')), false, "must NOT send op:stop while swap active");
+  assert.ok(drainOut.drainEtaSeconds > 0);
+
+  // Once the swap actually finishes, host status with [] disarms and stops
+  host.say({ activeSwaps: [] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(r.ctl.status().engineRunning, false);
+  assert.equal(r.ctl.status().armed, false);
+
+  // When !host, drain() fails closed if executorState has an active swap or is unreadable, and disarms when 0 on disk
+  const r2 = rig(t, {
+    setTimeout: () => ({ unref() {} }),
+  });
+  const { hash: h2 } = await r2.ctl.setDraft(draft);
+  await r2.ctl.requestLive(h2);
+  const host2 = r2.spawns.find((s) => s.bin === "electron").child;
+  fs.writeFileSync(r2.ctl.paths.executorState, JSON.stringify({ activeSwaps: { s1: { swap_id: "s1", terminal_phase: null } } }));
+  host2.emit("exit", 1); // host is now null (waiting on restart timer), armedHash still set
+  const dDiskActive = await r2.ctl.drain();
+  assert.equal(r2.ctl.status().armed, true, "must NOT disarm when !host and active swap exists on disk");
+  assert.ok(dDiskActive.drainEtaSeconds > 0);
+
+  // Corrupt state also fails closed
+  fs.writeFileSync(r2.ctl.paths.executorState, "{corrupt");
+  await r2.ctl.drain();
+  assert.equal(r2.ctl.status().armed, true, "must NOT disarm when !host and executorState is unreadable");
+
+  // 0 active swaps on disk -> disarms cleanly
+  fs.writeFileSync(r2.ctl.paths.executorState, JSON.stringify({ activeSwaps: { s1: { swap_id: "s1", terminal_phase: "settled" } } }));
+  const dDiskEmpty = await r2.ctl.drain();
+  assert.equal(r2.ctl.status().armed, false);
+  assert.equal(dDiskEmpty.drainEtaSeconds, 0);
+});
+
+test("v0.8.2 P2 (Claude 03:M-4): clearHalt() cancels pending 3s restart timer and never spawns a second orphaned engine", async (t) => {
+  const timers = [];
+  let releaseClearTool = null;
+  const r = rig(t, {
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return { unref() {} };
+    },
+  });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const hosts = () => r.spawns.filter((s) => s.bin === "electron");
+  assert.equal(hosts().length, 1);
+
+  // Host crashes -> schedules 3s restart timer while host === null
+  hosts()[0].child.emit("exit", 1);
+  assert.equal(r.ctl.status().engineRunning, false);
+  const pendingTimer = timers.at(-1);
+  assert.equal(pendingTimer.ms, 3000);
+
+  // Hold maker-executor-cli.js --clear-halt in flight and fire the old 3s restart timer mid-flight
+  r.hooks.run = async (_bin, args) => {
+    if (args.includes("--clear-halt")) {
+      await new Promise((resolve) => {
+        releaseClearTool = resolve;
+      });
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return undefined;
+  };
+  const clearP = r.ctl.clearHalt(hash);
+  await new Promise((res) => setImmediate(res));
+  assert.ok(typeof releaseClearTool === "function", "clear-halt tool is in flight");
+  pendingTimer.fn(); // stale 3s restart timer fires while clearHalt runs!
+  assert.equal(hosts().length, 1, "stale restart timer MUST NOT spawn a second engine while clearHalt runs");
+  releaseClearTool();
+  const clearRes = await clearP;
+  assert.deepEqual(clearRes, { ok: true });
+  assert.equal(hosts().length, 2, "exactly one fresh engine spawned after clearHalt");
+  assert.equal(r.ctl.status().engineRunning, true);
+});
+
+test("v0.8.2 P2 (Claude 03:M-3): crash counter decays across healthy window; 6 rapid crashes fire alarm notification", async (t) => {
+  let nowMs = 1_800_000_000_000;
+  const timers = [];
+  const alerts = [];
+  const r = rig(t, {
+    now: () => nowMs,
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return { unref() {} };
+    },
+    alert: (kind, detail) => alerts.push({ kind, detail }),
+  });
+  const { hash } = await r.ctl.setDraft(draft);
+  await r.ctl.requestLive(hash);
+  const hosts = () => r.spawns.filter((s) => s.bin === "electron");
+
+  // 6 isolated exits spaced 15 minutes apart (> 10-min window): NEVER disarms and fires zero ENGINE_STOPPED alarms
+  for (let i = 0; i < 6; i += 1) {
+    nowMs += 15 * 60 * 1000;
+    hosts().at(-1).child.emit("exit", 1);
+    assert.equal(r.ctl.status().armed, true, `isolated exit #${i + 1} stays armed`);
+    timers.at(-1).fn();
+    assert.equal(r.ctl.status().engineRunning, true);
+  }
+  assert.equal(alerts.filter((a) => a.kind === "alarm").length, 0, "isolated exits across healthy windows do not trigger crash-loop alarm");
+
+  // Healthy uptime >= 10 minutes resets the window cleanly before the rapid-crash burst
+  nowMs += 15 * 60 * 1000;
+  hosts().at(-1).child.say({ activeSwaps: [], halted: false });
+
+  // 6 rapid exits within 10 minutes: first 5 restart, 6th disarms and fires urgent alarm notification
+  for (let i = 0; i < 5; i += 1) {
+    nowMs += 10_000;
+    hosts().at(-1).child.emit("exit", 1);
+    assert.equal(r.ctl.status().armed, true, `rapid exit #${i + 1} restarts`);
+    timers.at(-1).fn();
+  }
+  nowMs += 10_000;
+  hosts().at(-1).child.emit("exit", 1);
+  assert.equal(r.ctl.status().armed, false, "6th rapid exit within window disarms");
+  assert.equal(r.ctl.status().engineRunning, false);
+  const crashAlarm = alerts.find((a) => a.kind === "alarm" && a.detail && a.detail.code === "ENGINE_STOPPED");
+  assert.ok(crashAlarm, "6th rapid exit fires alarm notification");
+});
+
+test("v0.8.2 P2 (A-M3 / M-5): retiredVaults() filters sidecars before slicing and sorts newest-first deterministically", async (t) => {
+  const r = rig(t);
+  fs.mkdirSync(r.ctl.paths.vaultRetired, { recursive: true, mode: 0o700 });
+  const mkVault = (id, recoverAt) => ({
+    schema: "no1d-mm-vault-state-v1",
+    vault_id: id,
+    params: { start_height: recoverAt - 2880, period_blocks: 2880, recover_at: recoverAt, recovery_key_hex: COLD, spending_key_hex: HOT, budget_micronoid: 100_000_000, max_payout_micronoid: 10_000_000 },
+    initial_root_address: "o1" + "a".repeat(58),
+    current_root_address: "o1" + "b".repeat(58),
+    current_balance_micronoid: 5_000_000,
+    closed: false,
+    pending_tx: null,
+  });
+
+  // Create 240 sidecar files (which previously filled the 200-entry readdir slice!) + 40 real retired vaults
+  for (let i = 0; i < 40; i += 1) {
+    const base = `maker-sepolia-500000-${1_700_000_000_000 + i}`;
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.json`), JSON.stringify(mkVault(`v-${i}`, TIP - 10)));
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.maker-state.json`), "{}");
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.maker-config.json`), "{}");
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.maker-ui.json`), "{}");
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.json.lock`), "");
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.json.successors.jsonl`), "");
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.json.vault-fund.abc.done.json`), "{}");
+  }
+  const res40 = await r.ctl.retiredVaults();
+  assert.equal(res40.vaults.length, 40, "all 40 real retired vaults returned despite 240 companion files");
+  assert.equal(res40.truncated, undefined);
+
+  // Adding 165 more real vaults (205 total) truncates to the 200 newest deterministically
+  for (let i = 40; i < 205; i += 1) {
+    const base = `maker-sepolia-500000-${1_700_000_000_000 + i}`;
+    fs.writeFileSync(path.join(r.ctl.paths.vaultRetired, `${base}.json`), JSON.stringify(mkVault(`v-${i}`, TIP - 10)));
+  }
+  const res205 = await r.ctl.retiredVaults();
+  assert.equal(res205.vaults.length, 200);
+  assert.equal(res205.truncated, true);
+  assert.equal(res205.totalVaults, 205);
+  assert.ok(res205.vaults.some((v) => v.vaultId === "v-204"), "newest vault kept");
+  assert.equal(res205.vaults.some((v) => v.vaultId === "v-0"), false, "oldest vault past 200 dropped");
+});
+
+test("v0.8.2 P2 (A-M2): probeMatchedLocalWallet() preserves valid wallet.key active_index > 64 up to 100000 and rejects invalid indices", async (t) => {
+  const rBase = rig(t);
+  fs.mkdirSync(rBase.ctl.paths.vaultRetired, { recursive: true, mode: 0o700 });
+  const noidDir = path.join(rBase.dataDir, "noid-high-idx");
+  fs.mkdirSync(noidDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(noidDir, "wallet.key"), Buffer.alloc(48, 5));
+  fs.writeFileSync(
+    path.join(rBase.ctl.paths.vaultRetired, "high-idx.json"),
+    JSON.stringify({
+      schema: "no1d-mm-vault-state-v1",
+      vault_id: "v-high-idx",
+      params: { start_height: TIP - 5000, period_blocks: 2880, recover_at: TIP - 10, recovery_key_hex: COLD, spending_key_hex: HOT, budget_micronoid: 100_000_000, max_payout_micronoid: 10_000_000 },
+      initial_root_address: "o1" + "a".repeat(58),
+      current_root_address: "o1" + "b".repeat(58),
+      current_balance_micronoid: 10_000_000,
+      closed: false,
+      pending_tx: null,
+    }),
+  );
+
+  let reportedIndex = 120;
+  const recoverArgsSeen = [];
+  const ctl = mc.createMakerControl({
+    ...rBase.deps,
+    noidDataDir: () => noidDir,
+    askColdKeyConfirm: async () => true,
+    run: async (_bin, args) => {
+      if (args[0] === "mm-vault" && args[1] === "match-wallet") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ ok: true, recovery_address: COLD, unique: true, matches: [{ kind: "noid-key", filename: "wallet.key", index: reportedIndex }] }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "mm-vault" && args[1] === "recover") {
+        recoverArgsSeen.push(args.slice());
+        return { code: 0, stdout: JSON.stringify({ ok: true, txid: "f".repeat(64), swept_micronoid: 10_000_000 }), stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    },
+  });
+
+  // active_index = 120 (> 64) preserved and passed as --recovery-index 120
+  const list120 = await ctl.retiredVaults();
+  assert.equal(list120.vaults[0].hasMatchedLocalWallet, true);
+  await ctl.recoverRetiredVault("high-idx.json");
+  assert.equal(recoverArgsSeen.at(-1)[recoverArgsSeen.at(-1).indexOf("--recovery-index") + 1], "120");
+
+  // active_index = 100000 (WalletKey::MAX_PREFERRED_INDEX) also preserved
+  reportedIndex = 100_000;
+  await ctl.recoverRetiredVault("high-idx.json");
+  assert.equal(recoverArgsSeen.at(-1)[recoverArgsSeen.at(-1).indexOf("--recovery-index") + 1], "100000");
+
+  // Invalid indices (-1, 100001, "abc") are rejected rather than coerced to null
+  for (const badIdx of [-1, 100_001, "abc", 1.5]) {
+    reportedIndex = badIdx;
+    const ctlBad = mc.createMakerControl({
+      ...rBase.deps,
+      noidDataDir: () => noidDir,
+      run: async (_bin, args) => {
+        if (args[0] === "mm-vault" && args[1] === "match-wallet") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, recovery_address: COLD, unique: true, matches: [{ kind: "noid-key", filename: "wallet.key", index: badIdx }] }),
+            stderr: "",
+          };
+        }
+        return { code: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const badList = await ctlBad.retiredVaults();
+    assert.equal(badList.vaults[0].hasMatchedLocalWallet, false, `invalid index ${String(badIdx)} must be rejected, not coerced to null`);
+  }
 });

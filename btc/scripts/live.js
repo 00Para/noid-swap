@@ -82,9 +82,67 @@ const NETWORK_NAME = 'signet'; // the default network (backwards compatible expo
 const NETWORK = resolveNetwork(NETWORK_NAME);
 /** Alice must not broadcast her claim once the tip is within this many blocks of T_b (design §3.3 step 10'). */
 const CLAIM_CUTOFF_BLOCKS = 6;
-/** Bob's lock should leave Alice at least this many blocks (design §3.3 step 9'). */
+/** Bob's lock must leave Alice at least this many blocks (design §3.3 step 9'; matches btc_params). */
 const MIN_LOCK_BLOCKS = 12;
-const MAX_LOCK_BLOCKS = 4320; // ~30 days: anything longer is almost certainly a typo
+const BTC_PROFILE_MIN_LOCK_BLOCKS = Object.freeze({
+  'btc-mainnet': 12,
+  'btc-signet': 12,
+  'btc-regtest': 5,
+});
+/** Profile maximum BTC locktime spans (`t_b_offset_blocks` in `swap-cli/src/btc_params.rs`). */
+const BTC_PROFILE_MAX_LOCK_BLOCKS = Object.freeze({
+  'btc-mainnet': 24,
+  'btc-signet': 18,
+  'btc-regtest': 12,
+});
+const BTC_NETWORK_MAX_LOCK_BLOCKS = Object.freeze({
+  mainnet: 24,
+  signet: 18,
+  regtest: 12,
+});
+const MAX_LOCK_BLOCKS = 24; // Hard upper bound matching BTC_MAINNET.t_b_offset_blocks (never allow 4,320-block trap)
+
+function resolveLockBlockBounds(sw, net) {
+  const profile = sw && typeof sw.profile === 'string' ? sw.profile.trim().toLowerCase() : '';
+  const netName = net && typeof net.name === 'string' ? net.name.trim().toLowerCase() : 'signet';
+  const maxBlocks = Object.prototype.hasOwnProperty.call(BTC_PROFILE_MAX_LOCK_BLOCKS, profile)
+    ? BTC_PROFILE_MAX_LOCK_BLOCKS[profile]
+    : Object.prototype.hasOwnProperty.call(BTC_NETWORK_MAX_LOCK_BLOCKS, netName)
+      ? BTC_NETWORK_MAX_LOCK_BLOCKS[netName]
+      : MAX_LOCK_BLOCKS;
+  const minBlocks = Object.prototype.hasOwnProperty.call(BTC_PROFILE_MIN_LOCK_BLOCKS, profile)
+    ? BTC_PROFILE_MIN_LOCK_BLOCKS[profile]
+    : netName === 'regtest'
+      ? 5
+      : MIN_LOCK_BLOCKS;
+  return { minBlocks, maxBlocks, label: profile || netName };
+}
+
+/**
+ * Atomically update `observed_funding_txid` and `observed_funding_vout` in a `BtcSwapFile`
+ * after a successful RBF `lock --replace --send` broadcast so Bob tracks T2 immediately (P1-1).
+ */
+function updateSwapFileFundingOutpoint(swapFilePath, { hashlock, txid, vout }) {
+  const abs = path.resolve(swapFilePath);
+  const st = fs.lstatSync(abs);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new UserError(`refusing to update non-regular or symlink swap file ${abs}`);
+  }
+  const raw = JSON.parse(fs.readFileSync(abs, 'utf8'));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.chain !== 'btc') {
+    throw new UserError(`cannot update outpoint: ${abs} is not a BTC swap file`);
+  }
+  const fileHash = raw.public && typeof raw.public.hashlock === 'string'
+    ? raw.public.hashlock.replace(/^0x/i, '').toLowerCase()
+    : '';
+  if (!fileHash || fileHash !== String(hashlock).replace(/^0x/i, '').toLowerCase()) {
+    throw new UserError(`cannot update outpoint: ${abs} hashlock disagrees with replacement tx`);
+  }
+  raw.observed_funding_txid = txidArg('replacement txid', txid);
+  raw.observed_funding_vout = uint('replacement vout', vout, { min: 0 });
+  writeAtomic0600(abs, JSON.stringify(raw, null, 2) + '\n');
+  return { file: abs, txid: raw.observed_funding_txid, vout: raw.observed_funding_vout };
+}
 /** Alice's claim needs the funding at least this deep (design §3.3 step 9': k_fund = 3). */
 const K_FUND = 3;
 /** BIP-125 incremental relay fee: a replacement must pay this many sat/vB more (new size) than the one it replaces. */
@@ -1099,8 +1157,10 @@ function bindSwap(rawArgs, kind, net) {
         throw new UserError(`refusing to claim BTC: swap file phase is "${sw.phase}", expected "btc_locked"${args.replace ? ' or "btc_claimed"' : ''}`);
       }
     } else if (kind === 'refund') {
-      if (sw.phase !== 'btc_locked') {
-        throw new UserError(`refusing to refund BTC: swap file phase is "${sw.phase}", expected "btc_locked"`);
+      if (sw.phase !== 'btc_locked' && sw.phase !== 'btc_claimed') {
+        throw new UserError(
+          `refusing to refund BTC: swap file phase is "${sw.phase}", expected "btc_locked" or "btc_claimed"`
+        );
       }
     }
     const expectedIntent = BTC_INTENT_FOR_CMD[kind];
@@ -1368,10 +1428,18 @@ async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate, net) {
   if (blocksToLocktime < 1) {
     throw new UserError(`--locktime ${fields.locktime} is not above the current tip ${tipInfo.maxTipHeight}; refusing to bump an already-expired lock`);
   }
-  const warnings = [...clientDowngradeWarnings(client)];
-  if (blocksToLocktime < MIN_LOCK_BLOCKS) {
-    warnings.push(`only ${blocksToLocktime} blocks to the locktime; the design wants T_b - tip >= ${MIN_LOCK_BLOCKS} (Alice will refuse)`);
+  const { minBlocks: minLockBlocks, maxBlocks: maxLockBlocks, label: boundLabel } = resolveLockBlockBounds(sw, net);
+  if (blocksToLocktime > maxLockBlocks) {
+    throw new UserError(
+      `--locktime ${fields.locktime} is ${blocksToLocktime} blocks away (> ${boundLabel} profile maximum ${maxLockBlocks} blocks); refusing unsafe locktime (looks like a typo)`
+    );
   }
+  if (blocksToLocktime < minLockBlocks) {
+    throw new UserError(
+      `--locktime ${fields.locktime} leaves only ${blocksToLocktime} blocks above tip ${tipInfo.maxTipHeight} (< minimum ${minLockBlocks} blocks required for ${boundLabel}); refusing`
+    );
+  }
+  const warnings = [...clientDowngradeWarnings(client)];
 
   let oldMeta;
   let oldHex;
@@ -1696,6 +1764,19 @@ async function replaceFundingLock(ctx, client, args, sw, kp, maxFeeRate, net) {
       ) + '\n'
     );
   }
+  if (sw && sw.chain === 'btc' && sw.file) {
+    try {
+      updateSwapFileFundingOutpoint(sw.file, {
+        hashlock: swapHashlock,
+        txid: built.txid,
+        vout: built.vout,
+      });
+      out.swapOutpointUpdated = true;
+    } catch (e) {
+      out.swapOutpointUpdated = false;
+      warnings.push(`replacement tx ${built.txid}:${built.vout} was broadcast, but updating swap file outpoint failed: ${e.message}`);
+    }
+  }
   out.sent = true;
   return out;
 }
@@ -1754,9 +1835,18 @@ async function lock(ctx, args0) {
   const tipHeight = tipInfo.tipHeight;
   const blocksToLocktime = locktime - tipInfo.maxTipHeight;
   if (blocksToLocktime < 1) throw new UserError(`--locktime ${locktime} is not above the current tip ${tipInfo.maxTipHeight}; Bob could refund immediately`);
-  if (blocksToLocktime > MAX_LOCK_BLOCKS) throw new UserError(`--locktime ${locktime} is ${blocksToLocktime} blocks away (> ${MAX_LOCK_BLOCKS}); that looks like a typo`);
+  const { minBlocks: minLockBlocks, maxBlocks: maxLockBlocks, label: boundLabel } = resolveLockBlockBounds(sw, net);
+  if (blocksToLocktime > maxLockBlocks) {
+    throw new UserError(
+      `--locktime ${locktime} is ${blocksToLocktime} blocks away (> ${boundLabel} profile maximum ${maxLockBlocks} blocks); refusing unsafe locktime (looks like a typo)`
+    );
+  }
+  if (blocksToLocktime < minLockBlocks) {
+    throw new UserError(
+      `--locktime ${locktime} leaves only ${blocksToLocktime} blocks above tip ${tipInfo.maxTipHeight} (< minimum ${minLockBlocks} blocks required for ${boundLabel}); refusing`
+    );
+  }
   const warnings = [...clientDowngradeWarnings(client)];
-  if (blocksToLocktime < MIN_LOCK_BLOCKS) warnings.push(`only ${blocksToLocktime} blocks to the locktime; the design wants T_b - tip >= ${MIN_LOCK_BLOCKS} (Alice will refuse)`);
 
   const htlcAddr = htlc.p2wshAddress(rs, net.NET);
   const existingHtlcUtxos = await fetchAddressUtxos(client, htlcAddr, { mode: 'union' });
@@ -2975,8 +3065,8 @@ async function main(argv) {
 
 module.exports = {
   keygen, address, balance, tip, lock, status, claim, refund, sweep, broadcast, watch,
-  loadKey, readSecret, parseArgs, assertSignetAddress, assertAddressForNetwork, ensureClientVerified, scriptFromArgs, readSwapFile, loadSwapFile: readSwapFile, assertStdoutNotFile, resolveMaxFeeRate, UserError,
-  CLAIM_CUTOFF_BLOCKS, MIN_LOCK_BLOCKS, K_FUND, RBF_INCREMENT, FORBIDDEN_HASHLOCKS, NETWORK_NAME, BTC_PROFILE_NETWORK,
+  loadKey, readSecret, parseArgs, assertSignetAddress, assertAddressForNetwork, ensureClientVerified, scriptFromArgs, readSwapFile, loadSwapFile: readSwapFile, assertStdoutNotFile, resolveMaxFeeRate, resolveLockBlockBounds, updateSwapFileFundingOutpoint, UserError,
+  CLAIM_CUTOFF_BLOCKS, MIN_LOCK_BLOCKS, MAX_LOCK_BLOCKS, BTC_PROFILE_MIN_LOCK_BLOCKS, BTC_PROFILE_MAX_LOCK_BLOCKS, K_FUND, RBF_INCREMENT, FORBIDDEN_HASHLOCKS, NETWORK_NAME, BTC_PROFILE_NETWORK,
 };
 
 if (require.main === module) {

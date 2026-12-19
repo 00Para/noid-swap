@@ -70,10 +70,12 @@ function makeSolSwapJson({
   profile = "sol-devnet",
   asset = "sol",
   phase = "created",
-  timelock = 1800000000,
+  timelock = Math.floor(Date.now() / 1000) + 1200,
   withSolKey = true,
   solKeyPubkey = TEST_ALICE_SOL,
+  lastVerdict = undefined,
 } = {}) {
+  const nowSec = Math.floor(Date.now() / 1000);
   const network = profile === "sol-mainnet" ? "mainnet" : profile === "sol-rehearsal" ? "localnet" : "devnet";
   const programId = profile === "sol-devnet" ? solOps.DEVNET_SUGGESTED_PROGRAM_ID : solBase58.encodePubkey(Buffer.alloc(32, 0x45));
   const mint = asset === "sol" ? solInv.NATIVE_SOL_MINT_B58 : solInv.SOL_ASSET_SPECS[network][asset.toUpperCase()].mint;
@@ -84,6 +86,7 @@ function makeSolSwapJson({
     role,
     phase,
     created_at: 1735000000,
+    noid_funded_final: phase === "noid_funded",
     public: {
       contract_version: 2,
       h_create: 1000,
@@ -111,6 +114,18 @@ function makeSolSwapJson({
       },
     },
   };
+  if (lastVerdict !== undefined) {
+    obj.last_verdict = lastVerdict;
+  } else if (role === "bob" && phase === "noid_funded") {
+    obj.last_verdict = {
+      action: "lock_sol",
+      reason: null,
+      blockers: [],
+      noid_tip: 1200,
+      sol_time: nowSec,
+      checked_at: nowSec,
+    };
+  }
   if (role === "alice") obj.sealed_secret = { version: 1, ct: "SECRET_CT_MUST_NOT_LEAK" };
   if (withSolKey) obj.sol_key = { pubkey: solKeyPubkey, sealed: { ct: "KEY_CT_MUST_NOT_LEAK" } };
   return obj;

@@ -1174,7 +1174,7 @@ fn observe_noid_for_btc(
     file: &BtcSwapFile,
     flags: &HashMap<String, Vec<String>>,
     net: &NetCfg,
-) -> Res<(NoidObservation, Box<dyn JsonRpc>, bool)> {
+) -> Res<(NoidObservation, Box<dyn JsonRpc>, Option<Box<dyn JsonRpc>>, bool)> {
     let fixtures = collect_pair(flags, "noid-fixture", "noid-fixture-2")?;
     let rpcs = collect_pair(flags, "noid-rpc", "noid-rpc-2")?;
     if fixtures.is_empty() == rpcs.is_empty() {
@@ -1199,25 +1199,46 @@ fn observe_noid_for_btc(
         (p, s)
     };
 
-    let mut noid = NoidWatcher::new(&primary_rpc, file.public.contract_opening_hex.clone())
-        .with_agreed_amount(file.public.amount_micronoid)
-        .with_tracked_slot(file.noid_funded_slot, file.noid_funded_slot.is_some())
-        .observe(file.submitted_noid_txid.as_deref())
-        .map_err(|e| format!("parano1d watcher: {e}"))?;
-
-    if let Some(sec_rpc) = &second_rpc {
-        match NoidWatcher::new(sec_rpc, file.public.contract_opening_hex.clone())
+    let poll_one = |rpc: &dyn JsonRpc, skip_mempool: bool| {
+        NoidWatcher::new(rpc, file.public.contract_opening_hex.clone())
             .with_agreed_amount(file.public.amount_micronoid)
             .with_tracked_slot(file.noid_funded_slot, file.noid_funded_slot.is_some())
-            .with_skip_mempool_scan(true)
+            .with_skip_mempool_scan(skip_mempool)
             .observe(file.submitted_noid_txid.as_deref())
-        {
-            Ok(o) => noid.second = Some(Box::new(o)),
-            Err(e) => noid.second_error = Some(format!("parano1d watcher (second node): {e}")),
+    };
+
+    // P1-9 (`02:M4`): Poll primary and second Parano1d nodes independently so a down primary
+    // fails over to the healthy secondary (while recording `second_error` so spends stay fail-closed).
+    match poll_one(&*primary_rpc, false) {
+        Ok(mut noid) => {
+            if let Some(sec_rpc) = &second_rpc {
+                match poll_one(&**sec_rpc, true) {
+                    Ok(o) => noid.second = Some(Box::new(o)),
+                    Err(e) => {
+                        noid.second_error = Some(format!("parano1d watcher (second node): {e}"))
+                    }
+                }
+            }
+            noid.single_node_ok = flags.contains_key("single-node-ok");
+            Ok((noid, primary_rpc, second_rpc, is_live))
+        }
+        Err(e1) => {
+            let Some(sec_rpc) = second_rpc else {
+                return Err(format!("parano1d watcher: {e1}"));
+            };
+            match poll_one(&*sec_rpc, false) {
+                Ok(mut noid) => {
+                    noid.second = None;
+                    noid.second_error = Some(format!("primary Parano1d node failed: {e1}"));
+                    noid.single_node_ok = false;
+                    Ok((noid, sec_rpc, None, is_live))
+                }
+                Err(e2) => Err(format!(
+                    "both Parano1d nodes failed: primary=({e1}); second=({e2})"
+                )),
+            }
         }
     }
-    noid.single_node_ok = flags.contains_key("single-node-ok");
-    Ok((noid, primary_rpc, is_live))
 }
 
 fn observe_btc_for_swap(
@@ -1252,70 +1273,122 @@ fn observe_btc_for_swap(
 
     if !fixtures.is_empty() {
         ensure_distinct_files("--btc-fixture", &fixtures)?;
-        let mut primary =
-            BtcFixture::load(Path::new(&fixtures[0])).map_err(|e| format!("btc fixture: {e}"))?;
-        if let Some(t) = now_override {
-            primary.observed_at = t;
-        }
-        let mut second = None;
-        let mut second_error = None;
-        if let Some(f2) = fixtures.get(1) {
-            match BtcFixture::load(Path::new(f2)) {
-                Ok(mut s) => {
-                    if let Some(t) = now_override {
-                        s.observed_at = t;
-                    }
-                    second = Some(s);
+        let load_fx = |path_str: &str| {
+            BtcFixture::load(Path::new(path_str)).map(|mut s| {
+                if let Some(t) = now_override {
+                    s.observed_at = t;
                 }
-                Err(e) => second_error = Some(e.to_string()),
+                s
+            })
+        };
+        match load_fx(&fixtures[0]) {
+            Ok(primary) => {
+                let mut second = None;
+                let mut second_error = None;
+                if let Some(f2) = fixtures.get(1) {
+                    match load_fx(f2) {
+                        Ok(s) => second = Some(s),
+                        Err(e) => second_error = Some(e.to_string()),
+                    }
+                }
+                return Ok((
+                    BtcObservation {
+                        primary,
+                        second,
+                        second_error,
+                        single_node_ok,
+                    },
+                    false,
+                ));
+            }
+            Err(e1) => {
+                let Some(f2) = fixtures.get(1) else {
+                    return Err(format!("btc fixture: {e1}"));
+                };
+                match load_fx(f2) {
+                    Ok(s2) => {
+                        return Ok((
+                            BtcObservation {
+                                primary: s2,
+                                second: None,
+                                second_error: Some(format!("primary BTC fixture failed: {e1}")),
+                                single_node_ok: false,
+                            },
+                            false,
+                        ));
+                    }
+                    Err(e2) => {
+                        return Err(format!(
+                            "both BTC fixtures failed: primary=({e1}); second=({e2})"
+                        ));
+                    }
+                }
             }
         }
-        return Ok((
-            BtcObservation {
-                primary,
-                second,
-                second_error,
-                single_node_ok,
-            },
-            false,
-        ));
     }
 
     if !rpcs.is_empty() {
         ensure_distinct_urls("--btc-rpc", &rpcs)?;
         let rpc1 = open_rpc_url(net, &rpcs[0])?;
-        let mut primary = poll_btc_core_rpc(&*rpc1, &query, now)
-            .map_err(|e| format!("btc core rpc watcher: {e}"))?;
-        let mut second = None;
-        let mut second_error = None;
-        if let Some(u2) = rpcs.get(1) {
-            let rpc2 = open_rpc_url(net, u2)?;
-            match poll_btc_core_rpc(&*rpc2, &query, now) {
-                Ok(mut s2) => {
-                    if primary.tip_height != s2.tip_height {
-                        let common = primary.tip_height.min(s2.tip_height);
-                        if primary.tip_height > common {
-                            if let Ok(h) = fetch_common_hash_core_rpc(&*rpc1, common) {
-                                primary.block_hash_at_common = Some((common, h));
+        let rpc2 = rpcs.get(1).map(|u2| open_rpc_url(net, u2)).transpose()?;
+        // P1-9 (`02:M4`, `01:L-3`): Poll both Bitcoin Core RPCs independently so a failing primary
+        // cannot hide Alice's revealed secret on the secondary node!
+        match poll_btc_core_rpc(&*rpc1, &query, now) {
+            Ok(mut primary) => {
+                let mut second = None;
+                let mut second_error = None;
+                if let Some(r2) = &rpc2 {
+                    match poll_btc_core_rpc(&**r2, &query, now) {
+                        Ok(mut s2) => {
+                            if primary.tip_height != s2.tip_height {
+                                let common = primary.tip_height.min(s2.tip_height);
+                                if primary.tip_height > common {
+                                    if let Ok(h) = fetch_common_hash_core_rpc(&*rpc1, common) {
+                                        primary.block_hash_at_common = Some((common, h));
+                                    }
+                                } else if let Ok(h) = fetch_common_hash_core_rpc(&**r2, common) {
+                                    s2.block_hash_at_common = Some((common, h));
+                                }
                             }
-                        } else if let Ok(h) = fetch_common_hash_core_rpc(&*rpc2, common) {
-                            s2.block_hash_at_common = Some((common, h));
+                            second = Some(s2);
                         }
+                        Err(e) => second_error = Some(e.to_string()),
                     }
-                    second = Some(s2);
                 }
-                Err(e) => second_error = Some(e.to_string()),
+                return Ok((
+                    BtcObservation {
+                        primary,
+                        second,
+                        second_error,
+                        single_node_ok,
+                    },
+                    true,
+                ));
+            }
+            Err(e1) => {
+                let Some(r2) = &rpc2 else {
+                    return Err(format!("btc core rpc watcher: {e1}"));
+                };
+                match poll_btc_core_rpc(&**r2, &query, now) {
+                    Ok(s2) => {
+                        return Ok((
+                            BtcObservation {
+                                primary: s2,
+                                second: None,
+                                second_error: Some(format!("primary BTC core rpc failed: {e1}")),
+                                single_node_ok: false,
+                            },
+                            true,
+                        ));
+                    }
+                    Err(e2) => {
+                        return Err(format!(
+                            "both BTC core RPCs failed: primary=({e1}); second=({e2})"
+                        ));
+                    }
+                }
             }
         }
-        return Ok((
-            BtcObservation {
-                primary,
-                second,
-                second_error,
-                single_node_ok,
-            },
-            true,
-        ));
     }
 
     ensure_distinct_urls("--btc-esplora", &esploras)?;
@@ -1327,45 +1400,73 @@ fn observe_btc_for_swap(
         net.allow_plain_http,
     )
     .map_err(|e| e.to_string())?;
-    let mut primary =
-        poll_esplora_http(&c1, &query, now).map_err(|e| format!("btc esplora watcher: {e}"))?;
-    let mut second = None;
-    let mut second_error = None;
-    if let Some(u2) = esploras.get(1) {
-        let c2 = EsploraClient::new(
-            u2,
-            net.curl,
-            net.curl_path.as_deref(),
-            net.timeout,
-            net.allow_plain_http,
-        )
-        .map_err(|e| e.to_string())?;
-        match poll_esplora_http(&c2, &query, now) {
-            Ok(mut s2) => {
-                if primary.tip_height != s2.tip_height {
-                    let common = primary.tip_height.min(s2.tip_height);
-                    if primary.tip_height > common {
-                        if let Ok(h) = c1.fetch_block_hash_at(common) {
-                            primary.block_hash_at_common = Some((common, h));
+    let c2 = esploras
+        .get(1)
+        .map(|u2| {
+            EsploraClient::new(
+                u2,
+                net.curl,
+                net.curl_path.as_deref(),
+                net.timeout,
+                net.allow_plain_http,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    // P1-9 (`02:M4`, `01:L-3`): Poll both Esplora explorers independently so a failing primary
+    // cannot hide Alice's revealed secret on explorer 2!
+    match poll_esplora_http(&c1, &query, now) {
+        Ok(mut primary) => {
+            let mut second = None;
+            let mut second_error = None;
+            if let Some(c2_ref) = &c2 {
+                match poll_esplora_http(c2_ref, &query, now) {
+                    Ok(mut s2) => {
+                        if primary.tip_height != s2.tip_height {
+                            let common = primary.tip_height.min(s2.tip_height);
+                            if primary.tip_height > common {
+                                if let Ok(h) = c1.fetch_block_hash_at(common) {
+                                    primary.block_hash_at_common = Some((common, h));
+                                }
+                            } else if let Ok(h) = c2_ref.fetch_block_hash_at(common) {
+                                s2.block_hash_at_common = Some((common, h));
+                            }
                         }
-                    } else if let Ok(h) = c2.fetch_block_hash_at(common) {
-                        s2.block_hash_at_common = Some((common, h));
+                        second = Some(s2);
                     }
+                    Err(e) => second_error = Some(e.to_string()),
                 }
-                second = Some(s2);
             }
-            Err(e) => second_error = Some(e.to_string()),
+            Ok((
+                BtcObservation {
+                    primary,
+                    second,
+                    second_error,
+                    single_node_ok,
+                },
+                true,
+            ))
+        }
+        Err(e1) => {
+            let Some(c2_ref) = &c2 else {
+                return Err(format!("btc esplora watcher: {e1}"));
+            };
+            match poll_esplora_http(c2_ref, &query, now) {
+                Ok(s2) => Ok((
+                    BtcObservation {
+                        primary: s2,
+                        second: None,
+                        second_error: Some(format!("primary BTC esplora failed: {e1}")),
+                        single_node_ok: false,
+                    },
+                    true,
+                )),
+                Err(e2) => Err(format!(
+                    "both BTC esplora explorers failed: primary=({e1}); second=({e2})"
+                )),
+            }
         }
     }
-    Ok((
-        BtcObservation {
-            primary,
-            second,
-            second_error,
-            single_node_ok,
-        },
-        true,
-    ))
 }
 
 // ---------------------------------------------------------------- btc tick
@@ -1388,7 +1489,7 @@ fn cmd_tick(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res<
         None => None,
     };
     let net = parse_net(flags)?;
-    let (mut noid, _noid_rpc, noid_live) = observe_noid_for_btc(&file, flags, &net)?;
+    let (mut noid, _noid_rpc, _noid_rpc_2, noid_live) = observe_noid_for_btc(&file, flags, &net)?;
     let (btc, btc_live) = observe_btc_for_swap(&file, flags, &net, now_flag)?;
     if now_flag.is_some() && (noid_live || btc_live) {
         return Err(
@@ -1539,7 +1640,7 @@ fn cmd_claim(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res
         None => None,
     };
     let net = parse_net(flags)?;
-    let (mut noid, noid_rpc, noid_live) = observe_noid_for_btc(&file, flags, &net)?;
+    let (mut noid, noid_rpc, noid_rpc_2, noid_live) = observe_noid_for_btc(&file, flags, &net)?;
     if now_flag.is_some() && noid_live {
         return Err("--now is for recorded fixtures only".into());
     }
@@ -1554,25 +1655,62 @@ fn cmd_claim(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res
         None => now_unix(),
     };
 
-    // HIGH-4: Enforce dual-node consensus & freshness gates on Parano1d before proving or submitting!
+    // HIGH-4 & P1-9 (`02:M4`): For Alice, enforce strict dual-node consensus & freshness before refunding.
+    // For Bob holding a cryptographically verified secret, downgrade dual-node issues to warnings so
+    // a single down, lagging, or hostile node can NEVER block Bob's urgent NOID claim!
     let gates = file.public.profile.gates();
+    let mut warnings: Vec<String> = Vec::new();
+    let bob_has_verified_secret =
+        file.role == Role::Bob && file.revealed_secret_bytes().is_some();
     let noid_issues = noid_dual_node_issues(&file, &noid, gates, now);
     if !noid_issues.is_empty() {
-        return Err(format!(
-            "refusing `btc claim`: Parano1d watcher issues: {}",
-            noid_issues.join("; ")
-        ));
+        if bob_has_verified_secret {
+            for issue in &noid_issues {
+                warnings.push(format!("WARNING (urgent Bob claim): {issue}"));
+            }
+        } else {
+            return Err(format!(
+                "refusing `btc claim`: Parano1d watcher issues: {}",
+                noid_issues.join("; ")
+            ));
+        }
     }
 
     let opening = file.public.opening().map_err(|e| e.to_string())?;
     if detect_contract_version(&opening) != Some(file.public.contract_version) {
         return Err("contract opening does not match file contract_version".into());
     }
-    let epoch_anchor = noid
+    // P1-9: For Bob's urgent claim, if primary lacks epoch_anchor / live instance or reports tip >= D
+    // while second node has a valid live claim view (< D), fail over to the second node!
+    let use_second_for_bob = bob_has_verified_secret
+        && noid.second.as_deref().is_some_and(|sec| {
+            let primary_bad = noid.epoch_anchor.is_none()
+                || noid.tip.saturating_add(1) >= file.public.deadline_height
+                || find_live_instance(&file, &noid).is_err();
+            let second_good = sec.epoch_anchor.is_some()
+                && sec.tip.saturating_add(1) < file.public.deadline_height
+                && find_live_instance(&file, sec).is_ok();
+            primary_bad && second_good
+        })
+        && noid_rpc_2.is_some();
+    let (active_noid, active_rpc): (&NoidObservation, &dyn JsonRpc) = if use_second_for_bob {
+        warnings.push(
+            "WARNING (urgent Bob claim): failing over from primary to second Parano1d node for claim construction"
+                .into(),
+        );
+        (
+            noid.second.as_deref().expect("checked"),
+            noid_rpc_2.as_deref().expect("checked"),
+        )
+    } else {
+        (&noid, &*noid_rpc)
+    };
+
+    let epoch_anchor = active_noid
         .epoch_anchor
         .ok_or_else(|| "parano1d watcher did not return epoch_anchor".to_string())?;
-    let instance = find_live_instance(&file, &noid)?;
-    let call_height = noid
+    let instance = find_live_instance(&file, active_noid)?;
+    let call_height = active_noid
         .tip
         .checked_add(1)
         .ok_or_else(|| "Parano1d tip overflows u64".to_string())?;
@@ -1595,7 +1733,7 @@ fn cmd_claim(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res
     }
     let fee = match opt_flag(flags, "fee") {
         Some(f) => f.replace('_', "").parse::<u64>().map_err(|e| format!("--fee: {e}"))?,
-        None => choose_noid_close_fee(&file, &noid),
+        None => choose_noid_close_fee(&file, active_noid),
     };
 
     let to_override = match opt_flag(flags, "to") {
@@ -1620,7 +1758,25 @@ fn cmd_claim(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res
                         .to_string()
                 })?;
                 let secret = Secret::from_bytes(secret_bytes);
-                let output_slot = fetch_slot_hint(&*noid_rpc, &opening.claim_recipient.0)?;
+                let output_slot = match fetch_slot_hint(active_rpc, &opening.claim_recipient.0) {
+                    Ok(s) => s,
+                    Err(e1) => {
+                        let fallback = if use_second_for_bob {
+                            Some(&*noid_rpc)
+                        } else {
+                            noid_rpc_2.as_deref()
+                        };
+                        match fallback {
+                            Some(fb) => {
+                                warnings.push(format!(
+                                    "WARNING: primary slot hint failed ({e1}); using fallback Parano1d node"
+                                ));
+                                fetch_slot_hint(fb, &opening.claim_recipient.0)?
+                            }
+                            None => return Err(e1),
+                        }
+                    }
+                };
                 let plan = build_claim(ClaimInputs {
                     opening: &opening,
                     instance: &instance,
@@ -1708,16 +1864,32 @@ fn cmd_claim(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res
             "recipient": recipient,
             "intent_bytes": intent_bytes_len,
             "self_verified": true,
+            "warnings": warnings,
         }));
     }
 
-    let mut urls = vec![flags["noid-rpc"][0].clone()];
+    // P1-9 (`02:M4`, `I-1`): Submit to EVERY configured Parano1d node (`--noid-rpc`, `--noid-rpc-2`,
+    // and `--submit-rpc`, deduplicated) so a single down/hostile node never blocks Bob's urgent claim!
+    let mut urls = collect_pair(flags, "noid-rpc", "noid-rpc-2")?;
     if let Some(extra) = flags.get("submit-rpc") {
-        urls.extend(extra.iter().cloned());
+        for u in extra {
+            if !urls.iter().any(|existing| existing == u) {
+                urls.push(u.clone());
+            }
+        }
     }
     let mut nodes: Vec<(String, Box<dyn IntentSubmitter>)> = Vec::new();
     for u in &urls {
-        nodes.push((redact_url(u), Box::new(RpcSubmitter(open_rpc_url(&net, u)?))));
+        match open_rpc_url(&net, u) {
+            Ok(rpc) => nodes.push((redact_url(u), Box::new(RpcSubmitter(rpc)))),
+            Err(e) if bob_has_verified_secret => {
+                warnings.push(format!("WARNING: could not open submit RPC {}: {e}", redact_url(u)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if nodes.is_empty() {
+        return Err("no reachable Parano1d RPC URLs available to submit claim".into());
     }
     let refs: Vec<(&str, &dyn IntentSubmitter)> =
         nodes.iter().map(|(n, s)| (n.as_str(), s.as_ref())).collect();
@@ -1791,5 +1963,6 @@ fn cmd_claim(positional: &[String], flags: &HashMap<String, Vec<String>>) -> Res
         "accepted": accepted,
         "already_pending": already_pending,
         "rejected": rejected,
+        "warnings": warnings,
     }))
 }

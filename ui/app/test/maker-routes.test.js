@@ -29,6 +29,8 @@ function fakeMaker() {
     renewVault: async () => (calls.push(["renew"]), { ok: true }),
     retiredVaults: async () => (calls.push(["retired"]), { vaults: [{ filename: "v1.json" }] }),
     revealRetiredVault: async (fn) => (calls.push(["reveal", fn]), { ok: true }),
+    syncRetiredVault: async (fn) => (calls.push(["sync", fn]), { ok: true, closed: false, hasPendingTx: false }),
+    archiveRetiredVault: async (fn) => (calls.push(["archive", fn]), { ok: true, archived: fn }),
     recoverRetiredVault: async (fn, opts) => (calls.push(opts !== undefined ? ["recover", fn, opts] : ["recover", fn]), { ok: true, txid: "b".repeat(64), sweptNoid: "100" }),
   };
 }
@@ -120,6 +122,21 @@ test("retired-vaults GET and reveal-retired-vault POST route cleanly and enforce
   for (const badMode of ["bogus", "", null, 123, {}]) {
     assert.equal((await r.post("/api/maker/recover-retired-vault", { filename: "v1.json", mode: badMode })).status, 400);
   }
+
+  // v0.8.2 P1-6: sync-retired-vault and archive-retired-vault routes + filename validation + body caps
+  assert.equal(MAKER_BODY_MAX["/api/maker/sync-retired-vault"], 1024);
+  assert.equal(MAKER_BODY_MAX["/api/maker/archive-retired-vault"], 1024);
+  for (const ep of ["/api/maker/sync-retired-vault", "/api/maker/archive-retired-vault"]) {
+    assert.equal((await r.post(ep, { filename: "../escape.json" })).status, 400);
+    assert.equal((await r.post(ep, { filename: "bad.txt" })).status, 400);
+    assert.equal((await r.post(ep, {})).status, 400);
+  }
+  const syncRes = await r.post("/api/maker/sync-retired-vault", { filename: "v1.json" });
+  assert.equal(syncRes.status, 200);
+  assert.deepEqual(m.calls.at(-1), ["sync", "v1.json"]);
+  const archRes = await r.post("/api/maker/archive-retired-vault", { filename: "v1.json" });
+  assert.equal(archRes.status, 200);
+  assert.deepEqual(m.calls.at(-1), ["archive", "v1.json"]);
 });
 
 test("programPayload exposes lightweight maker summary and fails soft when maker is absent or throws", () => {

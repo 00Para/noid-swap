@@ -257,7 +257,7 @@ describe("live.js with the poseidon lock kind (HTLCPoseidonV2)", function () {
       expect(r.txHash).to.match(/^0x[0-9a-f]{64}$/);
       const tx = await provider.getTransaction(r.txHash);
       expect(tx.gasLimit).to.equal(live.POSEIDON_CLAIM_GAS_LIMIT);
-      expect(tx.gasLimit).to.equal(1_000_000n);
+      expect(tx.gasLimit).to.equal(1_200_000n);
       expect((tx.data.length - 2) / 2).to.equal(68);
       expect(tx.data).to.equal(live.htlcInterface("poseidon").encodeFunctionData("claim", [l.lockId, secret]));
       const receipt = await provider.getTransactionReceipt(r.txHash);
@@ -291,7 +291,7 @@ describe("live.js with the poseidon lock kind (HTLCPoseidonV2)", function () {
       // Dry run first, WITH the secret: a poseidon dry run never estimates.
       const dry = await live.claim(rec, wallet, { ...tgt, lockKind: "poseidon", contract: addr, lockId: l3.lockId, secret: secret2, dryRun: true });
       expect(dry.dryRun).to.equal(true);
-      expect(dry.gasLimit).to.equal("1000000");
+      expect(dry.gasLimit).to.equal("1200000");
       expect(dry.gasEstimate).to.equal(null);
       expect(dry.dataLength).to.equal(68);
       const dryText = JSON.stringify(log);
@@ -466,10 +466,10 @@ describe("live.js with the poseidon lock kind (HTLCPoseidonV2)", function () {
       const plan = await live.claim(provider, alice, { swap: revealFile, dryRun: true });
       expect(plan.lockKind).to.equal("poseidon");
       expect(plan.hashlock).to.equal(lockAddr);
-      expect(plan.gasLimit).to.equal("1000000");
+      expect(plan.gasLimit).to.equal("1200000");
       const r = await live.claim(provider, alice, { swap: revealFile, secret });
       const tx = await provider.getTransaction(r.txHash);
-      expect(tx.gasLimit).to.equal(1_000_000n);
+      expect(tx.gasLimit).to.equal(1_200_000n);
       expect((tx.data.length - 2) / 2).to.equal(68);
       // A second lock for the refund path (another address).
       const secret2 = rand32();

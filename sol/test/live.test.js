@@ -3937,7 +3937,7 @@ test("56. --swap FILE role & phase consistency across lock, claim, refund, close
   const senderKey = writeKeyFile(dir, "sender.json", SENDER_KP);
   const receiverKey = writeKeyFile(dir, "receiver.json", RECEIVER_KP);
   const secretFile = writeSecretFile(dir, "secret.hex", TEST_SECRET);
-  const timelock = 1_750_003_600;
+  const timelock = 1_750_001_200;
   const lockId = computeLockId({
     sender: SENDER_KP.publicKey32,
     receiver: RECEIVER_KP.publicKey32,
@@ -4054,7 +4054,7 @@ test("57. --swap FILE flag-vs-swapfile disagreement refusal, signer pubkey check
   const receiverKey = writeKeyFile(dir, "receiver.json", RECEIVER_KP);
   const otherKey = writeKeyFile(dir, "other.json", FEE_PAYER_KP);
   const secretFile = writeSecretFile(dir, "secret.hex", TEST_SECRET);
-  const timelock = 1_750_003_600;
+  const timelock = 1_750_001_200;
 
   const lockId = computeLockId({
     sender: SENDER_KP.publicKey32,
@@ -4554,6 +4554,7 @@ test("58. Cross-language integration (Rust swap-cli sol <-> Node live.js): Devne
       const obs = {
         observed_at: observedAt,
         tip,
+        tip_time: observedAt,
         next_call_height: tip + 1,
         instances: [
           {
@@ -5643,4 +5644,140 @@ test("62. LOW-2: live.js scrubs unexpected keyed URL arguments and schemeless AP
       );
     }
   }
+});
+
+test("63. [P0-1] lock enforces hard max refund window (refuses 30-day seller timelock) and rejects unsafe buyer-typed timelock violating (I1)", async () => {
+  const dir = makeTmpDir();
+  const senderKey = writeKeyFile(dir, "sender.json", SENDER_KP);
+  const baseTime = 1_750_000_000;
+  const cDev = new MockDualCluster({ cluster: "devnet", blockTime: baseTime });
+
+  // 1. 30-day seller timelock in swap file (Claude 03:C-1 attack) -> refused before signing/sending
+  const thirtyDaySwap = writeSwapJson(
+    dir,
+    "thirty-day.swap.json",
+    makeSolSwapJson({
+      role: "bob",
+      phase: "noid_funded",
+      profile: "sol-devnet",
+      timelock: baseTime + 30 * 86_400,
+    })
+  );
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", thirtyDaySwap, "--key", senderKey], cDev),
+    /exceeds maximum safe refund window 2100s for sol-devnet/i
+  );
+
+  // 2. Standalone CLI without --swap also refuses 30-day timelock
+  await assert.rejects(
+    () =>
+      runWithMock(
+        [
+          "lock",
+          "--cluster", "devnet",
+          "--program-id", PROGRAM_ID_B58,
+          "--asset", "sol",
+          "--amount-units", "5000000",
+          "--receiver", RECEIVER_B58,
+          "--lock-addr", "0x" + TEST_LOCK_ADDR.toString("hex"),
+          "--timelock", String(baseTime + 30 * 86_400),
+          "--key", senderKey,
+        ],
+        cDev
+      ),
+    /exceeds maximum safe refund window/i
+  );
+
+  // 3. Buyer-typed timelock within profile max (1800s <= 2100s) BUT violating (I1) against deadline_height - last_verdict.noid_tip
+  //    sol-devnet: deadline_height=300150, noid_tip=300050 -> available=100 blocks.
+  //    For window=1800s: needed = ceil((1800 + 60 + 40)/20) + 34 = 95 + 34 = 129 > 100 -> Bob unsafe!
+  const swObj = makeSolSwapJson({
+    role: "bob",
+    phase: "noid_funded",
+    profile: "sol-devnet",
+    timelock: null,
+  });
+  swObj.last_verdict = {
+    action: "lock_sol",
+    reason: null,
+    blockers: [],
+    noid_tip: 300_050,
+    sol_time: baseTime,
+    checked_at: baseTime,
+  };
+  const buyerTypedSwap = writeSwapJson(dir, "buyer-typed.swap.json", swObj);
+  await assert.rejects(
+    () =>
+      runWithMock(
+        ["lock", "--swap", buyerTypedSwap, "--key", senderKey, "--timelock", String(baseTime + 1_800)],
+        cDev
+      ),
+    /\(I1\) Bob unsafe/i
+  );
+
+  // 4. Safe buyer-typed timelock (1200s: needed = ceil(1300/20)+34 = 99 <= 100) succeeds dry-run cleanly
+  const { result: okRes } = await runWithMock(
+    ["lock", "--swap", buyerTypedSwap, "--key", senderKey, "--timelock", String(baseTime + 1_200)],
+    cDev
+  );
+  assert.equal(okRes.dryRun, true);
+  assert.equal(okRes.timelock, String(baseTime + 1_200));
+
+  // 5. Direct CLI `lock --swap FILE` refuses explicit non-lock_sol verdict, non-empty blockers, and noid_tip > lock_by_height
+  const waitVerdictObj = makeSolSwapJson({
+    role: "bob",
+    phase: "noid_funded",
+    profile: "sol-devnet",
+    timelock: baseTime + 1_200,
+  });
+  waitVerdictObj.last_verdict = {
+    action: "wait",
+    reason: "(I1) Bob unsafe",
+    blockers: ["(I1) Bob unsafe"],
+    noid_tip: 300_030,
+    checked_at: baseTime,
+  };
+  const waitVerdictPath = writeSwapJson(dir, "wait-verdict.swap.json", waitVerdictObj);
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", waitVerdictPath, "--key", senderKey], cDev),
+    /last_verdict\.action is "wait"/i
+  );
+
+  const blockersObj = makeSolSwapJson({
+    role: "bob",
+    phase: "noid_funded",
+    profile: "sol-devnet",
+    timelock: baseTime + 1_200,
+  });
+  blockersObj.last_verdict = {
+    action: "lock_sol",
+    reason: null,
+    blockers: ["dual-node skew exceeded"],
+    noid_tip: 300_030,
+    checked_at: baseTime,
+  };
+  const blockersPath = writeSwapJson(dir, "blockers-verdict.swap.json", blockersObj);
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", blockersPath, "--key", senderKey], cDev),
+    /last_verdict has blockers/i
+  );
+
+  const pastLockByObj = makeSolSwapJson({
+    role: "bob",
+    phase: "noid_funded",
+    profile: "sol-devnet",
+    timelock: baseTime + 1_200,
+  });
+  pastLockByObj.last_verdict = {
+    action: "lock_sol",
+    reason: null,
+    blockers: [],
+    noid_tip: 300_052, // lock_by_height is 300_051
+    checked_at: baseTime,
+  };
+  const pastLockByPath = writeSwapJson(dir, "past-lockby.swap.json", pastLockByObj);
+  await assert.rejects(
+    () => runWithMock(["lock", "--swap", pastLockByPath, "--key", senderKey], cDev),
+    /exceeds lock_by_height 300051/i
+  );
 });

@@ -1584,3 +1584,77 @@ test("audit M1: retired vault with hasPendingTx shows Retry pending recovery but
   await page.flush();
   assert.deepEqual(posted, [{ filename: "pending-vault.json", mode: "retry-pending" }]);
 });
+
+test("v0.8.2 P1-6 (A-H1): retired vault Sync status button, Swept · 0 NOID pill, and Archive cleanup button", async () => {
+  const { loadPage: loadLpPage, textOf } = require("./program-page-dom");
+  const F = require("./program-page-fixtures");
+  const syncPosts = [];
+  const archivePosts = [];
+  let vaults = [
+    {
+      filename: "pending-vault.json",
+      vaultId: "v-pending-sync",
+      recoveryAddress: "o1" + "r".repeat(58),
+      recoverAt: 100,
+      unlocked: true,
+      closed: false,
+      hasPendingTx: true,
+      liveBalanceNoid: "10",
+    },
+    {
+      filename: "swept-vault.json",
+      vaultId: "v-swept-zero",
+      recoveryAddress: "o1" + "s".repeat(58),
+      recoverAt: 90,
+      unlocked: true,
+      closed: false,
+      hasPendingTx: false,
+      liveBalanceNoid: "0",
+      cachedBalanceNoid: "10",
+    },
+  ];
+  const page = await loadLpPage({
+    fetch: F.router({
+      "GET /api/program": () => ({ status: 200, body: F.prog({ swaps: [] }) }),
+      "GET /api/maker/status": () => ({ status: 200, body: { live: false, halted: false, haltReasons: [] } }),
+      "GET /api/maker/addresses": () => ({ status: 200, body: { hotWallet: "o1" + "q".repeat(58), ethHotWallet: "0x" + "12".repeat(20), vaultFunded: false } }),
+      "GET /api/maker/retired-vaults": () => ({ status: 200, body: { vaults, truncated: true, totalVaults: 205 } }),
+      "POST /api/maker/sync-retired-vault": (_url, body) => {
+        syncPosts.push(body);
+        vaults = vaults.map((v) => (v.filename === body.filename ? { ...v, hasPendingTx: false } : v));
+        return { status: 200, body: { ok: true, closed: false, hasPendingTx: false, clearedPendingTxid: "aa".repeat(32) } };
+      },
+      "POST /api/maker/archive-retired-vault": (_url, body) => {
+        archivePosts.push(body);
+        vaults = vaults.filter((v) => v.filename !== body.filename);
+        return { status: 200, body: { ok: true, archived: body.filename } };
+      },
+    }),
+  });
+  await page.flush();
+  await page.byId("pg-lp-toggle").click();
+  await page.flush();
+
+  const card = () => page.byId("lp-root").querySelector(".lp-retired-card");
+  assert.match(textOf(card()), /Showing the 200 most recent retired vaults\./);
+  assert.match(textOf(card()), /Swept · 0 NOID/);
+
+  // Clicking Sync status on pending vault posts sync-retired-vault and clears pending state -> Recover button appears
+  const syncBtn = card().all((n) => n.tag === "button" && textOf(n).trim() === "Sync status")[0];
+  assert.ok(syncBtn, "pending retired vault renders Sync status button");
+  await syncBtn.click();
+  await page.flush();
+  assert.deepEqual(syncPosts, [{ filename: "pending-vault.json" }]);
+  assert.ok(
+    card().all((n) => n.tag === "button" && /Recover 10 NOID/.test(textOf(n))).length === 1,
+    "clearing pending_tx via Sync status restores Recover button",
+  );
+
+  // Clicking Archive on Swept · 0 NOID vault posts archive-retired-vault and removes it from the list
+  const archBtn = card().all((n) => n.tag === "button" && textOf(n).trim() === "Archive")[0];
+  assert.ok(archBtn, "Swept · 0 NOID vault renders Archive button");
+  await archBtn.click();
+  await page.flush();
+  assert.deepEqual(archivePosts, [{ filename: "swept-vault.json" }]);
+  assert.doesNotMatch(textOf(card()), /v-swept-zero/);
+});

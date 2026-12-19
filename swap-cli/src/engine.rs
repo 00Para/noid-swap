@@ -1102,13 +1102,34 @@ fn spend_blocker(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: 
             }
             (true, true, eth_common(fields))
         }
-        Action::RefundNoid { .. } | Action::ClaimNoid { .. } => (
+        Action::RefundNoid { .. } => (
             true,
             false,
             vec![
                 ("noid.fee_estimate_1_1", noid.fee_estimate_1_1.is_some()),
                 ("noid.fee_floor", noid.fee_floor.is_some()),
                 ("noid.epoch_anchor", noid.epoch_anchor.is_some()),
+            ],
+        ),
+        Action::ClaimNoid { .. } => (
+            true,
+            false,
+            vec![
+                (
+                    "noid.fee_estimate_1_1",
+                    noid.fee_estimate_1_1.is_some()
+                        || noid.second.as_deref().is_some_and(|s| s.fee_estimate_1_1.is_some()),
+                ),
+                (
+                    "noid.fee_floor",
+                    noid.fee_floor.is_some()
+                        || noid.second.as_deref().is_some_and(|s| s.fee_floor.is_some()),
+                ),
+                (
+                    "noid.epoch_anchor",
+                    noid.epoch_anchor.is_some()
+                        || noid.second.as_deref().is_some_and(|s| s.epoch_anchor.is_some()),
+                ),
             ],
         ),
         Action::LockEth { .. } => (
@@ -1143,7 +1164,14 @@ fn spend_blocker(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: 
     };
     if fresh_noid {
         if let Some(why) = stale("noid", noid.observed_at) {
-            return Some(why);
+            let second_fresh_for_claim = matches!(action, Action::ClaimNoid { .. })
+                && noid
+                    .second
+                    .as_deref()
+                    .is_some_and(|s| stale("noid (second node)", s.observed_at).is_none());
+            if !second_fresh_for_claim {
+                return Some(why);
+            }
         }
     }
     if fresh_eth {
@@ -1566,11 +1594,16 @@ fn eth_agreement_note(eth: &EthObservation, second: &EthObservation, lock: &EthL
 ///   `Wait` under `production` and `sepolia` unless `--single-node-ok` (REVIEW-3 F5); a note under `rehearsal`.
 /// - An unknown header time (`tip_time = None`) blocks the same NOID-side actions (REVIEW-3 F5).
 fn f5_gate(file: &SwapFile, action: &Action, noid: &NoidObservation, eth: &EthObservation, now: u64, notes: &mut Vec<String>) -> Option<String> {
-    let noid_side = matches!(
+    // P1-9 (`02:M4`): Once Bob holds a verified secret and is issuing `ClaimNoid`, a stale or missing
+    // Parano1d `tip_time` must NEVER block his urgent claim — record it as a warning note instead!
+    if matches!(action, Action::ClaimNoid { .. }) {
+        if let Some(why) = noid_tip_time_blocker(noid.tip_time, now) {
+            notes.push(format!("WARNING: {why} (proceeding with urgent ClaimNoid)"));
+        }
+    } else if matches!(
         action,
-        Action::FundNoid { .. } | Action::LockEth { .. } | Action::RevealEth { .. } | Action::ClaimNoid { .. } | Action::RefundNoid { .. }
-    );
-    if noid_side {
+        Action::FundNoid { .. } | Action::LockEth { .. } | Action::RevealEth { .. } | Action::RefundNoid { .. }
+    ) {
         if let Some(why) = noid_tip_time_blocker(noid.tip_time, now) {
             return Some(why);
         }
@@ -2586,13 +2619,31 @@ fn alice_action(
         A::Created => {
             // Funding must be final with time for Bob to lock before his lock-by height.
             // REVIEW-2 F13: the tip comes from a node, so no unchecked arithmetic on it.
-            let Some(funded_final_by) = noid.tip.checked_add(g.b_fund + g.b_final) else {
+            let max_tip = noid.second.as_deref().map_or(noid.tip, |s| noid.tip.max(s.tip));
+            let Some(funded_final_by_max) = max_tip.checked_add(g.b_fund + g.b_final) else {
                 return Action::Wait { reason: "noid.tip is implausibly large; refusing to act on it".into() };
             };
-            if funded_final_by > lock_by {
-                return Action::Abort {
-                    reason: format!("too late to fund: tip {} + {} > lock-by {lock_by}", noid.tip, g.b_fund + g.b_final),
-                };
+            if funded_final_by_max > lock_by {
+                // P1-2: Require dual-node agreement on conservative min_tip before terminal Abort!
+                match noid_abort_min_tip(file, noid, now) {
+                    Ok(min_tip) if min_tip.saturating_add(g.b_fund + g.b_final) > lock_by => {
+                        return Action::Abort {
+                            reason: format!("too late to fund: tip {min_tip} + {} > lock-by {lock_by}", g.b_fund + g.b_final),
+                        };
+                    }
+                    Ok(min_tip) => {
+                        let msg = format!(
+                            "not funding yet: primary/second Parano1d tips disagree around lock-by {lock_by} (max {max_tip}, min {min_tip}); refusing terminal abort"
+                        );
+                        notes.push(msg.clone());
+                        return Action::Wait { reason: msg };
+                    }
+                    Err(why) => {
+                        let msg = format!("too late to fund on primary tip {max_tip}, but refusing terminal abort without dual-node agreement: {why}");
+                        notes.push(msg.clone());
+                        return Action::Wait { reason: msg };
+                    }
+                }
             }
             // The funding opens `D_offset` blocks before `H_create` (never earlier than the trial start). `H_create` itself only plans `D`:
             // the contract commits `D`, not a creation height, so a funding before it is accepted by both engines and by the chain.
@@ -3255,14 +3306,22 @@ fn bob_fact(
             }
             ours.first().map(|l| Event::EthLockSeen { lock: summary(l) })
         }
-        // While the refund is unconfirmed a revealed secret still counts: if
-        // Alice's claim was mined first, the refund reverted and the NOID is Bob's.
+        // P1-3 (`02:M2`): ALWAYS check for a cryptographically verified revealed secret across BOTH EVM nodes
+        // FIRST before honoring any claimed `refunded` status! Also reject claimed refunds dated before `T_reveal`
+        // (impossible on-chain because `HTLC.refund()` requires `block.timestamp >= timelock`).
         B::Locked { lock, .. } | B::RefundSubmitted { lock, .. } => {
-            if let Some(r) = eth.refunded.as_ref().filter(|r| r.lock_id == lock.lock_id) {
-                return Some(Event::EthRefundMined { block_number: r.block_number });
+            if let Some(Some(seen)) = bob_preimage_fact(file, lock, noid, eth, now, notes) {
+                return Some(seen);
             }
-            if let Some(seen) = bob_preimage_fact(file, lock, noid, eth, now, notes) {
-                return seen;
+            if let Some(r) = eth.refunded.as_ref().filter(|r| r.lock_id == lock.lock_id) {
+                if eth.latest_timestamp < lock.t_reveal {
+                    notes.push(format!(
+                        "ignoring implausible ETH refund at block {} while latest_timestamp {} < T_reveal {} (HTLC.refund reverts before timelock)",
+                        r.block_number, eth.latest_timestamp, lock.t_reveal
+                    ));
+                } else {
+                    return Some(Event::EthRefundMined { block_number: r.block_number });
+                }
             }
             // CHAOS F-5: the refund transaction is not on chain, the lock is still open, nothing of the signer is pending.
             if let B::RefundSubmitted { submitted_at, .. } = p {
@@ -3273,11 +3332,21 @@ fn bob_fact(
             }
             None
         }
-        // M2.5b: the refund is mined, not final: the F6 rule applied to the ETH leg. It becomes final with Ethereum's
-        // finality; a re-inclusion at another block restarts the count; a reorg that drops it brings `locked` back, and
-        // one that replaces it by Alice's claim gives Bob the secret.
+        // M2.5b & P1-3 (`02:M2`): the refund is mined, not final: check for a verified revealed secret
+        // across BOTH nodes FIRST, reject refunds before `T_reveal`, and require dual-node agreement
+        // before transitioning to terminal `EthRefundFinal`!
         B::RefundMined { lock, block_number, .. } => {
+            if let Some(Some(seen)) = bob_preimage_fact(file, lock, noid, eth, now, notes) {
+                return Some(seen);
+            }
             if let Some(r) = eth.refunded.as_ref().filter(|r| r.lock_id == lock.lock_id) {
+                if eth.latest_timestamp < lock.t_reveal {
+                    notes.push(format!(
+                        "ignoring implausible ETH refund at block {} while latest_timestamp {} < T_reveal {} (HTLC.refund reverts before timelock)",
+                        r.block_number, eth.latest_timestamp, lock.t_reveal
+                    ));
+                    return None;
+                }
                 // REVIEW-4 R4-7: a refund read only from the `getLock` record (no `Refunded` log: a lagging index, a capped range) carries
                 // the poll's head as an upper bound of its block, which only grows. It is the same refund, first seen at the block
                 // recorded: finality is counted from there (as for Alice's claim), not restarted at every poll.
@@ -3289,12 +3358,8 @@ fn bob_fact(
                     ));
                     return Some(Event::EthRefundMined { block_number: r.block_number });
                 }
-                return eth
-                    .block_finalized(*block_number, file.public.params.profile.gates().min_eth_confirmations)
+                return eth_refund_final_agreed(file, lock, *block_number, eth, now, notes)
                     .then_some(Event::EthRefundFinal);
-            }
-            if let Some(seen) = bob_preimage_fact(file, lock, noid, eth, now, notes) {
-                return seen;
             }
             match eth.find_lock(&lock.lock_id) {
                 Some(l) if !l.refunded && !l.claimed => {
@@ -3434,18 +3499,186 @@ fn second_node_sees_no_pending_call(noid: &NoidObservation, notes: &mut Vec<Stri
     true
 }
 
+/// P1-3 (`02:M2`): Require valid `T_reveal` time, primary finality, AND clean dual-node agreement
+/// (when dual-node is configured or required) before transitioning Bob to terminal `EthRefundFinal`.
+fn eth_refund_final_agreed(
+    file: &SwapFile,
+    lock: &LockSummary,
+    block_number: u64,
+    eth: &EthObservation,
+    now: u64,
+    notes: &mut Vec<String>,
+) -> bool {
+    let gates = file.public.params.profile.gates();
+    if eth.latest_timestamp < lock.t_reveal {
+        notes.push(format!(
+            "not finalizing ETH refund: primary latest_timestamp {} < T_reveal {}",
+            eth.latest_timestamp, lock.t_reveal
+        ));
+        return false;
+    }
+    if !eth.block_finalized(block_number, gates.min_eth_confirmations) {
+        return false;
+    }
+    if let Some(err) = &eth.second_error {
+        notes.push(format!(
+            "not finalizing ETH refund while second Ethereum node errored ({err}); waiting for dual-node agreement"
+        ));
+        return false;
+    }
+    match eth.second.as_deref() {
+        Some(sec) => {
+            if let Some(why) = second_stale("eth (second node)", sec.observed_at, eth.observed_at.unwrap_or(now)) {
+                notes.push(format!("not finalizing ETH refund: {why}"));
+                return false;
+            }
+            if sec.latest_timestamp < lock.t_reveal {
+                notes.push(format!(
+                    "not finalizing ETH refund: second Ethereum node latest_timestamp {} < T_reveal {}",
+                    sec.latest_timestamp, lock.t_reveal
+                ));
+                return false;
+            }
+            let sec_claimed = sec.claimed.as_ref().is_some_and(|c| c.lock_id == lock.lock_id)
+                || sec.find_lock(&lock.lock_id).is_some_and(|l| l.claimed);
+            if sec_claimed {
+                notes.push(
+                    "not finalizing ETH refund: second Ethereum node shows the lock as claimed".into(),
+                );
+                return false;
+            }
+            let sec_ref = sec
+                .refunded
+                .as_ref()
+                .filter(|r| r.lock_id == lock.lock_id);
+            let sec_from_record_only = sec.claim_state_from_record
+                && sec_ref.is_some_and(|r| r.tx_hash == [0u8; 32]);
+            let sec_ref_block = if sec_from_record_only {
+                None
+            } else {
+                sec_ref.map(|r| r.block_number)
+            };
+            let sec_refunded = sec_ref.is_some()
+                || sec.find_lock(&lock.lock_id).is_some_and(|l| l.refunded && !l.claimed);
+            if !sec_refunded {
+                notes.push(
+                    "not finalizing ETH refund: second Ethereum node does not confirm the lock as refunded (F5)"
+                        .into(),
+                );
+                return false;
+            }
+            if let (Some(a), Some(b)) = (eth.finalized_block, sec.finalized_block) {
+                let diff = a.abs_diff(b);
+                if diff > gates.max_eth_finalized_diff_blocks {
+                    notes.push(format!(
+                        "not finalizing ETH refund: finalized height skew {diff} exceeds limit {}",
+                        gates.max_eth_finalized_diff_blocks
+                    ));
+                    return false;
+                }
+            }
+            let eff_block = sec_ref_block.map_or(block_number, |b2| block_number.max(b2));
+            if !sec.block_finalized(eff_block, gates.min_eth_confirmations) {
+                notes.push(format!(
+                    "not finalizing ETH refund: refund block {eff_block} is not yet final on second Ethereum node"
+                ));
+                return false;
+            }
+            true
+        }
+        None => {
+            if file.public.params.profile.requires_second_node() && !eth.single_node_ok {
+                notes.push(
+                    "not finalizing ETH refund without a second Ethereum node (F5; pass --eth-rpc twice or --single-node-ok)"
+                        .into(),
+                );
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// P1-2 (`02:M1`): Validate second Parano1d node availability & freshness before any terminal `Abort`.
+fn noid_second_for_abort<'a>(
+    file: &SwapFile,
+    noid: &'a NoidObservation,
+    now: u64,
+) -> Result<Option<&'a NoidObservation>, String> {
+    if let Some(err) = &noid.second_error {
+        return Err(format!("second Parano1d node errored: {err}"));
+    }
+    match noid.second.as_deref() {
+        Some(sec) => {
+            let reference = noid.observed_at.unwrap_or(now);
+            if let Some(why) = second_stale("noid (second node)", sec.observed_at, reference) {
+                return Err(why);
+            }
+            Ok(Some(sec))
+        }
+        None => {
+            if file.public.params.profile.requires_second_node() && !noid.single_node_ok {
+                return Err("second Parano1d node required before terminal abort (F5)".into());
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// P1-2 (`02:M1`): Conservative Parano1d tip for terminal `Abort` decisions.
+/// Requires dual-node agreement (zero `second_error`, fresh second node, tip skew <= `MAX_NOID_TIP_DIFF`,
+/// and second node present whenever required by the profile unless `single_node_ok`).
+fn noid_abort_min_tip(file: &SwapFile, noid: &NoidObservation, now: u64) -> Result<u64, String> {
+    match noid_second_for_abort(file, noid, now)? {
+        Some(sec) => {
+            let diff = noid.tip.abs_diff(sec.tip);
+            if diff > MAX_NOID_TIP_DIFF {
+                return Err(format!(
+                    "Parano1d tip disagreement: primary {}, second {} (diff {diff} > {MAX_NOID_TIP_DIFF})",
+                    noid.tip, sec.tip
+                ));
+            }
+            Ok(noid.tip.min(sec.tip))
+        }
+        None => Ok(noid.tip),
+    }
+}
+
+/// P1-2 (`02:M1`): Conservative Parano1d `next_call_height` for terminal `Abort` decisions.
+fn noid_abort_min_next_call_height(
+    file: &SwapFile,
+    noid: &NoidObservation,
+    now: u64,
+) -> Result<u64, String> {
+    let _ = noid_abort_min_tip(file, noid, now)?;
+    Ok(match noid.second.as_deref() {
+        Some(sec) => noid.next_call_height.min(sec.next_call_height),
+        None => noid.next_call_height,
+    })
+}
+
 /// The NOID side of Bob's `secret_seen`: claim, wait, or (claim branch closed) abort. Unchanged by F9 except that the
 /// instance is judged gone by slot and incarnation, and that the caller may turn a wait or an abort into `refund_eth`.
-fn bob_claim_action(file: &SwapFile, preimage: &[u8; 32], noid: &NoidObservation, notes: &mut Vec<String>) -> Action {
+fn bob_claim_action(file: &SwapFile, preimage: &[u8; 32], noid: &NoidObservation, now: u64, notes: &mut Vec<String>) -> Action {
     let params_ = &file.public.params;
     let g = params_.profile.gates();
     let d = params_.deadline_height;
-    if our_instance_gone(file, noid) {
-        // CHAOS F-11: positive evidence that the close came at or after D (the recovery branch, which pays Alice): the instance was seen alive
-        // when the claim branch had closed (the file's own poll), or the operator recorded a close at or after D with `tick --closed-by`. Then
-        // Bob's NOID leg is over, whoever closed it; the abort is given once his ETH leg is settled (the caller).
-        if params::alice_refund_ready(noid.tip, d) {
-            // The reason names the evidence (CHAOS M3): the operator's recorded close, or the poll that listed the instance.
+    let primary_gone = our_instance_gone(file, noid);
+    let second_has_instance = noid
+        .second
+        .as_deref()
+        .is_some_and(|sec| !instance_gone_in(&file.phase, sec));
+    if primary_gone && second_has_instance {
+        notes.push(
+            "WARNING: primary Parano1d node hides the funded instance, but second node shows it live: proceeding with urgent ClaimNoid (P1-9)"
+                .into(),
+        );
+    } else if primary_gone {
+        // CHAOS F-11 & P1-2: positive evidence that the close came at or after D (the recovery branch, which pays Alice).
+        // 1. Explicit operator-attested close (`tick --closed-by TXID --apply`): honor unless a second node contradicts it.
+        if params::alice_refund_ready(noid.tip, d)
+            && noid.second.as_deref().is_none_or(|s| params::alice_refund_ready(s.tip, d))
+        {
             let operator = file.history.iter().rev().find_map(|h| h.event.strip_prefix("noid_closed_after_deadline:"));
             if let Some(detail) = operator {
                 let (txid, height) = detail.split_once(':').unwrap_or((detail, "?"));
@@ -3455,7 +3688,10 @@ fn bob_claim_action(file: &SwapFile, preimage: &[u8; 32], noid: &NoidObservation
                     ),
                 };
             }
-            if last_history(file, "noid_instance_alive_at_d").is_some() {
+        }
+        // 2. Automatic observation-driven abort (`noid_instance_alive_at_d`): require dual-node agreement.
+        if let Ok(min_tip) = noid_abort_min_tip(file, noid, now) {
+            if params::alice_refund_ready(min_tip, d) && last_history(file, "noid_instance_alive_at_d").is_some() {
                 let tip = file.history.iter().rev().find_map(|h| h.event.strip_prefix(BOB_ALIVE_TIP)).unwrap_or("?");
                 return Action::Abort {
                     reason: format!(
@@ -3486,14 +3722,53 @@ fn bob_claim_action(file: &SwapFile, preimage: &[u8; 32], noid: &NoidObservation
             };
         }
     }
-    let h = noid.next_call_height;
+    // P1-2 (`02:M1`): Never let a single lying primary claiming `next_call_height >= D` abort Bob while
+    // the second node shows the claim branch open! If primary says `>= D` and second says `< D`, keep
+    // offering `ClaimNoid` using the lower height. Only emit `Abort` when BOTH nodes agree `>= D`!
+    let mut h = noid.next_call_height;
+    if params::classify_claim_height(h, d) == ClaimHeight::TooLate {
+        if let Some(sec) = noid.second.as_deref() {
+            if params::classify_claim_height(sec.next_call_height, d) != ClaimHeight::TooLate {
+                notes.push(format!(
+                    "WARNING: primary Parano1d node reports next_call_height {h} >= D {d}, but second node reports {} (< D): refusing to abort and continuing ClaimNoid",
+                    sec.next_call_height
+                ));
+                h = sec.next_call_height;
+            }
+        }
+    }
+    let claim_fee_obs = if noid.fee_estimate_1_1.is_some() {
+        noid
+    } else {
+        noid.second.as_deref().unwrap_or(noid)
+    };
+    let claim_fee = close_fee_for(params_.contract_version, claim_fee_obs, params_.max_fee_micronoid);
     match params::classify_claim_height(h, d) {
-        ClaimHeight::TooLate => Action::Abort {
-            reason: format!("claim branch closed: next call height {h} >= D {d}; Alice can refund"),
+        ClaimHeight::TooLate => match noid_abort_min_next_call_height(file, noid, now) {
+            Ok(min_h) if params::classify_claim_height(min_h, d) == ClaimHeight::TooLate => Action::Abort {
+                reason: format!("claim branch closed: next call height {min_h} >= D {d}; Alice can refund"),
+            },
+            Ok(min_h) => {
+                notes.push(format!(
+                    "not aborting: lower Parano1d next_call_height {min_h} is still below D {d}; continuing ClaimNoid"
+                ));
+                Action::ClaimNoid {
+                    call_height: min_h,
+                    fee_micronoid: claim_fee,
+                    preimage: *preimage,
+                }
+            }
+            Err(why) => {
+                let reason = format!(
+                    "primary reports next call height {h} >= D {d}, but refusing terminal abort without dual-node agreement ({why})"
+                );
+                notes.push(reason.clone());
+                Action::Wait { reason }
+            }
         },
         ClaimHeight::LateButValid => {
             notes.push(format!("claim at {h} is past the D-19 target; proving anyway"));
-            Action::ClaimNoid { call_height: h, fee_micronoid: close_fee_for(params_.contract_version, noid, params_.max_fee_micronoid), preimage: *preimage }
+            Action::ClaimNoid { call_height: h, fee_micronoid: claim_fee, preimage: *preimage }
         }
         ClaimHeight::OnTarget => match g.rotation_guard(h) {
             RotationGuard::WaitForBoundary { blocks } => Action::Wait {
@@ -3506,7 +3781,7 @@ fn bob_claim_action(file: &SwapFile, preimage: &[u8; 32], noid: &NoidObservation
                     ),
                 },
                 RotationGuard::ProveNow => {
-                    Action::ClaimNoid { call_height: h, fee_micronoid: close_fee_for(params_.contract_version, noid, params_.max_fee_micronoid), preimage: *preimage }
+                    Action::ClaimNoid { call_height: h, fee_micronoid: claim_fee, preimage: *preimage }
                 }
             },
         },
@@ -3545,6 +3820,9 @@ fn bob_refund_seen(file: &SwapFile, p: &BobPhase, eth: &EthObservation) -> Optio
         _ => return None,
     };
     let r = eth.refunded.as_ref().filter(|r| r.lock_id == lock.lock_id)?;
+    if eth.latest_timestamp < lock.t_reveal {
+        return None;
+    }
     Some(Event::EthRefundMined { block_number: r.block_number })
 }
 
@@ -4000,10 +4278,29 @@ fn bob_action(
             // (design step 8 lets Bob shrink W_A down to W_A_min); `lock_by_height`
             // in the file is the nominal one for the full window.
             let last = g.bob_lock_by_min_window(d);
-            if noid.tip > last {
-                return Action::Abort {
-                    reason: format!("last lock height {last} passed before Alice's funding was final"),
-                };
+            let max_tip = noid.second.as_deref().map_or(noid.tip, |s| noid.tip.max(s.tip));
+            if max_tip > last {
+                match noid_abort_min_tip(file, noid, now) {
+                    Ok(min_tip) if min_tip > last => {
+                        return Action::Abort {
+                            reason: format!("last lock height {last} passed before Alice's funding was final"),
+                        };
+                    }
+                    Ok(min_tip) => {
+                        let msg = format!(
+                            "primary/second Parano1d tips disagree around last lock height {last} (max {max_tip}, min {min_tip}); refusing terminal abort"
+                        );
+                        notes.push(msg.clone());
+                        return Action::Wait { reason: msg };
+                    }
+                    Err(why) => {
+                        let msg = format!(
+                            "last lock height {last} passed on primary tip {max_tip}, but refusing terminal abort without dual-node agreement: {why}"
+                        );
+                        notes.push(msg.clone());
+                        return Action::Wait { reason: msg };
+                    }
+                }
             }
             Action::Wait { reason: "waiting for Alice's funding".into() }
         }
@@ -4033,16 +4330,77 @@ fn bob_action(
                         None
                     };
                     if let Some(e) = past {
-                        return Action::Abort { reason: format!("not locking: {e}") };
+                        match noid_abort_min_tip(file, noid, now) {
+                            Ok(min_tip)
+                                if min_tip > last
+                                    || (matches!(cancelled_lock(file), CancelledLock::None)
+                                        && min_tip > final_at_tip.saturating_add(g.b_bob)) =>
+                            {
+                                return Action::Abort { reason: format!("not locking: {e}") };
+                            }
+                            Ok(_) | Err(_) => {
+                                notes.push(format!("not locking ({e}), but refusing terminal abort without dual-node agreement"));
+                                return Action::Wait {
+                                    reason: format!("not locking ({e}); waiting for dual-node Parano1d agreement before aborting"),
+                                };
+                            }
+                        }
                     }
                     notes.push(format!("not lock_eth: {why}"));
                     return Action::Wait { reason: format!("more than one instance at the contract root: {why}") };
                 }
-                Err(InstanceProblem::Rejected(e)) => return Action::Abort { reason: format!("funding check failed: {e}") },
+                Err(InstanceProblem::Rejected(e)) => {
+                    // P1-2: Never abort on a primary-only instance rejection without dual-node agreement!
+                    match noid_second_for_abort(file, noid, now) {
+                        Ok(None) => return Action::Abort { reason: format!("funding check failed: {e}") },
+                        Ok(Some(sec)) if matches!(instance_ok(file, sec), Err(InstanceProblem::Rejected(_))) => {
+                            return Action::Abort { reason: format!("funding check failed: {e}") };
+                        }
+                        Ok(Some(_)) => {
+                            let msg = format!(
+                                "primary Parano1d funding check failed ({e}), but second node disagrees; refusing terminal abort"
+                            );
+                            notes.push(msg.clone());
+                            return Action::Wait { reason: msg };
+                        }
+                        Err(why) => {
+                            let msg = format!(
+                                "primary Parano1d funding check failed ({e}), refusing terminal abort without dual-node agreement ({why})"
+                            );
+                            notes.push(msg.clone());
+                            return Action::Wait { reason: msg };
+                        }
+                    }
+                }
             }
             if let Some(active) = &noid.active_authority {
                 if active != &file.public.claim_authority {
-                    return Action::Abort { reason: "the contract is already on the recovery branch".into() };
+                    // P1-2: Require dual-node agreement that the contract is on the recovery branch!
+                    match noid_second_for_abort(file, noid, now) {
+                        Ok(None) => {
+                            return Action::Abort { reason: "the contract is already on the recovery branch".into() };
+                        }
+                        Ok(Some(sec))
+                            if sec
+                                .active_authority
+                                .as_deref()
+                                .is_some_and(|a| a != file.public.claim_authority.as_str()) =>
+                        {
+                            return Action::Abort { reason: "the contract is already on the recovery branch".into() };
+                        }
+                        Ok(Some(_)) => {
+                            let msg = "primary Parano1d reports contract on recovery branch, but second node disagrees; refusing terminal abort".to_string();
+                            notes.push(msg.clone());
+                            return Action::Wait { reason: msg };
+                        }
+                        Err(why) => {
+                            let msg = format!(
+                                "primary Parano1d reports contract on recovery branch, refusing terminal abort without dual-node agreement ({why})"
+                            );
+                            notes.push(msg.clone());
+                            return Action::Wait { reason: msg };
+                        }
+                    }
                 }
             }
             if !noid.pending_calls.is_empty() {
@@ -4056,13 +4414,37 @@ fn bob_action(
                 let m = params_.contract_version.f_max_multiplier();
                 let needed = est.saturating_mul(m).max(params::F_MAX_FLOOR_MICRONOID);
                 if params_.max_fee_micronoid < needed {
-                    return Action::Abort {
-                        reason: format!(
-                            "F_max {} is below max(50,000, {m} x estimate {est}) = {needed}: the contract v{} rule (multiplier {m}) (T5)",
-                            params_.max_fee_micronoid,
-                            params_.contract_version.number()
-                        ),
-                    };
+                    let abort_reason = format!(
+                        "F_max {} is below max(50,000, {m} x estimate {est}) = {needed}: the contract v{} rule (multiplier {m}) (T5)",
+                        params_.max_fee_micronoid,
+                        params_.contract_version.number()
+                    );
+                    // P1-2: Require dual-node agreement before aborting on T5 fee estimate!
+                    match noid_second_for_abort(file, noid, now) {
+                        Ok(None) => return Action::Abort { reason: abort_reason },
+                        Ok(Some(sec))
+                            if sec.fee_estimate_1_1.is_some_and(|est2| {
+                                params_.max_fee_micronoid
+                                    < est2.saturating_mul(m).max(params::F_MAX_FLOOR_MICRONOID)
+                            }) =>
+                        {
+                            return Action::Abort { reason: abort_reason };
+                        }
+                        Ok(Some(_)) => {
+                            let msg = format!(
+                                "{abort_reason}; second Parano1d node disagrees on fee estimate, refusing terminal abort"
+                            );
+                            notes.push(msg.clone());
+                            return Action::Wait { reason: msg };
+                        }
+                        Err(why) => {
+                            let msg = format!(
+                                "{abort_reason}; refusing terminal abort without dual-node agreement ({why})"
+                            );
+                            notes.push(msg.clone());
+                            return Action::Wait { reason: msg };
+                        }
+                    }
                 }
             }
             // Without a chain timestamp (I1) cannot be evaluated: wait, do not let the
@@ -4100,7 +4482,29 @@ fn bob_action(
             match chosen {
                 Ok(t_reveal) => {
                     if noid.instance.as_ref().map(|i| i.creation_id) != Some(instance.creation_id) {
-                        return Action::Abort { reason: "instance incarnation changed".into() };
+                        // P1-2: Require dual-node agreement before aborting on incarnation mismatch!
+                        match noid_second_for_abort(file, noid, now) {
+                            Ok(None) => return Action::Abort { reason: "instance incarnation changed".into() },
+                            Ok(Some(sec))
+                                if sec.find_instance(instance).is_none()
+                                    && sec.instance.as_ref().map(|i| i.creation_id)
+                                        != Some(instance.creation_id) =>
+                            {
+                                return Action::Abort { reason: "instance incarnation changed".into() };
+                            }
+                            Ok(Some(_)) => {
+                                let msg = "primary Parano1d reports instance incarnation changed, but second node disagrees; refusing terminal abort".to_string();
+                                notes.push(msg.clone());
+                                return Action::Wait { reason: msg };
+                            }
+                            Err(why) => {
+                                let msg = format!(
+                                    "primary Parano1d reports instance incarnation changed, refusing terminal abort without dual-node agreement ({why})"
+                                );
+                                notes.push(msg.clone());
+                                return Action::Wait { reason: msg };
+                            }
+                        }
                     }
                     // `poseidon` kind (docs/poseidon-leg.md 6 and review V2-8, V2-10): no earlier lock on this A, and Bob's own client R has
                     // been seen to authorize on his machine. Nothing is locked on a guess. Checked here, after the timing gates, so that a
@@ -4124,7 +4528,84 @@ fn bob_action(
                         token: params_.eth.token,
                     }
                 }
-                Err(e) => Action::Abort { reason: e },
+                Err(e) => {
+                    let depends_on_noid_tip = match cancelled_lock(file) {
+                        CancelledLock::None => true,
+                        CancelledLock::Known(t0) => {
+                            let chain_now = eth_now(eth, now);
+                            let eth_time_ok = t0.saturating_sub(chain_now) >= g.m_a_s
+                                && t0.saturating_sub(chain_now.saturating_add(g.de_s)) >= g.w_a_min_s;
+                            if !eth_time_ok {
+                                // P1-2: When a second Ethereum node is present, require its agreement on
+                                // Ethereum chain time before aborting on an expired cancelled-lock window!
+                                if let Some(sec) = eth.second.as_deref() {
+                                    if let Some(why) = second_stale("eth (second node)", sec.observed_at, eth.observed_at.unwrap_or(now)) {
+                                        notes.push(format!("{e}; refusing terminal abort: {why}"));
+                                        return Action::Wait { reason: format!("{e}; refusing terminal abort: {why}") };
+                                    }
+                                    if sec.latest_timestamp == 0 {
+                                        let msg = format!("{e}; second Ethereum node latest_timestamp unknown, refusing terminal abort");
+                                        notes.push(msg.clone());
+                                        return Action::Wait { reason: msg };
+                                    }
+                                    let sec_chain_now = eth_now(sec, now);
+                                    let sec_eth_time_ok = t0.saturating_sub(sec_chain_now) >= g.m_a_s
+                                        && t0.saturating_sub(sec_chain_now.saturating_add(g.de_s)) >= g.w_a_min_s;
+                                    if sec_eth_time_ok {
+                                        let msg = format!(
+                                            "{e}; second Ethereum node latest_timestamp {} still leaves cancelled lock within window, refusing terminal abort",
+                                            sec.latest_timestamp
+                                        );
+                                        notes.push(msg.clone());
+                                        return Action::Wait { reason: msg };
+                                    }
+                                }
+                            }
+                            eth_time_ok
+                        }
+                        CancelledLock::Unrecorded => false,
+                    };
+                    if !depends_on_noid_tip {
+                        Action::Abort { reason: e }
+                    } else {
+                        match noid_abort_min_tip(file, noid, now) {
+                            Ok(min_tip) => {
+                                let min_still_fails = match cancelled_lock(file) {
+                                    CancelledLock::None => {
+                                        g.choose_t_reveal(d, min_tip, t_now, *final_at_tip).is_err()
+                                    }
+                                    CancelledLock::Known(t0) => {
+                                        min_tip > g.bob_lock_by_min_window(d)
+                                            || g.check_i1_eth(d, min_tip, t0, t_now).is_err()
+                                    }
+                                    CancelledLock::Unrecorded => true,
+                                };
+                                if min_still_fails {
+                                    Action::Abort { reason: e }
+                                } else {
+                                    notes.push(format!(
+                                        "{e}; second node still within lock window, refusing terminal abort"
+                                    ));
+                                    Action::Wait {
+                                        reason: format!(
+                                            "{e}; waiting for dual-node Parano1d agreement before aborting"
+                                        ),
+                                    }
+                                }
+                            }
+                            Err(why) => {
+                                notes.push(format!(
+                                    "{e}; refusing terminal abort without dual-node agreement ({why})"
+                                ));
+                                Action::Wait {
+                                    reason: format!(
+                                        "{e}; refusing terminal abort without dual-node agreement ({why})"
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         B::LockSubmitted { instance, t_reveal, .. } => {
@@ -4142,7 +4623,42 @@ fn bob_action(
                     && t_reveal.saturating_sub(eth_now(eth, now).saturating_add(g.de_s)) >= g.w_a_min_s;
                 // The lock was dropped and its terms are no longer safe: once chain time has reached its `T_reveal` even a late landing
                 // would be refundable at once and no longer a swap, so Bob stops (`aborted`) instead of waiting for ever.
+                // P1-2: Require Ethereum dual-node agreement on `latest_timestamp >= T_reveal` before aborting!
                 if !ok && eth_now(eth, now) >= *t_reveal {
+                    if let Some(err) = &eth.second_error {
+                        let msg = format!(
+                            "dropped lock T_reveal {t_reveal} passed on primary Ethereum node, but second node errored ({err}); refusing terminal abort"
+                        );
+                        notes.push(msg.clone());
+                        return Action::Wait { reason: msg };
+                    }
+                    match eth.second.as_deref() {
+                        Some(sec) => {
+                            if let Some(why) = second_stale("eth (second node)", sec.observed_at, eth.observed_at.unwrap_or(now)) {
+                                let msg = format!(
+                                    "dropped lock T_reveal {t_reveal} passed on primary Ethereum node, but refusing terminal abort: {why}"
+                                );
+                                notes.push(msg.clone());
+                                return Action::Wait { reason: msg };
+                            }
+                            if sec.latest_timestamp == 0 || eth_now(sec, now) < *t_reveal {
+                                let msg = format!(
+                                    "primary Ethereum node claims T_reveal {t_reveal} passed (ts {}), but second node reports ts {} (< T_reveal); refusing terminal abort",
+                                    eth.latest_timestamp, sec.latest_timestamp
+                                );
+                                notes.push(msg.clone());
+                                return Action::Wait { reason: msg };
+                            }
+                        }
+                        None if file.public.params.profile.requires_second_node() && !eth.single_node_ok => {
+                            let msg = format!(
+                                "dropped lock T_reveal {t_reveal} passed on primary Ethereum node, but second Ethereum node is required before terminal abort (F5)"
+                            );
+                            notes.push(msg.clone());
+                            return Action::Wait { reason: msg };
+                        }
+                        None => {}
+                    }
                     return Action::Abort {
                         reason: format!("the lock with T_reveal {t_reveal} was dropped, is not safe to re-send and its T_reveal has passed; if it still lands, look at the contract: claim the NOID before D if a secret was published, refund the ETH only if the lock is unclaimed"),
                     };
@@ -4234,7 +4750,7 @@ fn bob_action(
             }
         }
         B::SecretSeen { lock, preimage, .. } => {
-            let base = bob_claim_action(file, preimage, noid, notes);
+            let base = bob_claim_action(file, preimage, noid, now, notes);
             let action = bob_with_eth_left(base, bob_eth_left(file, lock, eth), notes);
             // REVIEW-4 R4-6 (found by the chaos test): an `abort` ends the file, so it is given only once the Ethereum leg is settled for good:
             // the lock is closed (claimed or refunded) in a block that is final. A refund that a reorg can still take back, or a lock this poll
@@ -6029,8 +6545,11 @@ mod tests {
         assert!(matches!(super::decide(&file, &n, &good_eth, 1_000).action, Action::Wait { reason } if reason.contains("stale")));
         n.observed_at = Some(1_000 - MAX_OBSERVATION_AGE_S);
         assert_eq!(super::decide(&file, &n, &good_eth, 1_000).action.kind(), "fund_noid");
-        // An abort is not held back by a missing timestamp (nothing is spent).
-        let late = noid_at(300_080);
+        // P1-2: On production, a single-node poll without --single-node-ok refuses terminal Abort (returns Wait);
+        // with --single-node-ok (or dual-node agreement) an abort is not held back by missing timestamps.
+        let mut late = noid_at(300_080);
+        assert!(matches!(super::decide(&file, &late, &eth_at(1, 1_000), 1_000).action, Action::Wait { .. }));
+        late.single_node_ok = true;
         assert!(matches!(super::decide(&file, &late, &eth_at(1, 1_000), 1_000).action, Action::Abort { .. }));
         // Bob without a chain timestamp waits instead of aborting or locking.
         let b = bob_file(&s);
@@ -6603,5 +7122,277 @@ mod tests {
                 LockGone::ForGood(msg) => panic!("{profile} must not declare lock gone without finalized_timestamp: {msg}"),
             }
         }
+    }
+
+    // ------------------------------------------------------------ v0.8.2 P1-2, P1-3, P1-9 Regressions
+
+    fn v082_audit_bob(s: &Secret) -> (SwapFile, LockSummary, EthLock, u64) {
+        let mut f = bob_file(s);
+        let t_rev = 1_700_010_000u64;
+        let l = lock_for(&f, t_rev, 500);
+        let sm = summary(&l);
+        f.phase = Phase::Bob(BobPhase::Locked {
+            instance: NoidInstance { slot_index: 9, creation_id: 42, amount_micronoid: 10_000_000 },
+            lock: sm.clone(),
+        });
+        (f, sm, l, t_rev)
+    }
+
+    fn v082_audit_noid(tip: u64, now: u64) -> NoidObservation {
+        let mk = || NoidObservation {
+            observed_at: Some(now),
+            tip_time: Some(now),
+            epoch_anchor: Some([7; 32]),
+            ..funded(tip, 10_000_000)
+        };
+        let mut n = mk();
+        n.second = Some(Box::new(mk()));
+        n
+    }
+
+    fn v082_audit_eth(
+        f: &SwapFile,
+        l: &EthLock,
+        block: u64,
+        now: u64,
+        x: Option<[u8; 32]>,
+        refunded: bool,
+    ) -> EthObservation {
+        let mut l = l.clone();
+        l.claimed = x.is_some();
+        l.refunded = refunded;
+        EthObservation {
+            observed_at: Some(now),
+            chain_id: Some(f.public.params.eth.chain_id),
+            contract_code_hash: f.public.params.eth.code_hash,
+            claimed: x.map(|p| EthClaimed {
+                lock_id: l.lock_id,
+                preimage: p,
+                block_number: 505,
+                tx_hash: [0xee; 32],
+            }),
+            refunded: refunded.then(|| crate::watch::EthRefunded {
+                lock_id: l.lock_id,
+                block_number: 505,
+                tx_hash: [0xdd; 32],
+            }),
+            lock: Some(l),
+            finalized_block: Some(block - 2),
+            ..eth_at(block, now)
+        }
+    }
+
+    #[test]
+    fn v082_p1_3_lying_primary_refund_never_masks_second_node_secret_or_finalizes_unagreed_refund() {
+        let s = Secret::generate().unwrap();
+        let (f0, _, l, t_rev) = v082_audit_bob(&s);
+        let now_before = t_rev - 3_000;
+        let n = v082_audit_noid(300_060, now_before);
+
+        // 1. Primary lies `refunded=true` BEFORE T_reveal while second node shows Alice's verified secret:
+        //    Bob MUST check secret FIRST and transition directly to `secret_seen` (NEVER `refund_mined` or `refunded`)!
+        let mut f = f0.clone();
+        let mut e = v082_audit_eth(&f, &l, 506, now_before, None, true);
+        e.second = Some(Box::new(v082_audit_eth(&f, &l, 506, now_before, Some(*s.bytes()), false)));
+        let o = tick_apply(&mut f, &n, &e, now_before, true).unwrap();
+        assert_eq!(f.phase.name(), "secret_seen", "must extract secret from RPC2 despite lying primary refund: {o:?}");
+        assert!(!f.phase.is_terminal());
+
+        // 2. Even with NO secret visible, a claimed refund BEFORE T_reveal MUST be rejected!
+        let mut f2 = f0.clone();
+        let mut e_early = v082_audit_eth(&f2, &l, 506, now_before, None, true);
+        e_early.second = Some(Box::new(v082_audit_eth(&f2, &l, 506, now_before, None, false)));
+        let o2 = tick_apply(&mut f2, &n, &e_early, now_before, true).unwrap();
+        assert_eq!(f2.phase.name(), "locked", "refund before T_reveal must be ignored: {o2:?}");
+
+        // 3. After T_reveal, primary lies `refunded=true` up to finalized block while second shows open (not refunded):
+        //    MUST NOT transition to terminal `Refunded` without dual-node agreement!
+        let now_after = t_rev + 600;
+        let n_after = v082_audit_noid(300_060, now_after);
+        let mut f3 = f0;
+        for b in [506u64, 700, 900] {
+            let mut e_one = v082_audit_eth(&f3, &l, b, now_after, None, true);
+            e_one.second = Some(Box::new(v082_audit_eth(&f3, &l, b, now_after, None, false)));
+            tick_apply(&mut f3, &n_after, &e_one, now_after, true).unwrap();
+        }
+        assert_eq!(f3.phase.name(), "refund_mined", "must stay non-terminal without RPC2 refund agreement");
+        assert!(!f3.phase.is_terminal());
+
+        // 4. If second node NOW reveals Alice's secret while Bob is in `refund_mined`, Bob still learns it!
+        let mut e_rev = v082_audit_eth(&f3, &l, 910, now_after, None, true);
+        e_rev.second = Some(Box::new(v082_audit_eth(&f3, &l, 910, now_after, Some(*s.bytes()), false)));
+        tick_apply(&mut f3, &n_after, &e_rev, now_after, true).unwrap();
+        assert_eq!(f3.phase.name(), "secret_seen", "must extract secret even from refund_mined");
+    }
+
+    #[test]
+    fn v082_p1_2_and_p1_9_lying_primary_noid_tip_never_aborts_bob_and_stale_tip_time_allows_claim() {
+        let s = Secret::generate().unwrap();
+        let (mut f, sm, l, t_rev) = v082_audit_bob(&s);
+        let now = t_rev - 3_000;
+        f.phase = Phase::Bob(BobPhase::SecretSeen {
+            instance: NoidInstance { slot_index: 9, creation_id: 42, amount_micronoid: 10_000_000 },
+            lock: sm,
+            preimage: *s.bytes(),
+            seen_at_tip: 300_060,
+            seen_at_time: now,
+            attempts: 0,
+        });
+        let d = f.public.params.deadline_height;
+        let mut e = v082_audit_eth(&f, &l, 900, now, Some(*s.bytes()), false);
+        e.second = Some(Box::new(e.clone()));
+
+        // Primary lies tip = D, next_call_height = D + 1, while second honestly says 300_062:
+        // Bob MUST NOT abort and MUST keep offering `claim_noid`!
+        let mut n = v082_audit_noid(300_062, now);
+        n.tip = d;
+        n.next_call_height = d + 1;
+        let o = tick_apply(&mut f, &n, &e, now, true).unwrap();
+        assert_eq!(f.phase.name(), "secret_seen", "lying primary must not abort Bob: {o:?}");
+        assert_eq!(o.decision.action.kind(), "claim_noid", "{o:?}");
+
+        // P1-9 (`02:M4`): Missing or stale tip_time on primary must NOT block Bob's urgent `claim_noid`!
+        let mut n_stale = v082_audit_noid(300_062, now);
+        n_stale.tip_time = None;
+        let o_none = tick_apply(&mut f, &n_stale, &e, now, true).unwrap();
+        assert_eq!(o_none.decision.action.kind(), "claim_noid", "{o_none:?}");
+        n_stale.tip_time = Some(now - 600);
+        let o_old = tick_apply(&mut f, &n_stale, &e, now, true).unwrap();
+        assert_eq!(o_old.decision.action.kind(), "claim_noid", "{o_old:?}");
+    }
+
+    #[test]
+    fn v082_phase2_p1_2_funding_final_and_lock_submitted_require_dual_node_agreement_for_abort() {
+        let s = Secret::generate().unwrap();
+        let (mut f, _, l, t_rev) = v082_audit_bob(&s);
+        let now = t_rev - 20_000;
+        let inst = NoidInstance { slot_index: 9, creation_id: 42, amount_micronoid: 10_000_000 };
+        f.phase = Phase::Bob(BobPhase::FundingFinal { instance: inst.clone(), final_at_tip: 300_040 });
+        let mut e = v082_audit_eth(&f, &l, 500, now, None, false);
+        e.lock = None;
+        e.locks.clear();
+        e.second = Some(Box::new(e.clone()));
+
+        let base_n = || {
+            let mut n = v082_audit_noid(300_050, now);
+            n.active_authority = Some(f.public.claim_authority.clone());
+            n.second.as_mut().unwrap().active_authority = Some(f.public.claim_authority.clone());
+            n
+        };
+
+        // 1. Primary lies `InstanceProblem::Rejected` (wrong amount) while second agrees valid -> Wait!
+        let mut n_rej = base_n();
+        n_rej.instance.as_mut().unwrap().amount_micronoid = 1;
+        let d1 = decide(&f, &n_rej, &e, now);
+        assert_eq!(d1.action.kind(), "wait", "primary-only Rejected must not abort: {d1:?}");
+
+        // 2. Primary lies `active_authority != claim_authority` while second agrees claim_authority -> Wait!
+        let mut n_auth = base_n();
+        n_auth.active_authority = Some(f.public.params.alice_noid.clone());
+        let d2 = decide(&f, &n_auth, &e, now);
+        assert_eq!(d2.action.kind(), "wait", "primary-only recovery authority must not abort: {d2:?}");
+
+        // 3. Primary inflates T5 `fee_estimate_1_1` while second has healthy estimate -> Wait!
+        let mut n_t5 = base_n();
+        n_t5.fee_estimate_1_1 = Some(f.public.params.max_fee_micronoid);
+        let d3 = decide(&f, &n_t5, &e, now);
+        assert_eq!(d3.action.kind(), "wait", "primary-only T5 spike must not abort: {d3:?}");
+
+        // 4. Primary lies `creation_id` mismatch while second shows original creation_id -> Wait!
+        let mut n_cid = base_n();
+        n_cid.instance.as_mut().unwrap().creation_id = 999;
+        let d4 = decide(&f, &n_cid, &e, now);
+        assert_eq!(d4.action.kind(), "wait", "primary-only incarnation mismatch must not abort: {d4:?}");
+
+        // 5. FundingFinal with CancelledLock::Known(t0): primary inflates ETH timestamp past m_a_s
+        //    while second ETH node still leaves t0 inside window -> Wait!
+        let mut f_can = f.clone();
+        f_can.history.push(crate::swapfile::HistoryEntry {
+            at: now - 100,
+            event: "intent_decided:lock_eth".into(),
+            from: "funding_final".into(),
+            to: "funding_final".into(),
+        });
+        f_can.history.push(crate::swapfile::HistoryEntry {
+            at: now - 50,
+            event: "intent_cancelled:lock_eth".into(),
+            from: "funding_final".into(),
+            to: "funding_final".into(),
+        });
+        f_can.cancelled_intents.push(crate::swapfile::PendingIntent {
+            action: "lock_eth".into(),
+            params: serde_json::json!({ "t_reveal": t_rev }),
+            decided_at: now - 100,
+            phase_at_decision: "funding_final".into(),
+            noid_tip: 300_050,
+            eth_block: 500,
+        });
+        let mut e_lie = e.clone();
+        e_lie.latest_timestamp = t_rev - 60; // primary claims past M_A cutoff
+        e_lie.second.as_mut().unwrap().latest_timestamp = now; // second says still 20,000s left
+        let d5 = decide(&f_can, &base_n(), &e_lie, now);
+        assert_eq!(d5.action.kind(), "wait", "primary-only ETH clock inflation must not abort FundingFinal: {d5:?}");
+
+        // 6. LockSubmitted post-`eth_lock_dropped`: primary claims `latest_timestamp >= t_reveal`
+        //    while second ETH node says `< t_reveal` -> Wait (NEVER Abort)!
+        let mut f_sub = f.clone();
+        f_sub.phase = Phase::Bob(BobPhase::LockSubmitted {
+            instance: inst,
+            tx_hash: None,
+            t_reveal: t_rev,
+            amount_wei: f.public.params.eth.amount_wei,
+            submitted_at: now - 2_000,
+        });
+        f_sub.history.push(crate::swapfile::HistoryEntry {
+            at: now - 2_000,
+            event: "lock_submitted".into(),
+            from: "funding_final".into(),
+            to: "lock_submitted".into(),
+        });
+        f_sub.history.push(crate::swapfile::HistoryEntry {
+            at: now - 100,
+            event: "eth_lock_dropped".into(),
+            from: "lock_submitted".into(),
+            to: "lock_submitted".into(),
+        });
+        let mut e_sub = e.clone();
+        e_sub.latest_timestamp = t_rev + 10;
+        e_sub.second.as_mut().unwrap().latest_timestamp = now;
+        let d6 = decide(&f_sub, &base_n(), &e_sub, now);
+        assert_eq!(d6.action.kind(), "wait", "primary-only ETH ts >= t_reveal must not abort LockSubmitted: {d6:?}");
+
+        // When BOTH ETH nodes agree `>= t_reveal` -> Abort is allowed!
+        e_sub.second.as_mut().unwrap().latest_timestamp = t_rev + 10;
+        let d6_ok = decide(&f_sub, &base_n(), &e_sub, now);
+        assert_eq!(d6_ok.action.kind(), "abort", "agreed ETH ts >= t_reveal should abort: {d6_ok:?}");
+    }
+
+    #[test]
+    fn v082_phase2_p1_9_bob_claims_noid_when_primary_hides_instance_or_omits_anchor_while_second_healthy() {
+        let s = Secret::generate().unwrap();
+        let (mut f, sm, l, t_rev) = v082_audit_bob(&s);
+        let now = t_rev - 3_000;
+        f.phase = Phase::Bob(BobPhase::SecretSeen {
+            instance: NoidInstance { slot_index: 9, creation_id: 42, amount_micronoid: 10_000_000 },
+            lock: sm,
+            preimage: *s.bytes(),
+            seen_at_tip: 300_060,
+            seen_at_time: now,
+            attempts: 0,
+        });
+        let mut e = v082_audit_eth(&f, &l, 900, now, Some(*s.bytes()), false);
+        e.second = Some(Box::new(e.clone()));
+
+        // Primary hides the funded instance (`instances: []`, `instance: None`) AND omits anchor/fees,
+        // while second Parano1d node honestly reports the live instance, anchor, and fees -> MUST ClaimNoid!
+        let mut n = v082_audit_noid(300_062, now);
+        n.instance = None;
+        n.instances.clear();
+        n.epoch_anchor = None;
+        n.fee_estimate_1_1 = None;
+        n.fee_floor = None;
+        let d = decide(&f, &n, &e, now);
+        assert_eq!(d.action.kind(), "claim_noid", "second node shows live instance -> must ClaimNoid: {d:?}");
+        assert!(d.notes.iter().any(|m| m.contains("hides the funded instance")), "{:?}", d.notes);
     }
 }

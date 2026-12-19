@@ -60,13 +60,17 @@ function makeFakeSpawnChild({ code = 0, stdout = "", stderr = "" } = {}) {
   return child;
 }
 
+const SAFE_TIMELOCK = Math.floor(Date.now() / 1000) + 1200;
+
 function makeSwapFile({ role, profile = "sol-devnet", asset = "sol", phase = "noid_funded" }) {
-  return {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const obj = {
     version: 1,
     chain: "solana",
     role,
     phase,
     created_at: 1735000000,
+    noid_funded_final: phase === "noid_funded",
     public: {
       contract_version: 2,
       contract_root: TEST_CONTRACT_ROOT,
@@ -88,12 +92,23 @@ function makeSwapFile({ role, profile = "sol-devnet", asset = "sol", phase = "no
         amount_units: "100000000",
         alice_receiver: TEST_ALICE_SOL,
         bob_sender: TEST_BOB_SOL,
-        timelock: 1735086400,
+        timelock: SAFE_TIMELOCK,
       },
     },
     sealed_secret: { alg: "argon2id", ct: "ROUTE_SECRET_SHOULD_NOT_LEAK" },
     sol_key: { pubkey: role === "alice" ? TEST_ALICE_SOL : TEST_BOB_SOL, sealed: { ct: "KEY_CT" } },
   };
+  if (role === "bob" && phase === "noid_funded") {
+    obj.last_verdict = {
+      action: "lock_sol",
+      reason: null,
+      blockers: [],
+      noid_tip: 1050,
+      sol_time: nowSec,
+      checked_at: nowSec,
+    };
+  }
+  return obj;
 }
 
 function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode, solAutopilot, setSolRpcConfig, backupSolSwap } = {}) {
@@ -250,7 +265,7 @@ function startTestServer(t, { authToken = AUTH_TOKEN, state = {}, beforeEncode, 
         confirmed: args.includes("--send"),
         lockId: HEX64_A,
         escrowPda: TEST_ESCROW_PDA,
-        timelock: "1735086400",
+        timelock: String(SAFE_TIMELOCK),
         txBase64: "STRIP_ME",
       }),
     });
@@ -535,7 +550,7 @@ test("HTTP transport serves all 10 routes with CSP & security headers and hides 
       kind: "refund_sol",
       lock_id: HEX64_A,
       escrow_pda: TEST_ESCROW_PDA,
-      timelock: 1735086400,
+      timelock: SAFE_TIMELOCK,
     },
   });
   assert.equal(intentSet.status, 200);

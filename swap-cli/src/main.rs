@@ -675,6 +675,8 @@ struct Observed {
     eth: EthObservation,
     now: u64,
     noid_rpc: Box<dyn JsonRpc>,
+    /// P1-9 (`02:M4`): Second Parano1d RPC retained for Bob's urgent `claim` failover.
+    noid_rpc_second: Option<Box<dyn JsonRpc>>,
     sources: serde_json::Value,
     /// REVIEW-3 G3: what the way the nodes were given says (e.g. both on one host); `tick` adds it to its notes.
     source_notes: Vec<String>,
@@ -723,7 +725,7 @@ fn observe_tracking(producer_cache: Option<&Path>, file: &SwapFile, flags: &Hash
         return Err("--now is for recorded fixtures only: it is refused together with --noid-rpc or --eth-rpc (it would disable the staleness check on a live node)".into());
     }
     let net = net(flags)?;
-    let ((noid_rpc, noid_src), noid_second, mut source_notes) = chain_source(flags, "noid", &net)?;
+    let ((mut noid_rpc, noid_src), mut noid_second, mut source_notes) = chain_source(flags, "noid", &net)?;
     let ((eth_rpc, eth_src), eth_second, eth_notes) = chain_source(flags, "eth", &net)?;
     source_notes.extend(eth_notes);
     let single_node_ok = flags.contains_key("single-node-ok");
@@ -748,31 +750,60 @@ fn observe_tracking(producer_cache: Option<&Path>, file: &SwapFile, flags: &Hash
     };
     let (tracked_slot, allow_truncated) = swap_cli::engine::noid_tracking(file, funding_slot);
     let agreed_amount = file.public.params.amount_micronoid;
-    let noid = NoidWatcher::new(&noid_rpc, file.public.opening_hex.clone())
+    // P1-9 (`02:M4`): Poll primary and second Parano1d nodes independently so a failing primary
+    // fails over to the healthy secondary (while attaching `second_error` so spends stay fail-closed).
+    let primary_noid_res = NoidWatcher::new(&noid_rpc, file.public.opening_hex.clone())
         .with_agreed_amount(agreed_amount)
         .with_tracked_slot(tracked_slot, allow_truncated)
-        .observe(tracked.as_deref())
-        .map_err(|e| format!("parano1d watcher: {e}"))?;
-    // REVIEW-2 F5: a second Parano1d node, polled in the same tick. It answers a different question (do you agree?), so it
-    // tracks no txid; if it fails, the first node's reading stands and the reason is attached for the engine to weigh.
-    let mut noid = noid;
-    let skip_second_mempool = noid.pending_calls.is_empty()
-        && !noid.mempool_scan_truncated
-        && !file.pending_intent.as_ref().is_some_and(|i| i.action == "refund_noid");
-    if let Some((rpc2, _)) = &noid_second {
-        match NoidWatcher::new(rpc2, file.public.opening_hex.clone())
-            .with_agreed_amount(agreed_amount)
-            .with_tracked_slot(tracked_slot, allow_truncated)
-            .with_skip_mempool_scan(skip_second_mempool)
-            .observe(None)
-        {
-            Ok(o) => noid.second = Some(Box::new(o)),
-            Err(e) => noid.second_error = Some(format!("parano1d watcher (second node): {e}")),
+        .observe(tracked.as_deref());
+    let mut noid = match primary_noid_res {
+        Ok(mut obs) => {
+            let skip_second_mempool = obs.pending_calls.is_empty()
+                && !obs.mempool_scan_truncated
+                && !file.pending_intent.as_ref().is_some_and(|i| i.action == "refund_noid");
+            if let Some((rpc2, _)) = &noid_second {
+                match NoidWatcher::new(rpc2, file.public.opening_hex.clone())
+                    .with_agreed_amount(agreed_amount)
+                    .with_tracked_slot(tracked_slot, allow_truncated)
+                    .with_skip_mempool_scan(skip_second_mempool)
+                    .observe(None)
+                {
+                    Ok(o) => obs.second = Some(Box::new(o)),
+                    Err(e) => obs.second_error = Some(format!("parano1d watcher (second node): {e}")),
+                }
+            }
+            obs.single_node_ok = single_node_ok;
+            obs.second_label = flags.get("noid-rpc").and_then(|v| v.get(1)).map(|u| redact(u));
+            obs
         }
-    }
-    noid.single_node_ok = single_node_ok;
-    // Display only (the note that the second node agreed): `scheme://host:port` of the second `--noid-rpc`, nothing from its path.
-    noid.second_label = flags.get("noid-rpc").and_then(|v| v.get(1)).map(|u| redact(u));
+        Err(e1) => {
+            let Some((rpc2, label2)) = noid_second.take() else {
+                return Err(format!("parano1d watcher: {e1}"));
+            };
+            match NoidWatcher::new(&rpc2, file.public.opening_hex.clone())
+                .with_agreed_amount(agreed_amount)
+                .with_tracked_slot(tracked_slot, allow_truncated)
+                .observe(tracked.as_deref())
+            {
+                Ok(mut obs) => {
+                    obs.second = None;
+                    obs.second_error = Some(format!("primary Parano1d node failed: {e1}"));
+                    obs.single_node_ok = false;
+                    obs.second_label = None;
+                    source_notes.push(format!(
+                        "primary Parano1d node failed ({e1}); failed over to second node ({label2}) in degraded single-node mode"
+                    ));
+                    noid_rpc = rpc2;
+                    obs
+                }
+                Err(e2) => {
+                    return Err(format!(
+                        "both Parano1d nodes failed: primary=({e1}); second=({e2})"
+                    ));
+                }
+            }
+        }
+    };
     // T21: the operator accepts the producer-concentration risk (never implied by a profile).
     noid.accept_producer_concentration = flags.contains_key("accept-producer-concentration");
     // D2 / F-19: the narrow acknowledgement (production only; refused at parse time above 650 or below 1).
@@ -883,36 +914,56 @@ fn observe_tracking(producer_cache: Option<&Path>, file: &SwapFile, flags: &Hash
     // REVIEW-6 R6-1: the all-`Locked`-logs scan of the poseidon kind is asked only while Bob can still decide to lock (before his lock is
     // seen, and for the re-send of a dropped one). After that nothing he does depends on it, so it is not asked and cannot fail a poll.
     let word_scan = swap_cli::engine::word_scan_wanted(file);
-    let eth = EthWatcher::new(&eth_rpc, p.contract, lock_id)
-        .with_lock_kind(p.lock_kind)
-        .with_token(p.token)
-        .with_discovery(LockDiscovery { sender: p.bob_sender, receiver: p.alice_receiver, hashlock: file.public.hashlock, token: p.token })
-        .with_from_block(from_block)
-        .with_pending_txs(pending.clone())
-        .with_word_scan(word_scan)
-        .with_reveal_tx(reveal_tx)
-        .with_signer(signer)
-        .observe()
-        .map_err(|e| format!("eth watcher: {e}"))?;
-    let mut eth = eth;
-    if let Some((rpc2, _)) = &eth_second {
-        let second = EthWatcher::new(rpc2, p.contract, lock_id)
+    // P1-9 (`02:M4`): Poll primary and second Ethereum nodes independently so a failing primary
+    // never blinds Bob to Alice's revealed secret on the secondary node (while `second_error` keeps
+    // `LockEth`/`RevealEth`/`EthRefundFinal` strictly fail-closed!).
+    let observe_eth = |rpc: &dyn JsonRpc| {
+        EthWatcher::new(rpc, p.contract, lock_id)
             .with_lock_kind(p.lock_kind)
             .with_token(p.token)
             .with_discovery(LockDiscovery { sender: p.bob_sender, receiver: p.alice_receiver, hashlock: file.public.hashlock, token: p.token })
             .with_from_block(from_block)
-            .with_pending_txs(pending)
+            .with_pending_txs(pending.clone())
             .with_word_scan(word_scan)
             .with_reveal_tx(reveal_tx)
             .with_signer(signer)
-            .observe();
-        match second {
-            Ok(o) => eth.second = Some(Box::new(o)),
-            Err(e) => eth.second_error = Some(format!("eth watcher (second node): {e}")),
+            .observe()
+    };
+    let mut eth = match observe_eth(&*eth_rpc) {
+        Ok(mut obs) => {
+            if let Some((rpc2, _)) = &eth_second {
+                match observe_eth(&**rpc2) {
+                    Ok(o) => obs.second = Some(Box::new(o)),
+                    Err(e) => obs.second_error = Some(format!("eth watcher (second node): {e}")),
+                }
+            }
+            obs.single_node_ok = single_node_ok;
+            obs.second_label = flags.get("eth-rpc").and_then(|v| v.get(1)).map(|u| redact(u));
+            obs
         }
-    }
-    eth.single_node_ok = single_node_ok;
-    eth.second_label = flags.get("eth-rpc").and_then(|v| v.get(1)).map(|u| redact(u));
+        Err(e1) => {
+            let Some((rpc2, label2)) = &eth_second else {
+                return Err(format!("eth watcher: {e1}"));
+            };
+            match observe_eth(&**rpc2) {
+                Ok(mut obs) => {
+                    obs.second = None;
+                    obs.second_error = Some(format!("primary Ethereum node failed: {e1}"));
+                    obs.single_node_ok = false;
+                    obs.second_label = None;
+                    source_notes.push(format!(
+                        "primary Ethereum node failed ({e1}); failed over to second node ({label2}) in degraded single-node mode"
+                    ));
+                    obs
+                }
+                Err(e2) => {
+                    return Err(format!(
+                        "both Ethereum nodes failed: primary=({e1}); second=({e2})"
+                    ));
+                }
+            }
+        }
+    };
     // `--now T` pins the clock for a replay of recorded fixtures: the recordings are then
     // taken to have been observed at T, or the engine would (rightly) call them stale.
     let now = match flags.get("now").and_then(|v| v.first()) {
@@ -930,9 +981,22 @@ fn observe_tracking(producer_cache: Option<&Path>, file: &SwapFile, flags: &Hash
         }
         None => now_unix(),
     };
-    let mut sources = sources(noid_src, noid_second.map(|s| s.1), eth_src, eth_second.map(|s| s.1));
+    let (noid_rpc_second, noid_second_label) = match noid_second {
+        Some((rpc2, label2)) => (Some(rpc2), Some(label2)),
+        None => (None, None),
+    };
+    let mut sources = sources(noid_src, noid_second_label, eth_src, eth_second.map(|s| s.1));
     sources["eth_from_block"] = serde_json::json!(from_block);
-    Ok(Observed { noid, eth, now, noid_rpc, sources, source_notes, eth_from_block_flag: from_block_flag })
+    Ok(Observed {
+        noid,
+        eth,
+        now,
+        noid_rpc,
+        noid_rpc_second,
+        sources,
+        source_notes,
+        eth_from_block_flag: from_block_flag,
+    })
 }
 
 /// T21: read the producer summary for Bob's file from his own node(s). Uses its own transports (never the recording ones, so no header or
@@ -1211,6 +1275,42 @@ fn intent(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
     print_json(&serde_json::json!({"cancelled": cancelled, "pending_intent": file.pending_intent, "sources": obs.sources}))
 }
 
+/// P1-9 (`02:M4`): Pick primary vs secondary Parano1d RPC for Bob's urgent EVM claim.
+/// Promotes `second` ahead of `primary` whenever `primary` claims `next_call_height >= D`,
+/// hides Bob's funded instance, or lacks `epoch_anchor` while `second` is healthy.
+fn select_bob_claim_rpcs(
+    file: &SwapFile,
+    noid: &NoidObservation,
+    primary: Box<dyn JsonRpc>,
+    second: Option<Box<dyn JsonRpc>>,
+) -> (Box<dyn JsonRpc>, Option<Box<dyn JsonRpc>>) {
+    let Some(rpc2) = second else {
+        return (primary, None);
+    };
+    let Some(sec_obs) = noid.second.as_deref() else {
+        return (primary, Some(rpc2));
+    };
+    let d = file.public.params.deadline_height;
+    let primary_ahead = noid.next_call_height >= d && sec_obs.next_call_height < d;
+    let recorded_inst = match &file.phase {
+        Phase::Bob(p) => p.instance(),
+        _ => None,
+    };
+    let primary_missing_instance = match recorded_inst {
+        Some(i) => noid.find_instance(i).is_none() && sec_obs.find_instance(i).is_some(),
+        None => noid.all_instances().is_empty() && !sec_obs.all_instances().is_empty(),
+    };
+    let primary_missing_anchor = noid.epoch_anchor.is_none() && sec_obs.epoch_anchor.is_some();
+    if primary_ahead || primary_missing_instance || primary_missing_anchor {
+        eprintln!(
+            "warning: primary Parano1d node is unsuitable for Bob's claim (ahead={primary_ahead}, missing_instance={primary_missing_instance}, missing_anchor={primary_missing_anchor}); failing over proof RPC to second node (P1-9)"
+        );
+        (rpc2, Some(primary))
+    } else {
+        (primary, Some(rpc2))
+    }
+}
+
 /// Bob's NOID claim (client R). Dry run unless `--submit`.
 fn claim(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
     let path = PathBuf::from(path);
@@ -1237,13 +1337,25 @@ fn claim(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
             "submitted": false,
         }));
     }
+    // P1-9 (`02:M4`): Select the healthiest Parano1d RPC for Bob's urgent claim, failing over to
+    // the second node if primary is ahead (`next_call_height >= D`), hides the funded instance,
+    // or lacks a valid `epoch_anchor`, while always wiring the other node as fallback!
+    let (claim_rpc, claim_fallback_rpc) = select_bob_claim_rpcs(
+        &file,
+        &obs.noid,
+        obs.noid_rpc,
+        obs.noid_rpc_second,
+    );
     if !submit {
         // Dry run: pretend the tick's facts were recorded, then build, prove and self-verify. Nothing is sent or saved.
         let mut sim = file.clone();
         for e in &decision.events {
             sim.apply(e, obs.now).map_err(|e| e.to_string())?;
         }
-        let executor = RawClaimExecutor::new(obs.noid_rpc, Vec::new());
+        let mut executor = RawClaimExecutor::new(claim_rpc, Vec::new());
+        if let Some(fb) = claim_fallback_rpc {
+            executor = executor.with_fallback_rpc(fb);
+        }
         let plan = executor.plan(&sim, &decision.action).map_err(|e| e.to_string())?;
         if let Some(out) = flags.get("intent-out").and_then(|v| v.first()) {
             write_new(Path::new(out), plan.intent_hex().as_bytes())?;
@@ -1268,13 +1380,24 @@ fn claim(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
             "next": "re-run with --submit to send this claim",
         }));
     }
-    // Live: every URL given (the primary node first, then --submit-rpc) receives the intent.
+    // Live: every configured Parano1d URL (all `--noid-rpc` URLs plus `--submit-rpc`, deduplicated)
+    // receives Bob's urgent claim intent (`P1-9`).
     let net = net(flags)?;
-    let mut urls = vec![flags["noid-rpc"][0].clone()];
-    urls.extend(flags.get("submit-rpc").cloned().unwrap_or_default());
+    let mut urls: Vec<String> = Vec::new();
+    for u in flags["noid-rpc"].iter().chain(flags.get("submit-rpc").into_iter().flatten()) {
+        if !urls.iter().any(|existing| existing == u) {
+            urls.push(u.clone());
+        }
+    }
     let mut nodes: Vec<(String, Box<dyn IntentSubmitter>)> = Vec::new();
     for u in &urls {
-        nodes.push((redact(u), Box::new(RpcSubmitter(open_url(&net, u)?))));
+        match open_url(&net, u) {
+            Ok(rpc) => nodes.push((redact(u), Box::new(RpcSubmitter(rpc)))),
+            Err(e) => eprintln!("warning: could not open Parano1d submit RPC {}: {e}", redact(u)),
+        }
+    }
+    if nodes.is_empty() {
+        return Err("no reachable Parano1d RPC URLs available to submit claim".into());
     }
     // REVIEW-3 F7: the log-scan start the claim used is kept for the next command.
     if file.eth_from_block != obs.eth_from_block_flag.or(file.eth_from_block) {
@@ -1282,7 +1405,11 @@ fn claim(path: &str, flags: &HashMap<String, Vec<String>>) -> Res<()> {
         file.save(&path).map_err(|e| e.to_string())?;
     }
     eprintln!("SUBMITTING Bob's claim to {} node(s): {}", nodes.len(), nodes.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
-    let mut runner = Runner { file, path, executor: RawClaimExecutor::new(obs.noid_rpc, nodes) };
+    let mut executor = RawClaimExecutor::new(claim_rpc, nodes);
+    if let Some(fb) = claim_fallback_rpc {
+        executor = executor.with_fallback_rpc(fb);
+    }
+    let mut runner = Runner { file, path, executor };
     let report = runner.tick(&obs.noid, &obs.eth, obs.now).map_err(|e| e.to_string())?;
     let plan = runner.executor.last_plan.as_ref().map(|p| {
         serde_json::json!({"txid": p.txid_hex(), "call_height": p.call_height, "fee_micronoid": p.fee_micronoid, "amount_out_micronoid": p.amount_out, "recipient": p.recipient.to_bech32(), "intent_bytes": p.intent_bytes.len()})
@@ -4569,12 +4696,46 @@ fn sol_tick_cmd(flags: &HashMap<String, Vec<String>>) -> Res<()> {
                     file.noid_funded_slot = Some(new_id);
                     file.noid_funded_final = false;
                 } else if let Some(fh) = file.noid_funded_at_height {
-                    if params::noid_final(noid_obs.tip, fh) {
+                    let cons_tip = swap_cli::sol_engine::min_noid_tip(&noid_obs);
+                    let second_agrees_slot = match noid_obs.second.as_deref() {
+                        Some(s2) => {
+                            let m2: Vec<_> = s2
+                                .all_instances()
+                                .into_iter()
+                                .filter(|i| {
+                                    i.instance.amount_micronoid == file.public.amount_micronoid
+                                        && i.matches_opening == Some(true)
+                                })
+                                .collect();
+                            m2.len() == 1
+                                && (m2[0].instance.slot_index, m2[0].instance.creation_id) == new_id
+                                && noid_obs.second_error.is_none()
+                        }
+                        None => {
+                            noid_obs.second_error.is_none()
+                                && (!gates.requires_second_node
+                                    || (noid_obs.single_node_ok
+                                        && gates.name != swap_cli::sol_params::SolProfileName::SolMainnet))
+                        }
+                    };
+                    if second_agrees_slot && params::noid_final(cons_tip, fh) {
                         file.noid_funded_final = true;
                     }
                 }
             }
         }
+
+        // P1-4 (`02:M3`): Persist first observed NOID close height (and clear to None on reorg).
+        file.noid_closed_at_height = decision.observed_noid_closed_height;
+
+        // P0-1 (`03:C-1`, `03:M-1`): Always persist engine verdict on every `sol tick --write`,
+        // even when phase doesn't change (e.g. `Wait` due to "Bob unsafe"), so UI/Autopilot never see stale Lock!
+        file.last_verdict = Some(swap_cli::sol_engine::build_last_verdict(
+            &decision,
+            &noid_obs,
+            &sol_obs,
+            now,
+        ));
 
         // CRITICAL-2 & HIGH-8: only persist observed_lock_id / observed_timelock / observed_escrow_pda
         // when `lock_matches_swap` passes AND (dual-RPC clean OR Bob verified revealed secret),
@@ -4867,16 +5028,26 @@ fn sol_claim_check_freshness_and_second_node(
                     warnings.push(msg);
                 }
                 Ok((tip2, _call_h2, anchor2)) => {
+                    // P1-9 (`02:M4`): Once Bob holds a verified secret, downgrade dual-RPC
+                    // epoch_anchor and tip-height disagreements to warnings so a single hostile/lagging
+                    // node cannot stop Bob's urgent NOID claim! Alice still fails closed.
                     if anchor2 != epoch_anchor {
-                        return Err(
+                        let msg =
                             "dual-RPC Parano1d epoch_anchor disagreement between --noid-rpc and --noid-rpc-2"
-                                .into(),
-                        );
+                                .to_string();
+                        if fail_on_freshness_or_r2_err {
+                            return Err(msg);
+                        }
+                        warnings.push(msg);
                     }
                     if tip.abs_diff(tip2) > 2 {
-                        return Err(format!(
+                        let msg = format!(
                             "dual-RPC Parano1d tip height disagreement: --noid-rpc={tip} vs --noid-rpc-2={tip2} (diff > 2)"
-                        ));
+                        );
+                        if fail_on_freshness_or_r2_err {
+                            return Err(msg);
+                        }
+                        warnings.push(msg);
                     }
                     let tip_time2_res = r2
                         .call("paranoid_getBlockHeader", serde_json::json!([tip2]))
@@ -5272,7 +5443,9 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
     if is_live_rpc {
         seen_submit.insert(endpoint_dedup_key(&noid_rpcs[0]));
     }
-    for u in &extra_submit_rpcs {
+    // P1-9 (`02:M4`): Include `--noid-rpc-2` in live submission targets (deduplicated) alongside
+    // `--noid-rpc` and `--submit-rpc` so Bob's urgent claim reaches every reachable node!
+    for u in noid_rpc_2s.iter().chain(extra_submit_rpcs.iter()) {
         let (sub_rpc, _) = sol_open_url(&net, explicit_transport, u)?;
         if submit && seen_submit.insert(endpoint_dedup_key(u)) {
             submit_nodes.push((redact(u), Box::new(RpcSubmitter(sub_rpc))));
@@ -5376,26 +5549,58 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 );
             }
 
-            let noid = NoidWatcher::new(&*rpc, file.public.opening_hex.clone())
-                .with_agreed_amount(file.public.amount_micronoid)
-                .with_tracked_slot(file.noid_funded_slot.map(|(s, _)| s), true)
-                .observe(None)
-                .map_err(|e| format!("parano1d watcher: {}", scrub_urls(&e.to_string(), &all_urls)))?;
-            let instance = select_open_noid_instance(&file, &noid)?;
+            // P1-9 (`02:M4`): For Bob holding a verified secret, try primary Parano1d RPC first and
+            // automatically fail over to `--noid-rpc-2` if primary fails, lacks the open instance, or
+            // claims tip >= deadline_height while secondary shows the claim branch open!
+            let probe_bob_node = |node_rpc: &dyn JsonRpc| -> Res<(NoidObservation, swap_cli::watch::NoidInstance, u64, u64, [u8; 32])> {
+                let obs = NoidWatcher::new(node_rpc, file.public.opening_hex.clone())
+                    .with_agreed_amount(file.public.amount_micronoid)
+                    .with_tracked_slot(file.noid_funded_slot.map(|(s, _)| s), true)
+                    .observe(None)
+                    .map_err(|e| format!("parano1d watcher: {}", scrub_urls(&e.to_string(), &all_urls)))?;
+                let inst = select_open_noid_instance(&file, &obs)?;
+                let (t, ch, anc) = sol_claim_height_and_anchor(node_rpc, &obs, is_live_rpc)
+                    .map_err(|e| scrub_urls(&e, &all_urls))?;
+                if t >= file.public.deadline_height || ch >= file.public.deadline_height {
+                    return Err(format!(
+                        "claim branch closed: Parano1d tip {t} (next call height {ch}) >= deadline_height {}",
+                        file.public.deadline_height
+                    ));
+                }
+                Ok((obs, inst, t, ch, anc))
+            };
+
+            let (noid, instance, tip, call_height, epoch_anchor, active_rpc, peer_rpc): (
+                NoidObservation,
+                swap_cli::watch::NoidInstance,
+                u64,
+                u64,
+                [u8; 32],
+                &dyn JsonRpc,
+                Option<&dyn JsonRpc>,
+            ) = match probe_bob_node(&*rpc) {
+                Ok((obs, inst, t, ch, anc)) => (obs, inst, t, ch, anc, &*rpc, rpc2.as_deref()),
+                Err(e1) => match rpc2.as_deref() {
+                    Some(r2) => match probe_bob_node(r2) {
+                        Ok((obs, inst, t, ch, anc)) => {
+                            warnings.push(format!(
+                                "WARNING (urgent Bob claim): primary Parano1d RPC unavailable or expired ({e1}); failing over to --noid-rpc-2"
+                            ));
+                            (obs, inst, t, ch, anc, r2, None)
+                        }
+                        Err(e2) => {
+                            return Err(format!(
+                                "both Parano1d RPCs failed for Bob's claim: primary=({e1}); second=({e2})"
+                            ));
+                        }
+                    },
+                    None => return Err(e1),
+                },
+            };
             if fee >= instance.amount_micronoid {
                 return Err(format!(
                     "fee {fee} must be strictly less than instance amount {}",
                     instance.amount_micronoid
-                ));
-            }
-            let (tip, call_height, epoch_anchor) =
-                sol_claim_height_and_anchor(&*rpc, &noid, is_live_rpc)
-                    .map_err(|e| scrub_urls(&e, &all_urls))?;
-
-            if tip >= file.public.deadline_height || call_height >= file.public.deadline_height {
-                return Err(format!(
-                    "claim branch closed: Parano1d tip {tip} (next call height {call_height}) >= deadline_height {}",
-                    file.public.deadline_height
                 ));
             }
 
@@ -5406,7 +5611,7 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 epoch_anchor,
                 fee,
                 is_live_rpc,
-                rpc2.as_deref(),
+                peer_rpc,
                 &all_urls,
                 &mut warnings,
             )?;
@@ -5458,9 +5663,25 @@ fn sol_claim_cmd(positional: &[String], flags: &HashMap<String, Vec<String>>) ->
                 ));
             }
 
-            let output_slot =
-                swap_cli::client::raw::fetch_slot_hint(&*rpc, &opening.claim_recipient.0)
-                    .map_err(|e| format!("parano1d slot hint: {}", scrub_urls(&e.to_string(), &all_urls)))?;
+            let output_slot = match swap_cli::client::raw::fetch_slot_hint(active_rpc, &opening.claim_recipient.0) {
+                Ok(s) => s,
+                Err(e1) => match peer_rpc {
+                    Some(pr) => {
+                        warnings.push(format!(
+                            "WARNING: primary slot hint failed ({}); falling back to second Parano1d RPC",
+                            scrub_urls(&e1.to_string(), &all_urls)
+                        ));
+                        swap_cli::client::raw::fetch_slot_hint(pr, &opening.claim_recipient.0)
+                            .map_err(|e| format!("parano1d slot hint: {}", scrub_urls(&e.to_string(), &all_urls)))?
+                    }
+                    None => {
+                        return Err(format!(
+                            "parano1d slot hint: {}",
+                            scrub_urls(&e1.to_string(), &all_urls)
+                        ));
+                    }
+                },
+            };
 
             let plan = swap_cli::client::raw::build_claim(swap_cli::client::raw::ClaimInputs {
                 opening: &opening,

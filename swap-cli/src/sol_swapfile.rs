@@ -572,6 +572,50 @@ impl SolPendingIntent {
 
 // ------------------------------------------------------------------ Persisted Swap File
 
+/// Persisted engine verdict from the latest `sol tick --write` evaluation.
+/// Never included in `SolSwapPublic::digest()` and backwards-compatible with v0.8.1 swap files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolLastVerdict {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub noid_tip: u64,
+    pub checked_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sol_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_timelock: Option<i64>,
+}
+
+/// Allowed lowercase snake_case `SolLastVerdict.action` kinds.
+pub const SOL_VERDICT_ACTIONS: [&str; 11] = [
+    "wait",
+    "fund_noid",
+    "lock_sol",
+    "reveal_sol",
+    "claim_noid",
+    "refund_sol",
+    "refund_noid",
+    "close_sol",
+    "done",
+    "abort",
+    "lost",
+];
+
+impl SolLastVerdict {
+    pub fn validate(&self) -> Result<(), SwapFileError> {
+        if !SOL_VERDICT_ACTIONS.contains(&self.action.as_str()) {
+            return Err(SwapFileError::Invalid(format!(
+                "unknown last_verdict.action {:?} (expected one of {SOL_VERDICT_ACTIONS:?})",
+                self.action
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Persisted Solana atomic-swap file (`version = 1`, `chain = "solana"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolSwapFile {
@@ -611,9 +655,16 @@ pub struct SolSwapFile {
     /// `true` only once 18 full Parano1d blocks confirmed on the same `noid_funded_slot` (`CRITICAL-3`/`CRITICAL-4`).
     #[serde(default)]
     pub noid_funded_final: bool,
+    /// First Parano1d height at which the funded NOID contract instance was observed closed
+    /// (18-block finality gate before terminal `Settled`/`Refunded`/`Lost`; cleared on reorg).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noid_closed_at_height: Option<u64>,
     /// Bob's passed client-R self-test record (`MEDIUM-8`, required before `LockSol` on Mainnet/Devnet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_r_selftest: Option<ClientRSelfTest>,
+    /// Last engine verdict recorded by `sol tick --write` (gates UI/Autopilot Lock actions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verdict: Option<SolLastVerdict>,
     pub created_at: u64,
 }
 
@@ -627,6 +678,20 @@ impl SolSwapFile {
         now: u64,
     ) -> Result<Self, SwapFileError> {
         public.verify_terms()?;
+        if let Some(tl) = public.sol.timelock {
+            let now_i64 = i64::try_from(now)
+                .map_err(|_| SwapFileError::Invalid("now timestamp overflows i64".into()))?;
+            public
+                .sol
+                .profile
+                .gates()
+                .check_i1(public.deadline_height, public.h_create, tl, now_i64)
+                .map_err(|e| {
+                    SwapFileError::Invalid(format!(
+                        "refusing unsafe Solana refund timelock {tl}: {e}"
+                    ))
+                })?;
+        }
         if secret.is_public_test_vector() {
             return Err(SwapFileError::PublicTestVector);
         }
@@ -659,7 +724,9 @@ impl SolSwapFile {
             noid_funded_at_height: None,
             noid_funded_slot: None,
             noid_funded_final: false,
+            noid_closed_at_height: None,
             client_r_selftest: None,
+            last_verdict: None,
             created_at: now,
         })
     }
@@ -682,6 +749,20 @@ impl SolSwapFile {
         boundaries: &[u64],
     ) -> Result<Self, SwapFileError> {
         public.verify_for_bob(expected)?;
+        if let Some(tl) = public.sol.timelock {
+            let now_i64 = i64::try_from(now)
+                .map_err(|_| SwapFileError::Invalid("now timestamp overflows i64".into()))?;
+            public
+                .sol
+                .profile
+                .gates()
+                .check_i1(public.deadline_height, public.h_create, tl, now_i64)
+                .map_err(|e| {
+                    SwapFileError::Invalid(format!(
+                        "refusing unsafe Solana bundle refund timelock {tl}: {e}"
+                    ))
+                })?;
+        }
         public
             .sol
             .profile
@@ -705,7 +786,9 @@ impl SolSwapFile {
             noid_funded_at_height: None,
             noid_funded_slot: None,
             noid_funded_final: false,
+            noid_closed_at_height: None,
             client_r_selftest: None,
+            last_verdict: None,
             created_at: now,
         })
     }
@@ -1322,6 +1405,9 @@ impl SolSwapFile {
         if let Some(intent) = &self.pending_intent {
             self.validate_pending_intent(intent)?;
         }
+        if let Some(verdict) = &self.last_verdict {
+            verdict.validate()?;
+        }
         Ok(())
     }
 
@@ -1894,5 +1980,90 @@ mod tests {
         let mut missing_payout = loaded;
         missing_payout.wallet.as_mut().unwrap().payout = None;
         assert!(missing_payout.validate().is_err());
+    }
+
+    #[test]
+    fn v082_p0_1_refuses_unsafe_refund_window_at_import_and_roundtrips_last_verdict() {
+        let secret = Secret::from_bytes([0x43u8; 32]);
+        let prog = pubkey_b58(&[0x11u8; 32]);
+        let alice_sol = pubkey_b58(&[0x22u8; 32]);
+        let bob_sol = pubkey_b58(&[0x33u8; 32]);
+        let alice_noid = test_addr(0xaa);
+        let bob_noid = test_addr(0xbb);
+        let now = 1_700_000_000u64;
+        let pass = Passphrase::new("solana-swap-passphrase-123");
+        let kdf = KdfParams::fast_for_tests();
+
+        // 03:C-1 attack: Seller sets 30-day refund window (2_592_000 s) on Devnet/Mainnet!
+        let evil_tl = (now as i64) + 30 * 86_400;
+        let evil_pub = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &prog,
+            &alice_sol,
+            &bob_sol,
+            Some(evil_tl),
+            &alice_noid,
+            &bob_noid,
+            10_000_000,
+            10_000,
+            crate::params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        assert!(
+            SolSwapFile::new_bob(evil_pub.clone(), None, now).is_err(),
+            "new_bob MUST reject a 30-day refund timelock at bundle import"
+        );
+        assert!(
+            SolSwapFile::new_alice(evil_pub, &secret, &pass, &kdf, now).is_err(),
+            "new_alice MUST reject a 30-day refund timelock"
+        );
+
+        // Safe 20-minute window on Devnet is accepted!
+        let safe_tl = (now as i64) + 1_200;
+        let safe_pub = SolSwapPublic::build_alice(
+            &secret,
+            SolProfileName::SolDevnet,
+            SolAsset::Sol,
+            5_000_000,
+            &prog,
+            &alice_sol,
+            &bob_sol,
+            Some(safe_tl),
+            &alice_noid,
+            &bob_noid,
+            10_000_000,
+            10_000,
+            crate::params::TRIAL_START_HEIGHT + 1_000,
+        )
+        .unwrap();
+        let digest_before = safe_pub.digest();
+        let mut bob = SolSwapFile::new_bob(safe_pub, None, now).unwrap();
+        assert_eq!(bob.public.digest(), digest_before);
+
+        // Backwards compatibility: v0.8.1 JSON without `last_verdict` / `noid_closed_at_height` loads cleanly.
+        let raw_v081 = serde_json::to_string(&bob).unwrap();
+        assert!(!raw_v081.contains("last_verdict"));
+        assert!(!raw_v081.contains("noid_closed_at_height"));
+        let parsed: SolSwapFile = serde_json::from_str(&raw_v081).unwrap();
+        assert_eq!(parsed.last_verdict, None);
+        assert_eq!(parsed.noid_closed_at_height, None);
+
+        // Valid `last_verdict` roundtrips and does not alter `public.digest()`.
+        bob.last_verdict = Some(SolLastVerdict {
+            action: "lock_sol".into(),
+            reason: None,
+            blockers: vec![],
+            noid_tip: crate::params::TRIAL_START_HEIGHT + 1_020,
+            checked_at: now + 60,
+            sol_time: Some((now + 60) as i64),
+            recommended_timelock: Some(safe_tl),
+        });
+        assert!(bob.validate().is_ok());
+        assert_eq!(bob.public.digest(), digest_before);
+        bob.last_verdict.as_mut().unwrap().action = "not_a_real_action".into();
+        assert!(bob.validate().is_err());
     }
 }

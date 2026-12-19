@@ -183,6 +183,32 @@ const SOL_PROFILE_CLAIM_CUTOFF_SECS = nullProtoMap({
   "sol-rehearsal": 180,
 });
 
+// P0-1: Hard maximum Solana refund window (seconds above consensus blockTime) matching `sol_params.rs`
+// (strictly below each profile's absolute (I1) ceiling `(d_offset - b_post) * tau_fast_s - (delta_detect + two_p_auth)`).
+const SOL_PROFILE_MAX_LOCK_SECS = nullProtoMap({
+  "sol-mainnet": 5_400,
+  "sol-devnet": 2_100,
+  "sol-rehearsal": 1_500,
+});
+const DEFAULT_MAX_LOCK_SECS_BY_CLUSTER = nullProtoMap({
+  "mainnet-beta": 5_400,
+  devnet: 7_200,
+  localnet: 7_200,
+});
+const SOL_PROFILE_I1_PARAMS = nullProtoMap({
+  "sol-mainnet": Object.freeze({ tauFastS: 20n, deltaDetectS: 120n, twoPAuthS: 40n, bPost: 254n }),
+  "sol-devnet": Object.freeze({ tauFastS: 20n, deltaDetectS: 60n, twoPAuthS: 40n, bPost: 34n }),
+  "sol-rehearsal": Object.freeze({ tauFastS: 20n, deltaDetectS: 60n, twoPAuthS: 40n, bPost: 34n }),
+});
+
+function computeSolRhsI1Blocks(profile, windowSecsBigInt) {
+  const p = SOL_PROFILE_I1_PARAMS[profile];
+  if (!p) return null;
+  const num = windowSecsBigInt + p.deltaDetectS + p.twoPAuthS;
+  const blocks = (num + p.tauFastS - 1n) / p.tauFastS;
+  return blocks + p.bPost;
+}
+
 const SWAP_REQUIRED_ROLE = nullProtoMap({
   lock: "bob",
   claim: "alice",
@@ -1158,6 +1184,34 @@ function readSolSwapFile(filePath, fsMod = nodeFs) {
     };
   }
 
+  const deadlineHeight =
+    Number.isSafeInteger(j.public.deadline_height) && j.public.deadline_height > 0
+      ? j.public.deadline_height
+      : null;
+  const lockByHeight =
+    Number.isSafeInteger(j.public.lock_by_height) && j.public.lock_by_height > 0
+      ? j.public.lock_by_height
+      : null;
+  const wAS =
+    Number.isSafeInteger(j.public.w_a_s) && j.public.w_a_s > 0 ? j.public.w_a_s : null;
+  let lastVerdict = null;
+  if (j.last_verdict && typeof j.last_verdict === "object" && !Array.isArray(j.last_verdict)) {
+    lastVerdict = {
+      action: typeof j.last_verdict.action === "string" ? j.last_verdict.action.trim() : null,
+      noidTip:
+        Number.isSafeInteger(j.last_verdict.noid_tip) && j.last_verdict.noid_tip >= 0
+          ? j.last_verdict.noid_tip
+          : null,
+      checkedAt:
+        Number.isSafeInteger(j.last_verdict.checked_at) && j.last_verdict.checked_at > 0
+          ? j.last_verdict.checked_at
+          : null,
+      blockers: Array.isArray(j.last_verdict.blockers)
+        ? j.last_verdict.blockers.filter((b) => typeof b === "string" && b.trim().length > 0)
+        : [],
+    };
+  }
+
   return {
     file: abs,
     version: j.version,
@@ -1180,6 +1234,10 @@ function readSolSwapFile(filePath, fsMod = nodeFs) {
     hashlockBuf,
     hashlockHex,
     agreedTimelock,
+    deadlineHeight,
+    lockByHeight,
+    wAS,
+    lastVerdict,
     solKeyPubkeyBuf,
     solKeyPubkeyB58,
     observedLockIdBuf,
@@ -3985,6 +4043,50 @@ async function lock(ctx, rawArgs) {
         `timelock window ${lockWindowSecs}s is shorter than minimum required ${minLockSecs}s (use --min-lock-secs to lower for rehearsal)`
       );
     }
+    // Direct CLI `--swap FILE` verdict gate: when `last_verdict` is persisted in the swap file,
+    // fail closed if the engine verdict is not `lock_sol`, has blockers, or exceeds `lock_by_height`.
+    if (sw && sw.lastVerdict) {
+      const lv = sw.lastVerdict;
+      if (lv.action !== "lock_sol") {
+        throw new UserError(
+          `refusing lock: swap file last_verdict.action is "${lv.action || "unknown"}" (expected "lock_sol")${lv.blockers && lv.blockers.length ? `: ${lv.blockers.join("; ")}` : ""}`
+        );
+      }
+      if (Array.isArray(lv.blockers) && lv.blockers.length > 0) {
+        throw new UserError(`refusing lock: swap file last_verdict has blockers: ${lv.blockers.join("; ")}`);
+      }
+      if (sw.lockByHeight !== null && lv.noidTip !== null && lv.noidTip > sw.lockByHeight) {
+        throw new UserError(
+          `refusing lock: swap file last_verdict.noid_tip ${lv.noidTip} exceeds lock_by_height ${sw.lockByHeight} ((I1) violated)`
+        );
+      }
+    }
+    const maxLockSecs =
+      sw && sw.profile && SOL_PROFILE_MAX_LOCK_SECS[sw.profile]
+        ? SOL_PROFILE_MAX_LOCK_SECS[sw.profile]
+        : DEFAULT_MAX_LOCK_SECS_BY_CLUSTER[cluster] || 5_400;
+    if (lockWindowSecs > BigInt(maxLockSecs)) {
+      throw new UserError(
+        `timelock window ${lockWindowSecs}s exceeds maximum safe refund window ${maxLockSecs}s for ${sw ? sw.profile : cluster}; refusing unsafe lock`
+      );
+    }
+    if (
+      sw &&
+      sw.profile &&
+      sw.deadlineHeight !== null &&
+      sw.lastVerdict &&
+      sw.lastVerdict.noidTip !== null
+    ) {
+      const neededBlocks = computeSolRhsI1Blocks(sw.profile, lockWindowSecs);
+      if (neededBlocks !== null) {
+        const availableBlocks = BigInt(Math.max(0, sw.deadlineHeight - sw.lastVerdict.noidTip));
+        if (availableBlocks < neededBlocks) {
+          throw new UserError(
+            `(I1) Bob unsafe for timelock ${timelock} (window ${lockWindowSecs}s): Parano1d deadline slack ${availableBlocks} blocks < required ${neededBlocks} blocks; refusing unsafe lock`
+          );
+        }
+      }
+    }
 
     // No double-lock gate.
     const existing = await client.getEscrowLock(programIdB58, lockId, { commitment });
@@ -5395,6 +5497,18 @@ async function sweep(ctx, args) {
             `refusing SOL sweep while wallet still holds SPL tokens (${details}): sweep USDC/USDT first before sweeping SOL (SOL is required to pay SPL transfer fees), or pass --force-sol-with-tokens to override`
           );
         }
+        const emptyReclaimable = ataStates.filter(
+          ({ taState }) =>
+            taState !== null &&
+            taState.amount === 0n &&
+            !taState.isFrozen &&
+            (taState.closeAuthority === null || taState.closeAuthority.equals(fromBuf))
+        );
+        for (const { splAsset, taState } of emptyReclaimable) {
+          warnings.push(
+            `WARNING [emptySplAtaRent]: empty ${splAsset.symbol} ATA holds ${taState.lamports} lamports of reclaimable rent; run sweep --asset ${splAsset.asset} --close-ata first to recover it`
+          );
+        }
       }
 
       const computeUnits =
@@ -5595,7 +5709,10 @@ async function sweep(ctx, args) {
         `source ATA ${sourceAtaB58} owner mismatch: expected ${fromB58}, got ${encodePubkey(sourceTaState.owner)}`
       );
     }
-    if (sourceTaState.amount <= 0n) {
+    // AG B-M2: Allow close-only CloseAccount when source ATA has zero balance AND closeAta === true
+    // so ~0.00203928 SOL of empty SPL source ATA rent is reclaimed instead of stranded forever.
+    const closeOnly = sourceTaState.amount === 0n && closeAta === true;
+    if (sourceTaState.amount <= 0n && !closeOnly) {
       throw new UserError(
         `source ${assetInfo.symbol} ATA ${sourceAtaB58} has zero balance (nothing to sweep)`
       );
@@ -5612,36 +5729,38 @@ async function sweep(ctx, args) {
 
     let createsDestinationAta = false;
     let createAtaIx = null;
-    if (destTaState !== null) {
-      if (destTaState.isFrozen) {
-        throw new UserError(
-          `refusing sweep: destination ${assetInfo.symbol} ATA ${destAtaB58} is FROZEN`
-        );
-      }
-      if (destTaState.state !== SplAccountState.Initialized) {
-        throw new UserError(
-          `refusing sweep: destination ${assetInfo.symbol} ATA ${destAtaB58} state is ${destTaState.stateName}, expected Initialized`
-        );
-      }
-      if (!destTaState.mint.equals(assetInfo.mint)) {
-        throw new UserError(
-          `destination ATA ${destAtaB58} mint mismatch: expected ${assetInfo.mintB58}, got ${encodePubkey(destTaState.mint)}`
-        );
-      }
-      if (!destTaState.owner.equals(toBuf)) {
-        throw new UserError(
-          `destination ATA ${destAtaB58} owner mismatch: expected ${toB58}, got ${encodePubkey(destTaState.owner)}`
-        );
-      }
-    } else {
-      createsDestinationAta = true;
-      createAtaIx = buildCreateAtaIdempotentIx({
-        payer: fromBuf,
-        owner: toBuf,
-        mint: assetInfo.mint,
-      });
-      if (!createAtaIx.ata.equals(destAtaBuf)) {
-        throw new UserError("internal error: derived destination ATA mismatch");
+    if (!closeOnly) {
+      if (destTaState !== null) {
+        if (destTaState.isFrozen) {
+          throw new UserError(
+            `refusing sweep: destination ${assetInfo.symbol} ATA ${destAtaB58} is FROZEN`
+          );
+        }
+        if (destTaState.state !== SplAccountState.Initialized) {
+          throw new UserError(
+            `refusing sweep: destination ${assetInfo.symbol} ATA ${destAtaB58} state is ${destTaState.stateName}, expected Initialized`
+          );
+        }
+        if (!destTaState.mint.equals(assetInfo.mint)) {
+          throw new UserError(
+            `destination ATA ${destAtaB58} mint mismatch: expected ${assetInfo.mintB58}, got ${encodePubkey(destTaState.mint)}`
+          );
+        }
+        if (!destTaState.owner.equals(toBuf)) {
+          throw new UserError(
+            `destination ATA ${destAtaB58} owner mismatch: expected ${toB58}, got ${encodePubkey(destTaState.owner)}`
+          );
+        }
+      } else {
+        createsDestinationAta = true;
+        createAtaIx = buildCreateAtaIdempotentIx({
+          payer: fromBuf,
+          owner: toBuf,
+          mint: assetInfo.mint,
+        });
+        if (!createAtaIx.ata.equals(destAtaBuf)) {
+          throw new UserError("internal error: derived destination ATA mismatch");
+        }
       }
     }
 
@@ -5688,14 +5807,16 @@ async function sweep(ctx, args) {
 
     let lastFeeLamports = checkSplSolSufficiency(feeChoice.microLamports);
 
-    const transferIx = buildSplTransferCheckedIx({
-      sourceTa: sourceAtaBuf,
-      mint: assetInfo.mint,
-      destinationTa: destAtaBuf,
-      owner: fromBuf,
-      amount: sourceTaState.amount,
-      decimals: assetInfo.decimals,
-    });
+    const transferIx = !closeOnly
+      ? buildSplTransferCheckedIx({
+          sourceTa: sourceAtaBuf,
+          mint: assetInfo.mint,
+          destinationTa: destAtaBuf,
+          owner: fromBuf,
+          amount: sourceTaState.amount,
+          decimals: assetInfo.decimals,
+        })
+      : null;
     const closeSourceAtaIx = closeAta
       ? buildSplCloseAccountIx({
           account: sourceAtaBuf,
@@ -5722,7 +5843,7 @@ async function sweep(ctx, args) {
           buildSetComputeUnitPriceIx(priorityFeeMicroLamports),
         ];
         if (createAtaIx) instructions.push(createAtaIx);
-        instructions.push(transferIx);
+        if (transferIx) instructions.push(transferIx);
         if (closeSourceAtaIx) instructions.push(closeSourceAtaIx);
         return instructions;
       },
@@ -5778,6 +5899,7 @@ async function sweep(ctx, args) {
       amount: formatUnits(sourceTaState.amount, assetInfo.decimals),
       createsDestinationAta,
       closesSourceAta: closeAta,
+      closeOnly,
       reclaimedRentLamports: reclaimedRentLamports.toString(),
       feeLamports: lastFeeLamports.toString(),
       solBalanceLamports: solBalanceLamports.toString(),

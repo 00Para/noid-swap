@@ -1051,18 +1051,44 @@ function createClient(opts = {}) {
       const active = hosts.slice();
       if (!active.length) throw new ApiError('no verified API hosts available');
 
-      const reports = await Promise.all(
+      // P1-9: Poll all configured explorers independently via Promise.allSettled so one down,
+      // rate-limiting, or hostile explorer cannot abort polling or hide Alice's revealed secret.
+      const settled = await Promise.allSettled(
         active.map(async (host) => ({
           host,
           outspend: await outspendFrom(host, id, vout),
         }))
       );
+      const reports = [];
+      const hostErrors = [];
+      let firstRejection = null;
+      for (let i = 0; i < settled.length; i++) {
+        const s = settled[i];
+        if (s.status === 'fulfilled') {
+          reports.push(s.value);
+        } else {
+          if (firstRejection === null) firstRejection = s.reason;
+          hostErrors.push({
+            host: redactUrl(active[i]),
+            error: String((s.reason && s.reason.message) || s.reason || 'explorer error'),
+          });
+        }
+      }
+      if (!reports.length) {
+        throw firstRejection || new ApiError('all explorers failed during dualOutspend');
+      }
 
-      const allHostsAnswered = active.length >= 2 && reports.every((r) => r.outspend !== null);
+      const allHostsAnswered =
+        active.length >= 2 && hostErrors.length === 0 && reports.every((r) => r.outspend !== null);
       const spentReports = reports.filter((r) => r.outspend && r.outspend.spent === true);
       if (!spentReports.length) {
-        if (reports.every((r) => r.outspend === null)) return null;
-        return { spent: false, candidates: [], dualVerified: allHostsAnswered };
+        if (hostErrors.length === 0 && reports.every((r) => r.outspend === null)) return null;
+        return {
+          spent: false,
+          candidates: [],
+          dualVerified: allHostsAnswered,
+          ...(hostErrors.length ? { hostErrors } : {}),
+        };
       }
 
       // Group all distinct (txid, vin) candidate spends reported across hosts.
@@ -1098,7 +1124,13 @@ function createClient(opts = {}) {
           let isClaim = false;
           let verificationError = null;
           for (const h of tryOrder) {
-            const rawHex = await txHexFrom(h, g.txid);
+            let rawHex;
+            try {
+              rawHex = await txHexFrom(h, g.txid);
+            } catch (err) {
+              verificationError = `host ${redactUrl(h)} txHex fetch failed: ${String((err && err.message) || err)}`;
+              continue;
+            }
             if (!rawHex) continue;
             const v = verifySpendHex(rawHex, g.txid, id, vout);
             if (v.ok && v.vin === g.vin) {
@@ -1153,6 +1185,7 @@ function createClient(opts = {}) {
         confirmedHosts: top.confirmedHosts,
         dualVerified: allHostsAnswered && candidates.some((c) => c.verifiedHex),
         candidates,
+        ...(hostErrors.length ? { hostErrors } : {}),
       };
     },
 

@@ -108,6 +108,7 @@ function makeSolSwapJson(overrides = {}) {
     },
     ...overrides.topExtra,
   };
+  if (overrides.timelock !== undefined) swap.public.sol.timelock = overrides.timelock;
   if (overrides.noSolKey) delete swap.sol_key;
   if (overrides.revealedSecretHex) swap.revealed_secret_hex = overrides.revealedSecretHex;
   if (overrides.observedLockId) swap.observed_lock_id = overrides.observedLockId;
@@ -116,6 +117,7 @@ function makeSolSwapJson(overrides = {}) {
   if (overrides.pendingIntent) swap.pending_intent = overrides.pendingIntent;
   if (overrides.noidFundedFinal !== undefined) swap.noid_funded_final = overrides.noidFundedFinal;
   if (overrides.clientRSelftest) swap.client_r_selftest = overrides.clientRSelftest;
+  if (overrides.lastVerdict !== undefined) swap.last_verdict = overrides.lastVerdict;
   return swap;
 }
 
@@ -288,8 +290,9 @@ test("readSolSwapPublic projects strictly allowlisted fields, never leaks secret
   assert.equal(alicePub.expectedConfirms.claim_noid, "SEND CLAIM_NOID 10 NOID ON DEVNET");
   assert.equal(alicePub.expectedConfirms.refund_noid, "SEND REFUND_NOID 10 NOID ON DEVNET");
 
-  // Bob in noid_funded w/ finality + selftest -> nextAction lock
+  // Bob in noid_funded w/ finality + selftest + fresh lock_sol verdict -> nextAction lock
   const bobPath = path.join(root, "bob1.sol.json");
+  const nowSec = Math.floor(Date.now() / 1000);
   fs.writeFileSync(
     bobPath,
     JSON.stringify(
@@ -300,6 +303,14 @@ test("readSolSwapPublic projects strictly allowlisted fields, never leaks secret
         phase: "noid_funded",
         noidFundedFinal: true,
         clientRSelftest: { passed_at: 1735000010, auth_version: "R-v1", contract_version: 2, call_height: 1000, proof_ms: 42 },
+        lastVerdict: {
+          action: "lock_sol",
+          reason: null,
+          blockers: [],
+          noid_tip: 1050,
+          sol_time: nowSec,
+          checked_at: nowSec,
+        },
       })
     ),
     "utf8"
@@ -308,6 +319,8 @@ test("readSolSwapPublic projects strictly allowlisted fields, never leaks secret
   assert.equal(bobPub.freezeWarning, null);
   assert.equal(bobPub.stablecoinIssuerFreezeRisk, false);
   assert.equal(bobPub.nextAction.kind, "lock");
+  assert.equal(bobPub.lastVerdict.action, "lock_sol");
+  assert.equal(bobPub.lastVerdict.fresh, true);
   assert.equal(bobPub.expectedConfirms.lock, "SEND LOCK 0.1 SOL ON DEVNET");
 });
 
@@ -907,8 +920,29 @@ test("runSolSelftest, runSolTick, runSolStatus, runSolCheckProgram, and runSolCl
 
 test("runSolHtlcAction auto-records pending_intent via sol intent set, refuses conflicting intent (409), uses real 64-hex solkey emit, enforces refund_close confirm, and wipes --secret-file", async (t) => {
   const root = makeTempSolDir(t);
+  const nowSec = Math.floor(Date.now() / 1000);
   const bobPath = path.join(root, "bob-htlc.sol.json");
-  fs.writeFileSync(bobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })), "utf8");
+  fs.writeFileSync(
+    bobPath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "bob",
+        profile: "sol-devnet",
+        asset: "sol",
+        phase: "noid_funded",
+        timelock: nowSec + 1200,
+        lastVerdict: {
+          action: "lock_sol",
+          reason: null,
+          blockers: [],
+          noid_tip: 1050,
+          sol_time: nowSec,
+          checked_at: nowSec,
+        },
+      })
+    ),
+    "utf8"
+  );
   const alicePath = path.join(root, "alice-htlc.sol.json");
   fs.writeFileSync(alicePath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "sol_locked" })), "utf8");
 
@@ -999,7 +1033,7 @@ test("runSolHtlcAction auto-records pending_intent via sol intent set, refuses c
         confirmed: isSend,
         lockId: HEX64_A,
         escrowPda: TEST_ESCROW_PDA,
-        timelock: "1735086400",
+        timelock: String(nowSec + 1200),
         txBase64: "RAW_TX_SHOULD_STRIP",
         revealedSecret: HEX64_C,
         warnings: ["https://u:pw@api.devnet.solana.com?api-key=ABC"],
@@ -1259,8 +1293,29 @@ test("H-1: runSpawnCaptured delivers exact non-zero JSON payload over PassThroug
 
 test("M-3: runKeyPipedLiveCommand and writeSecretToFdFromCli enforce timeouts (SIGTERM -> SIGKILL), kill peer on error, and check emitRes.error", async (t) => {
   const root = makeTempSolDir(t);
+  const nowSec = Math.floor(Date.now() / 1000);
   const bobPath = path.join(root, "bob-m3.sol.json");
-  fs.writeFileSync(bobPath, JSON.stringify(makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "noid_funded" })), "utf8");
+  fs.writeFileSync(
+    bobPath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "bob",
+        profile: "sol-devnet",
+        asset: "sol",
+        phase: "noid_funded",
+        timelock: nowSec + 1200,
+        lastVerdict: {
+          action: "lock_sol",
+          reason: null,
+          blockers: [],
+          noid_tip: 1050,
+          sol_time: nowSec,
+          checked_at: nowSec,
+        },
+      })
+    ),
+    "utf8"
+  );
   const alicePath = path.join(root, "alice-m3.sol.json");
   fs.writeFileSync(alicePath, JSON.stringify(makeSolSwapJson({ role: "alice", profile: "sol-devnet", asset: "sol", phase: "sol_locked" })), "utf8");
 
@@ -2697,4 +2752,190 @@ test("audit M9: scrubUrlCreds and scrubOsPaths redact Unix, Windows, spaced macO
   assert.match(scrubbed, /\[redacted-path\]/);
   assert.ok(scrubbed.includes("https://api.devnet.solana.com"), "origin remains readable");
   assert.ok(scrubbed.includes("failed opening [redacted-path]"), "surrounding prose preserved");
+});
+
+test("[P0-1 & AG B-M1] sol-ops fail-closes lock preview/send & nextAction on Bob-unsafe/missing/stale verdict, unsafe bundle import, buyer-typed timelock, and URI-tampered addresses", async (t) => {
+  const root = makeTempSolDir(t);
+  const nowSec = 1_800_000_000;
+  const nowFn = () => nowSec * 1000;
+  let spawnCount = 0;
+  const neverSpawn = () => {
+    spawnCount += 1;
+    throw new Error("spawn must NOT be called when safety gate fails");
+  };
+  const baseDeps = {
+    now: nowFn,
+    spawn: neverSpawn,
+    execFile: neverSpawn,
+    passphrase: PASSPHRASE,
+    swapCliPath: "/fake/swap-cli",
+    liveJsPath: "/fake/live.js",
+  };
+
+  // 1. Bob unsafe verdict ("wait" + blocker) -> nextAction is "wait" (NOT "lock"), AND both preview & send refuse 409!
+  const unsafePath = path.join(root, "bob-unsafe.sol.json");
+  fs.writeFileSync(
+    unsafePath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "bob",
+        profile: "sol-devnet",
+        asset: "sol",
+        phase: "noid_funded",
+        noidFundedFinal: true,
+        clientRSelftest: { passed_at: nowSec - 10 },
+        timelock: nowSec + 30 * 86_400,
+        lastVerdict: {
+          action: "wait",
+          reason: "(I1) Bob unsafe: D - H_now = 127 blocks, needs >= 129640",
+          blockers: ["(I1) Bob unsafe: D - H_now = 127 blocks, needs >= 129640"],
+          noid_tip: 1050,
+          sol_time: nowSec,
+          checked_at: nowSec,
+        },
+      })
+    ),
+    "utf8"
+  );
+  const pubUnsafe = solOps.readSolSwapPublic(unsafePath, { nowSec });
+  assert.equal(pubUnsafe.nextAction.kind, "wait");
+  assert.equal(pubUnsafe.nextAction.verdictBlocked, true);
+  assert.match(pubUnsafe.nextAction.detail, /Bob unsafe/i);
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        { solDir: root, id: "bob-unsafe", action: "lock", send: false, rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+        baseDeps
+      ),
+    (e) => e.status === 409 && e.code === "VERDICT_BLOCKED" && /Bob unsafe/i.test(e.message)
+  );
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        {
+          solDir: root,
+          id: "bob-unsafe",
+          action: "lock",
+          send: true,
+          typedConfirm: "SEND LOCK 0.1 SOL ON DEVNET",
+          rpc: "https://api.devnet.solana.com",
+          allowSingleRpc: true,
+        },
+        baseDeps
+      ),
+    (e) => e.status === 409 && e.code === "VERDICT_BLOCKED"
+  );
+
+  // 2. Missing verdict & stale verdict (>120s) & future verdict (>60s) -> fail closed
+  const stalePath = path.join(root, "bob-stale.sol.json");
+  fs.writeFileSync(
+    stalePath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "bob",
+        profile: "sol-devnet",
+        asset: "sol",
+        phase: "noid_funded",
+        noidFundedFinal: true,
+        clientRSelftest: { passed_at: nowSec - 10 },
+        timelock: nowSec + 1200,
+        lastVerdict: {
+          action: "lock_sol",
+          reason: null,
+          blockers: [],
+          noid_tip: 1050,
+          sol_time: nowSec - 121,
+          checked_at: nowSec - 121,
+        },
+      })
+    ),
+    "utf8"
+  );
+  assert.equal(solOps.readSolSwapPublic(stalePath, { nowSec }).nextAction.kind, "wait");
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        { solDir: root, id: "bob-stale", action: "lock", rpc: "https://api.devnet.solana.com", allowSingleRpc: true },
+        baseDeps
+      ),
+    (e) => e.status === 409 && e.code === "VERDICT_STALE"
+  );
+
+  // 3. Buyer-typed timelock violating (I1) despite fresh lock_sol verdict -> refused before live.js
+  const typedPath = path.join(root, "bob-typed.sol.json");
+  fs.writeFileSync(
+    typedPath,
+    JSON.stringify(
+      makeSolSwapJson({
+        role: "bob",
+        profile: "sol-devnet",
+        asset: "sol",
+        phase: "noid_funded",
+        noidFundedFinal: true,
+        clientRSelftest: { passed_at: nowSec - 10 },
+        timelock: null,
+        lastVerdict: {
+          action: "lock_sol",
+          reason: null,
+          blockers: [],
+          noid_tip: 1120, // deadline_height=1240 -> 120 blocks available; 1900s window needs ceil(2000/20)+34=134 blocks!
+          sol_time: nowSec,
+          checked_at: nowSec,
+        },
+      })
+    ),
+    "utf8"
+  );
+  await assert.rejects(
+    () =>
+      solOps.runSolHtlcAction(
+        {
+          solDir: root,
+          id: "bob-typed",
+          action: "lock",
+          timelock: String(nowSec + 1900),
+          rpc: "https://api.devnet.solana.com",
+          allowSingleRpc: true,
+        },
+        baseDeps
+      ),
+    (e) => e.status === 409 && e.code === "BOB_UNSAFE"
+  );
+
+  // 4. 30-day seller refund window refused right at bundle import (keygenAndCreateSwap for Bob)
+  await assert.rejects(
+    () =>
+      solOps.keygenAndCreateSwap(
+        {
+          solDir: root,
+          id: "bob-import-30d",
+          role: "bob",
+          profile: "sol-devnet",
+          asset: "sol",
+          solAmount: "0.1",
+          noidAmount: "10",
+          bobNoid: BOB_NOID,
+          bobSender: TEST_BOB_SOL,
+          generateSolKey: false,
+          bundle: {
+            sol: {
+              profile: "sol-devnet",
+              asset: "sol",
+              timelock: nowSec + 30 * 86_400,
+            },
+          },
+        },
+        baseDeps
+      ),
+    (e) => e.status === 400 && e.code === "UNSAFE_TIMELOCK"
+  );
+
+  // 5. AG B-M1: Tampered swap file with payment URI or Bidi char in address fields is rejected
+  const uriPath = path.join(root, "bob-uri.sol.json");
+  const badObj = makeSolSwapJson({ role: "bob", profile: "sol-devnet", asset: "sol", phase: "created" });
+  badObj.public.sol.bob_sender = `solana:${TEST_BOB_SOL}?amount=99`;
+  fs.writeFileSync(uriPath, JSON.stringify(badObj), "utf8");
+  assert.throws(() => solOps.readSolSwapPublic(uriPath), /invalid Solana party address/i);
+
+  assert.equal(spawnCount, 0, "no child process should ever have spawned on refused safety gates");
 });

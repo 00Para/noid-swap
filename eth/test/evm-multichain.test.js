@@ -1659,7 +1659,7 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
 
       const logs = await live.getLogsChunked(mockProvider, { address: "0x0" }, 0, 5000);
       expect(logs).to.deep.equal([{ blockNumber: 4950 }]);
-      expect(attempts.slice(0, 7).map((a) => a[2])).to.deep.equal([5000, 2500, 1250, 625, 312, 156, 100]);
+      expect(attempts.slice(0, 7).map((a) => a[2])).to.deep.equal([5000, 2500, 1250, 625, 312, 156, 78]);
       expect(accepted[0][0]).to.equal(0);
       expect(accepted[accepted.length - 1][1]).to.equal(5000);
       for (const [s, e] of accepted) {
@@ -1671,7 +1671,7 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
     });
 
     it("fails cleanly without looping when <=100 blocks still fails, on non-range errors, or when chunk cap is exceeded", async () => {
-      // Permanent HTTP 413 failure even at <=100 blocks -> halts after 7 halving attempts.
+      // Permanent HTTP 413 failure even at <=10 blocks -> halts after 10 halving attempts (5000 -> 10).
       let failCalls = 0;
       const always413 = {
         getLogs: async () => {
@@ -1682,7 +1682,7 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
         },
       };
       await expect(live.getLogsChunked(always413, { address: "0x0" }, 0, 10000)).to.be.rejectedWith(/Payload Too Large/);
-      expect(failCalls).to.equal(7); // 5000, 2500, 1250, 625, 312, 156, 100
+      expect(failCalls).to.equal(10); // 5000, 2500, 1250, 625, 312, 156, 78, 39, 19, 10
 
       // Non-range transport error -> fails immediately on the first call without splitting.
       let netCalls = 0;
@@ -1695,19 +1695,79 @@ describe("Multi-EVM foundation (evm-chains.js, live.js, deploy-erc20.js)", funct
       await expect(live.getLogsChunked(netErr, { address: "0x0" }, 0, 10000)).to.be.rejectedWith(/ECONNREFUSED/);
       expect(netCalls).to.equal(1);
 
-      // Scan exceeding chunk cap fails cleanly with bounded RPC count.
+      // Scan exceeding chunk cap fails cleanly with bounded RPC count (failed split retries do NOT burn chunk budget).
       let capCalls = 0;
+      let capSucceeded = 0;
       const capProv = {
         getLogs: async (f) => {
           capCalls += 1;
           if (f.toBlock - f.fromBlock + 1 > 100) {
             throw new Error("limit exceeded: ranges over 100 blocks");
           }
+          capSucceeded += 1;
           return [];
         },
       };
       await expect(live.getLogsChunked(capProv, { address: "0x0" }, 0, 50000)).to.be.rejectedWith(/exceeded 200 chunks/);
-      expect(capCalls).to.equal(200);
+      expect(capSucceeded).to.equal(200);
+      expect(capCalls).to.equal(206); // 6 failed halving splits + 200 successful chunks
+    });
+
+    it("[AG EVM-M1, EVM-M2, EVM-M3] bumps claim gas limits, scales Arbitrum chunks to 2000 with 10-block floor & reverse stopOnMatch, and pads/unclamps newLock gas", async () => {
+      // EVM-M1 + Claude 01:L-1, L-2
+      expect(live.POSEIDON_CLAIM_GAS_LIMIT).to.equal(1_200_000n);
+      expect(live.SHA256_CLAIM_GAS_LIMIT).to.equal(600_000n);
+
+      // EVM-M2: chain-scaled max chunks & 10-block floor + reverse scan stopping at first match
+      expect(live.LOG_RANGE_MIN).to.equal(10);
+      expect(live.logMaxChunksForChain(42161n)).to.equal(2000);
+      expect(live.logMaxChunksForChain(8453n)).to.equal(500);
+      expect(live.logMaxChunksForChain(1n)).to.equal(200);
+
+      let arbCalls = 0;
+      const arbProv = {
+        getLogs: async (f) => {
+          arbCalls += 1;
+          if (f.toBlock - f.fromBlock + 1 > 10) {
+            throw new Error("ranges over 10 blocks");
+          }
+          return f.fromBlock <= 2995 && 2995 <= f.toBlock ? [{ blockNumber: 2995 }] : [];
+        },
+      };
+      const revLogs = await live.getLogsChunked(arbProv, { address: "0x0" }, 0, 3000, live.LOG_RANGE_MAX, {
+        chainId: 42161n,
+        reverse: true,
+        stopOnMatch: true,
+      });
+      expect(revLogs).to.deep.equal([{ blockNumber: 2995 }]);
+      expect(arbCalls).to.be.lt(15); // finds tip lock in ~10 calls instead of scanning 300 chunks forward!
+
+      // stopOnMatch predicate ignores removed/unrelated logs and keeps scanning older chunks until a valid match is found
+      const predProv = {
+        getLogs: async (f) => {
+          if (f.fromBlock <= 2500 && 2500 <= f.toBlock) {
+            return [{ blockNumber: 2500, removed: true, topics: ["0xaa", "0x11"] }];
+          }
+          if (f.fromBlock <= 1500 && 1500 <= f.toBlock) {
+            return [{ blockNumber: 1500, removed: false, topics: ["0xaa", "0x22"] }];
+          }
+          if (f.fromBlock <= 500 && 500 <= f.toBlock) {
+            return [{ blockNumber: 500, removed: false, topics: ["0xaa", "0x11"] }];
+          }
+          return [];
+        },
+      };
+      const predLogs = await live.getLogsChunked(predProv, { address: "0x0" }, 0, 3000, 1000, {
+        reverse: true,
+        stopOnMatch: (part) => part.some((l) => !l.removed && l.topics[1] === "0x11"),
+      });
+      expect(predLogs.some((l) => l.blockNumber === 500 && !l.removed)).to.equal(true);
+
+      // EVM-M3: native newLock +20% (min +35k) padding & Arbitrum unclamped ERC-20 newLock gas
+      expect(live.nativeNewLockGasLimit(600_000n)).to.equal(720_000n);
+      expect(live.nativeNewLockGasLimit(100_000n)).to.equal(135_000n);
+      expect(live.erc20NewLockGasLimit(980_000n)).to.equal(1_000_000n); // non-Arbitrum keeps cap
+      expect(live.erc20NewLockGasLimit(980_000n, { isArbitrum: true })).to.equal(1_176_000n); // Arbitrum lifts 1M clamp!
     });
 
     it("does NOT split-retry on HTTP 429 Too Many Requests or other non-400/413 HTTP errors (401/403/5xx)", async () => {

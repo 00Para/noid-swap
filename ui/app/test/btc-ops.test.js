@@ -87,6 +87,7 @@ function makeBtcSwapJson(overrides = {}) {
     noid_funded_slot: overrides.noid_funded_slot ?? null,
     noid_funded_creation_id: overrides.noid_funded_creation_id ?? null,
     noid_funded_final: overrides.noid_funded_final ?? false,
+    last_verdict: overrides.last_verdict ?? null,
     equiv_receipt_sha256: overrides.equiv_receipt_sha256 ?? null,
     equiv_image_id: overrides.equiv_image_id ?? null,
     equiv_verified: overrides.equiv_verified ?? false,
@@ -292,7 +293,8 @@ test("readBtcSwapPublic returns allowlisted public fields, fundNoid, equivStatus
   });
   assert.equal(btcOps.readBtcSwapPublic(fBobWrongImg).equivStatus.validForProfile, false);
 
-  // Pinned EQUIV_IMAGE_ID passes validForProfile -> nextAction is lock
+  // Pinned EQUIV_IMAGE_ID + fresh lock_btc verdict passes -> nextAction is lock
+  const nowSec = Math.floor(Date.now() / 1000);
   const fBobOk = writeSwap(dir, "bob-ok", {
     role: "bob",
     phase: "noid_funded",
@@ -300,10 +302,20 @@ test("readBtcSwapPublic returns allowlisted public fields, fundNoid, equivStatus
     equiv_verified: true,
     equiv_receipt_sha256: "aa".repeat(32),
     equiv_image_id: btcOps.EQUIV_IMAGE_ID_HEX,
+    last_verdict: {
+      action: "lock_btc",
+      reason: null,
+      blockers: [],
+      noid_tip: 300050,
+      btc_tip: 249990,
+      checked_at: nowSec,
+    },
   });
   const pubBobOk = btcOps.readBtcSwapPublic(fBobOk);
   assert.equal(pubBobOk.equivStatus.validForProfile, true);
   assert.equal(pubBobOk.equivStatus.imageIdMatchesPinned, true);
+  assert.equal(pubBobOk.lastVerdict.action, "lock_btc");
+  assert.equal(pubBobOk.lastVerdict.fresh, true);
   assert.equal(pubBobOk.nextAction.kind, "lock");
 });
 
@@ -361,8 +373,25 @@ test("explorer URL /signet/ guard, HTTPS non-loopback, dual distinct hosts, and 
 
 test("v0.6.0 Mainnet activation & security guards: dual explorers/RPCs mandatory, single-node/plain-http/unsafe HTLC flags refused, --network mainnet passed", async () => {
   const dir = mkTmp();
+  const nowSecMain = Math.floor(Date.now() / 1000);
   writeSwap(dir, "main-alice", { profile: "btc-mainnet", role: "alice", phase: "btc_locked" });
-  writeSwap(dir, "main-bob", { profile: "btc-mainnet", role: "bob", phase: "noid_funded" });
+  writeSwap(dir, "main-bob", {
+    profile: "btc-mainnet",
+    role: "bob",
+    phase: "noid_funded",
+    noid_funded_final: true,
+    equiv_verified: true,
+    equiv_receipt_sha256: "aa".repeat(32),
+    equiv_image_id: btcOps.EQUIV_IMAGE_ID_HEX,
+    last_verdict: {
+      action: "lock_btc",
+      reason: null,
+      blockers: [],
+      noid_tip: 300050,
+      btc_tip: 850000,
+      checked_at: nowSecMain,
+    },
+  });
   writeWif(dir, "main.wif", 0o600);
   const MAINNET_P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 
@@ -638,6 +667,7 @@ test("runSpawnCaptured wipes stdinBuf AFTER PassThrough drains and escalates SIG
 
 test("runBtcHtlcAction auto-sets pending_intent before --send, reuses matching intent, and refuses conflicting intent with 409", async () => {
   const dir = mkTmp();
+  const nowSec = Math.floor(Date.now() / 1000);
   const swapPath = writeSwap(dir, "bob-lock", {
     role: "bob",
     phase: "noid_funded",
@@ -645,6 +675,14 @@ test("runBtcHtlcAction auto-sets pending_intent before --send, reuses matching i
     equiv_verified: true,
     equiv_receipt_sha256: "aa".repeat(32),
     equiv_image_id: btcOps.EQUIV_IMAGE_ID_HEX,
+    last_verdict: {
+      action: "lock_btc",
+      reason: null,
+      blockers: [],
+      noid_tip: 300050,
+      btc_tip: 249990,
+      checked_at: nowSec,
+    },
   });
   writeWif(dir, "bob.wif", 0o600);
 
@@ -2190,4 +2228,115 @@ test("NEW-HIGH-1 regression: local-primary + remote-second-opinion Parano1d mode
     }
   );
   assert.equal(claimRes.ok, true);
+});
+
+test("[P0-2 & AG B-M1] btc-ops fail-closes lock preview/send & nextAction on Bob-unsafe, missing, stale, or past-lock-by verdict, and rejects URI-tampered swap addresses", async () => {
+  const dir = mkTmp("noid-btc-p02-");
+  const nowSec = 1_800_000_000;
+  writeWif(dir, "bob.wif", 0o600);
+  let spawned = 0;
+  const deps = {
+    btcDir: dir,
+    now: () => nowSec * 1000,
+    swapCliPath: "/fake/swap-cli",
+    liveJsPath: "/fake/live.js",
+    spawn: () => {
+      spawned += 1;
+      throw new Error("spawn must NOT run when lock verdict fails");
+    },
+  };
+
+  // 1. Bob unsafe ("wait" + 4000-block locktime blocker) -> nextAction is wait, preview & send refuse 409
+  const unsafeFile = writeSwap(dir, "bob-unsafe", {
+    role: "bob",
+    phase: "noid_funded",
+    noid_funded_final: true,
+    equiv_verified: true,
+    equiv_receipt_sha256: "aa".repeat(32),
+    equiv_image_id: btcOps.EQUIV_IMAGE_ID_HEX,
+    last_verdict: {
+      action: "wait",
+      reason: "BTC locktime span 4000 exceeds profile maximum t_b_offset_blocks 18",
+      blockers: ["BTC locktime span 4000 exceeds profile maximum t_b_offset_blocks 18"],
+      noid_tip: 300050,
+      btc_tip: 249990,
+      checked_at: nowSec,
+    },
+  });
+  const pubUnsafe = btcOps.readBtcSwapPublic(unsafeFile, { nowSec });
+  assert.equal(pubUnsafe.nextAction.kind, "wait");
+  assert.equal(pubUnsafe.nextAction.verdictBlocked, true);
+  assert.match(pubUnsafe.nextAction.detail, /exceeds profile maximum/i);
+  await assert.rejects(
+    () => btcOps.runBtcHtlcAction({ id: "bob-unsafe", action: "lock", keyFile: "bob.wif", send: false }, deps),
+    (e) => e.status === 409 && e.code === "VERDICT_BLOCKED"
+  );
+  await assert.rejects(
+    () =>
+      btcOps.runBtcHtlcAction(
+        {
+          id: "bob-unsafe",
+          action: "lock",
+          keyFile: "bob.wif",
+          send: true,
+          typedConfirm: "SEND LOCK 0.001 BTC ON SIGNET",
+        },
+        deps
+      ),
+    (e) => e.status === 409 && e.code === "VERDICT_BLOCKED"
+  );
+
+  // 2. Stale verdict (>180s) -> nextAction is wait, preview refuses 409 VERDICT_STALE
+  const staleFile = writeSwap(dir, "bob-stale", {
+    role: "bob",
+    phase: "noid_funded",
+    noid_funded_final: true,
+    equiv_verified: true,
+    equiv_receipt_sha256: "aa".repeat(32),
+    equiv_image_id: btcOps.EQUIV_IMAGE_ID_HEX,
+    last_verdict: {
+      action: "lock_btc",
+      reason: null,
+      blockers: [],
+      noid_tip: 300050,
+      btc_tip: 249990,
+      checked_at: nowSec - 181,
+    },
+  });
+  assert.equal(btcOps.readBtcSwapPublic(staleFile, { nowSec }).nextAction.kind, "wait");
+  await assert.rejects(
+    () => btcOps.runBtcHtlcAction({ id: "bob-stale", action: "lock", keyFile: "bob.wif" }, deps),
+    (e) => e.status === 409 && e.code === "VERDICT_STALE"
+  );
+
+  // 3. Past lock_by_height (I1) despite lock_btc action -> refuses 409 LOCK_BY_EXCEEDED
+  writeSwap(dir, "bob-past-lockby", {
+    role: "bob",
+    phase: "noid_funded",
+    noid_funded_final: true,
+    equiv_verified: true,
+    equiv_receipt_sha256: "aa".repeat(32),
+    equiv_image_id: btcOps.EQUIV_IMAGE_ID_HEX,
+    last_verdict: {
+      action: "lock_btc",
+      reason: null,
+      blockers: [],
+      noid_tip: 300100, // lock_by_height is 300078
+      btc_tip: 249990,
+      checked_at: nowSec,
+    },
+  });
+  await assert.rejects(
+    () => btcOps.runBtcHtlcAction({ id: "bob-past-lockby", action: "lock", keyFile: "bob.wif" }, deps),
+    (e) => e.status === 409 && e.code === "LOCK_BY_EXCEEDED"
+  );
+
+  // 4. AG B-M1: Tampered p2wsh_address carrying a bitcoin: payment URI is rejected at readBtcSwapPublic
+  const badUriPath = path.join(dir, "bob-uri.btc.json");
+  const badObj = makeBtcSwapJson({ role: "bob", phase: "created" });
+  badObj.public.p2wsh_address = `bitcoin:${SIGNET_P2WSH}?amount=1.5`;
+  fs.writeFileSync(badUriPath, JSON.stringify(badObj), { mode: 0o600 });
+  assert.throws(() => btcOps.readBtcSwapPublic(badUriPath), /invalid Bitcoin p2wsh_address/i);
+
+  assert.equal(spawned, 0);
 });

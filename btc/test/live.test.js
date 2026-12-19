@@ -23,7 +23,7 @@ const TIP = 329433;
 // A fixed, non-public test secret for these tests (lock refuses the documented public vectors).
 const SECRET = sha256(Buffer.from('noid-swap btc live.test.js secret'));
 const HASHLOCK = hex(sha256(SECRET));
-const LOCKTIME = TIP + 24;
+const LOCKTIME = TIP + 18;
 const RS = htlc.buildRedeemScript({ hashlock: HASHLOCK, alicePubkey: H.ALICE_PUB_HEX, bobPubkey: H.BOB_PUB_HEX, locktime: LOCKTIME });
 const HTLC_ADDR = htlc.p2wshAddress(RS, 'signet');
 const BOB_ADDR = fund.p2wpkh(H.bob.publicKey, 'signet').address;
@@ -194,7 +194,7 @@ test('lock: dry run builds + self-checks the funding tx and sends nothing', asyn
   assert.equal(r.amountSats, 100000);
   assert.equal(r.feeRate, 3);
   assert.match(r.feeRateSource, /api/);
-  assert.equal(r.blocksToLocktime, 24);
+  assert.equal(r.blocksToLocktime, 18);
   assert.equal(r.claimCutoffHeight, LOCKTIME - 6);
   assert.deepEqual(r.warnings, []);
   const tx = bitcoin.Transaction.fromHex(r.hex);
@@ -228,10 +228,10 @@ test('lock: refusals (public test-vector hashlocks, past/too-far locktime, no co
   assert.ok(live.FORBIDDEN_HASHLOCKS.has('66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925'), '32 zero bytes');
   assert.ok(live.FORBIDDEN_HASHLOCKS.has(hex(sha256(Buffer.from([...Array(32).keys()])))), '00 01 .. 1f');
   await assert.rejects(() => live.lock({ client: c }, { ...lockArgs, locktime: String(TIP) }), /not above the current tip/);
-  await assert.rejects(() => live.lock({ client: c }, { ...lockArgs, locktime: String(TIP + 10000) }), /typo/);
+  await assert.rejects(() => live.lock({ client: c }, { ...lockArgs, locktime: String(TIP + 10000) }), /profile maximum|typo/i);
   await assert.rejects(() => live.lock({ client: c }, { ...lockArgs, locktime: '600000000' }), /--locktime/); // time-based refused for lock
-  const short = await live.lock({ client: c }, { ...lockArgs, locktime: String(TIP + 5) });
-  assert.match(short.warnings[0], /only 5 blocks/);
+  // P0-2 / AG B-H3: < MIN_LOCK_BLOCKS is a HARD error, not just a warning!
+  await assert.rejects(() => live.lock({ client: c }, { ...lockArgs, locktime: String(TIP + 5) }), /only 5 blocks.*minimum 12/i);
   await assert.rejects(() => live.lock({ client: c }, { ...lockArgs, bobPubkey: H.ALICE_PUB_HEX }), /does not match the key file/);
   await assert.rejects(() => live.lock({ client: c }, { ...lockArgs, amountSats: '1000000' }), /insufficient funds/);
   const empty = mockClient({ utxos: {} });
@@ -3404,4 +3404,76 @@ test('Audit 6A MEDIUM-1: legacy NOID<->ETH swap files are unconditionally refuse
       /is not a BTC swap file \(chain !== "btc"\); legacy NOID<->ETH swap files are refused on Bitcoin mainnet/.test(e.message)
   );
   assert.deepEqual(c.state.broadcasts, []);
+});
+
+test('[P0-2, P1-1, P1-5] BTC lock enforces profile max/min locktime, lock --replace updates swap outpoint to T2, and refund is permitted in btc_claimed', async () => {
+  // 1. P0-2: Enforce profile max locktime (no 4,320-block trap: signet <= 18, mainnet <= 24) & hard MIN_LOCK_BLOCKS (12)
+  const c = mockClient();
+  await assert.rejects(
+    () => live.lock({ client: c }, { ...lockArgs, locktime: String(TIP + 19) }),
+    /profile maximum 18 blocks/i
+  );
+  await assert.rejects(
+    () => live.lock({ client: c }, { ...lockArgs, locktime: String(TIP + 11) }),
+    /leaves only 11 blocks.*minimum 12 blocks/i
+  );
+  const cMain = mockMainnetClient();
+  await assert.rejects(
+    () => live.lock(mctx(cMain), { ...lockArgsM, locktime: String(TIPM + 25) }),
+    /profile maximum 24 blocks/i
+  );
+  await assert.rejects(
+    () => live.lock(mctx(cMain), { ...lockArgsM, locktime: String(TIPM + 11) }),
+    /leaves only 11 blocks.*minimum 12 blocks/i
+  );
+
+  // 2. P1-1: lock --replace --send atomically updates observed_funding_txid & observed_funding_vout in BtcSwapFile to T2
+  const swPath = writeBtcSwap('p1-1-rbf-swap', {
+    role: 'bob',
+    phase: 'noid_funded',
+    equiv_verified: true,
+    noid_funded_final: true,
+    pending_intent: { kind: 'lock_btc', created_at: 1700000000 },
+  });
+  const cRbf = mockClient();
+  const t1 = await live.lock({ client: cRbf }, { keyFile: BOB_KEY, swap: swPath, feeRate: '3', send: true });
+  assert.equal(t1.sent, true);
+  // Seed T1 as observed_funding_txid on swap file (simulating tick observing unconfirmed T1) and move to btc_locked
+  const rawAfterT1 = JSON.parse(fs.readFileSync(swPath, 'utf8'));
+  rawAfterT1.phase = 'btc_locked';
+  rawAfterT1.observed_funding_txid = t1.txid;
+  rawAfterT1.observed_funding_vout = t1.vout;
+  rawAfterT1.pending_intent = null;
+  fs.writeFileSync(swPath, JSON.stringify(rawAfterT1, null, 2), { mode: 0o600 });
+
+  const t2 = await live.lock(
+    { client: cRbf },
+    { keyFile: BOB_KEY, swap: swPath, replace: true, feeRate: '6', allowNoIntent: true, send: true }
+  );
+  assert.equal(t2.sent, true);
+  assert.notEqual(t2.txid, t1.txid);
+  assert.equal(t2.swapOutpointUpdated, true);
+  const rawAfterT2 = JSON.parse(fs.readFileSync(swPath, 'utf8'));
+  assert.equal(rawAfterT2.observed_funding_txid, t2.txid, 'swap file must immediately track replacement T2 txid');
+  assert.equal(rawAfterT2.observed_funding_vout, t2.vout, 'swap file must immediately track replacement T2 vout');
+
+  // 3. P1-5 (AG B-H2): refund is allowed in phase btc_claimed (e.g. after Alice unconfirmed claim was evicted)
+  const claimedSwapPath = writeBtcSwap('p1-5-btc-claimed-refund', {
+    role: 'bob',
+    phase: 'btc_claimed',
+    equiv_verified: true,
+    noid_funded_final: true,
+    observed_funding_txid: t2.txid,
+    observed_funding_vout: t2.vout,
+    pending_intent: { kind: 'refund_btc', created_at: 1700000000 },
+  });
+  // Confirm T2 and advance tip to LOCKTIME so refund is mature
+  cRbf.state.tip = LOCKTIME;
+  cRbf.state.txMeta[t2.txid] = { txid: t2.txid, status: { confirmed: true, block_height: TIP + 1 }, vout: [{ value: 100000 }] };
+  const refRes = await live.refund(
+    { client: cRbf },
+    { keyFile: BOB_KEY, swap: claimedSwapPath, to: BOB_ADDR }
+  );
+  assert.equal(refRes.dryRun, true);
+  assert.equal(refRes.swap.phase, 'btc_claimed');
 });

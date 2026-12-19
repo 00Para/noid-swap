@@ -86,6 +86,9 @@ function makeBtcSwapJson({
   equivImageId = null,
   pendingIntent = null,
   noidFundedFinal = false,
+  lastVerdict = null,
+  observedFundingTxid = null,
+  observedFundingVout = null,
 } = {}) {
   const network = profile === "btc-mainnet" ? "mainnet" : profile === "btc-regtest" ? "regtest" : "signet";
   const obj = {
@@ -98,6 +101,9 @@ function makeBtcSwapJson({
     equiv_receipt_sha256: equivReceiptSha256,
     equiv_image_id: equivImageId,
     noid_funded_final: noidFundedFinal,
+    last_verdict: lastVerdict,
+    observed_funding_txid: observedFundingTxid,
+    observed_funding_vout: observedFundingVout,
     pending_intent: pendingIntent,
     public: {
       contract_version: 1,
@@ -259,6 +265,14 @@ function makeMockCliDeps(swapDir, { passphraseLog = [], spawnLog = [], secretFil
         const cur = JSON.parse(fs.readFileSync(swapPath, "utf8"));
         cur.phase = "noid_funded";
         cur.noid_funded_final = true;
+        cur.last_verdict = {
+          action: "lock_btc",
+          reason: null,
+          blockers: [],
+          noid_tip: 300050,
+          btc_tip: 249990,
+          checked_at: Math.floor(Date.now() / 1000),
+        };
         fs.writeFileSync(swapPath, JSON.stringify(cur, null, 2), "utf8");
       }
       return { code: 0, stdout: JSON.stringify({ phase_after: "noid_funded", notes: [], warnings: [] }) };
@@ -446,7 +460,28 @@ test("standalone server.js enforces read-only 403 guard, demo/mock btcDir isolat
   }
 
   // Stage a swap + 0600 WIF + receipt inside btcDir for read-only vs actions testing
-  fs.writeFileSync(path.join(btcDir, "ro-bob.btc.json"), JSON.stringify(makeBtcSwapJson({ role: "bob", phase: "noid_funded", equivVerified: true, equivReceiptSha256: "ee".repeat(32), equivImageId: btcOps.EQUIV_IMAGE_ID_HEX })), "utf8");
+  fs.writeFileSync(
+    path.join(btcDir, "ro-bob.btc.json"),
+    JSON.stringify(
+      makeBtcSwapJson({
+        role: "bob",
+        phase: "noid_funded",
+        noidFundedFinal: true,
+        equivVerified: true,
+        equivReceiptSha256: "ee".repeat(32),
+        equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
+        lastVerdict: {
+          action: "lock_btc",
+          reason: null,
+          blockers: [],
+          noid_tip: 300050,
+          btc_tip: 249990,
+          checked_at: Math.floor(Date.now() / 1000),
+        },
+      })
+    ),
+    "utf8"
+  );
   fs.writeFileSync(path.join(btcDir, "ro-bob.wif"), `${WIF_CANARY}\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(btcDir, "alice.receipt.bin"), Buffer.from("fake-receipt-bytes"), { mode: 0o600 });
 
@@ -1989,9 +2024,27 @@ test("v0.6.1 consumer BTC UI: single-focus tabs, auto-ID/auto-keygen/auto-lockti
   assert.equal(Boolean(page.byId("btc-advanced-fold").open), false, "Advanced tools & raw log fold must start collapsed");
   assert.ok(page.byId("btc-consumer-refresh-btn"), "active swap must render single Refresh progress button");
 
-  // Regression: Bob's BTC P2WSH lock QR must stay collapsed with an explicit wait note in created, ready,
-  // unfinalized noid_funded, and unverified-equiv noid_funded; hidden in terminal states; and open ONLY
-  // when noid_funded && eqValid && noidFundedFinal.
+  // Regression (P0-2: Claude 03:C-2, 03:M-2, 03:M-7 + AG B-H1): Bob's BTC P2WSH address, Copy button,
+  // and QR must be COMPLETELY HIDDEN before finality, on unverified equiv, on missing/"Bob unsafe" verdict,
+  // after a pending lock_btc intent or funding tx (double-pay guard), and in terminal states; and rendered ONLY
+  // when noid_funded && eqValid && noidFundedFinal && fresh lock_btc verdict && no lock_btc intent/funding tx.
+  const nowSecUi = Math.floor(Date.now() / 1000);
+  const freshLockVerdict = {
+    action: "lock_btc",
+    reason: null,
+    blockers: [],
+    noid_tip: 300050,
+    btc_tip: 850000,
+    checked_at: nowSecUi,
+  };
+  const unsafeVerdict = {
+    action: "wait",
+    reason: "BTC locktime span 4000 exceeds profile maximum t_b_offset_blocks 24",
+    blockers: ["BTC locktime span 4000 exceeds profile maximum t_b_offset_blocks 24"],
+    noid_tip: 300050,
+    btc_tip: 850000,
+    checked_at: nowSecUi,
+  };
   const makeBobFixture = (id, opts) => {
     const filePhase = opts.filePhase || opts.phase;
     const p = path.join(tmpDir, `${id}.btc.json`);
@@ -2036,6 +2089,23 @@ test("v0.6.1 consumer BTC UI: single-focus tabs, auto-ID/auto-keygen/auto-lockti
     equivVerified: false,
     noidFundedFinal: true,
   });
+  const bobUnsafe = makeBobFixture("bob-unsafe", {
+    phase: "noid_funded",
+    equivVerified: true,
+    equivReceiptSha256: "ee".repeat(32),
+    equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
+    noidFundedFinal: true,
+    lastVerdict: unsafeVerdict,
+  });
+  const bobLockIntent = makeBobFixture("bob-intent", {
+    phase: "noid_funded",
+    equivVerified: true,
+    equivReceiptSha256: "ee".repeat(32),
+    equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
+    noidFundedFinal: true,
+    lastVerdict: freshLockVerdict,
+    pendingIntent: { kind: "lock_btc", created_at: nowSecUi, note: "txid:" + "aa".repeat(32) },
+  });
   const bobTerminal = makeBobFixture("bob-terminal", {
     phase: "settled",
     equivVerified: true,
@@ -2050,32 +2120,46 @@ test("v0.6.1 consumer BTC UI: single-focus tabs, auto-ID/auto-keygen/auto-lockti
     equivReceiptSha256: "ee".repeat(32),
     equivImageId: btcOps.EQUIV_IMAGE_ID_HEX,
     noidFundedFinal: true,
+    lastVerdict: freshLockVerdict,
   });
 
-  capPayload.swaps = [aliceSwap, bobCreated, bobReady, bobUnfinal, bobUnverified, bobTerminal, bobSwapDue];
+  capPayload.swaps = [aliceSwap, bobCreated, bobReady, bobUnfinal, bobUnverified, bobUnsafe, bobLockIntent, bobTerminal, bobSwapDue];
   capPayload.count = capPayload.swaps.length;
   await page.byId("btc-refresh-btn").click();
   await page.flush();
 
-  for (const earlyId of ["bob-created", "bob-ready", "bob-unfinal", "bob-unverified"]) {
+  for (const earlyId of ["bob-created", "bob-ready", "bob-unfinal", "bob-unverified", "bob-unsafe"]) {
     await page.window.NoidBtcPanel.openSwap(earlyId);
     await page.flush();
-    const earlyQr = page.byId("btc-qr-p2wsh");
-    assert.ok(earlyQr, `${earlyId}: QR control exists but stays collapsed`);
-    assert.equal(earlyQr.open, false, `${earlyId}: BTC lock QR must NOT open before noid_funded && eqValid && noidFundedFinal`);
+    assert.equal(page.byId("btc-qr-p2wsh"), null, `${earlyId}: BTC lock QR must be HIDDEN before safety gate passes`);
+    assert.equal(page.byId("btc-p2wsh-addr"), null, `${earlyId}: BTC P2WSH address must be HIDDEN before safety gate passes`);
+    assert.equal(page.byId("btc-qr-noid-root"), null, `${earlyId}: Bob must NEVER see Alice NOID root deposit QR`);
     const waitNote = page.byId("btc-p2wsh-wait-note");
-    assert.ok(waitNote, `${earlyId}: must show explicit wait note before lock gate passes`);
-    assert.match(textOf(waitNote), /Wait until NOID is funded and final — do not send BTC yet/);
+    assert.ok(waitNote, `${earlyId}: must show explicit wait/blocked note before lock gate passes`);
+    if (earlyId === "bob-unsafe") {
+      assert.match(textOf(waitNote), /exceeds profile maximum/i);
+    } else {
+      assert.match(textOf(waitNote), /do not send BTC yet/i);
+    }
   }
+
+  await page.window.NoidBtcPanel.openSwap("bob-intent");
+  await page.flush();
+  assert.equal(page.byId("btc-qr-p2wsh"), null, "pending lock_btc intent must HIDE P2WSH QR (double-pay guard)");
+  assert.equal(page.byId("btc-p2wsh-addr"), null, "pending lock_btc intent must HIDE P2WSH address");
+  assert.match(textOf(page.byId("btc-p2wsh-sent-note")), /do not pay again/i);
 
   await page.window.NoidBtcPanel.openSwap("bob-terminal");
   await page.flush();
   assert.equal(page.byId("btc-qr-p2wsh"), null, "terminal swap must NOT render a BTC deposit QR");
+  assert.equal(page.byId("btc-qr-noid-root"), null, "terminal swap must NOT render a NOID deposit QR");
 
   await page.window.NoidBtcPanel.openSwap("bob-due");
   await page.flush();
   const bobP2wshQr = page.byId("btc-qr-p2wsh");
-  assert.equal(bobP2wshQr.open, true, "active Bob BTC deposit QR expands ONLY when noid_funded && eqValid && noidFundedFinal");
+  assert.ok(bobP2wshQr, "active Bob BTC deposit QR renders once fresh lock_btc verdict passes");
+  assert.equal(bobP2wshQr.open, true, "active Bob BTC deposit QR expands ONLY when noid_funded && eqValid && noidFundedFinal && fresh lock_btc verdict");
+  assert.ok(page.byId("btc-p2wsh-addr"), "P2WSH address renders once fresh lock_btc verdict passes");
   assert.equal(page.byId("btc-p2wsh-wait-note"), null, "wait note is hidden once lock gate passes");
   assert.match(textOf(bobP2wshQr), /Lock exact amount: 0\.001 BTC/);
   assert.equal(page.byId("btc-action-send-btn").classList.contains("btc-btn-due"), true, "active due Lock Bitcoin uses amber .btc-btn-due");

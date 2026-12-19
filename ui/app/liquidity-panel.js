@@ -28,6 +28,7 @@
     status: null,
     addresses: null,
     retiredVaults: [],
+    retiredVaultsTruncated: false,
     pollFailures: 0,
     addressesFailures: 0,
     retiredVaultsFailures: 0,
@@ -133,7 +134,7 @@
   const API_TIMEOUT_MS = 15000;
   const API_CHECK_TIMEOUT_MS = 60000;
   const API_DIALOG_TIMEOUT_MS = 300000;
-  const DIALOG_ENDPOINTS = new Set(["/api/maker/live", "/api/maker/fund-vault", "/api/maker/clear-halt", "/api/maker/ack", "/api/maker/renew-vault", "/api/maker/recover-retired-vault"]);
+  const DIALOG_ENDPOINTS = new Set(["/api/maker/live", "/api/maker/fund-vault", "/api/maker/clear-halt", "/api/maker/ack", "/api/maker/renew-vault", "/api/maker/recover-retired-vault", "/api/maker/sync-retired-vault"]);
 
   async function api(method, url, body) {
     const headers = {};
@@ -271,6 +272,7 @@
       if (retiredRes && retiredRes.ok && retiredRes.v && Array.isArray(retiredRes.v.vaults)) {
         ui.retiredVaultsFailures = 0;
         ui.retiredVaults = retiredRes.v.vaults;
+        ui.retiredVaultsTruncated = retiredRes.v.truncated === true;
       } else if (retiredRes && !retiredRes.ok) {
         const rCode = retiredRes.e && typeof retiredRes.e.status === "number" ? retiredRes.e.status : 0;
         if (rCode !== 404 || (ui.retiredVaults && ui.retiredVaults.length > 0)) {
@@ -315,7 +317,7 @@
   function retiredSig() {
     try {
       const r = ui.recover;
-      return JSON.stringify([ui.retiredVaults, ui.retiredVaultsFailures >= 3, ui.busy, r ? [r.filename, r.busy, r.error, r.result] : null]);
+      return JSON.stringify([ui.retiredVaults, ui.retiredVaultsTruncated === true, ui.retiredVaultsFailures >= 3, ui.busy, r ? [r.filename, r.action || "recover", r.busy, r.error, r.result] : null]);
     } catch {
       return null;
     }
@@ -1676,22 +1678,57 @@
   }
 
   async function startRetiredRecovery(filename, mode = null) {
-    ui.recover = { filename, busy: true, error: null, result: null };
-    render();
+    if (ui.recover && ui.recover.busy) return;
+    ui.recover = { filename, action: "recover", busy: true, error: null, result: null };
+    render({ full: false });
     try {
       const body = mode ? { filename, mode } : { filename };
       const res = await api("POST", "/api/maker/recover-retired-vault", body);
       if (res && res.cancelled) {
         ui.recover = null;
       } else {
-        ui.recover = { filename, busy: false, error: null, result: res || { ok: true } };
-        toast("Vault recovery transaction sent.");
+        ui.recover = { filename, action: "recover", busy: false, error: null, result: res || { ok: true } };
+        if (res && res.synced && res.closed) toast("Recovery already finalized — vault closed.");
+        else if (res && res.synced && res.pendingCleared) toast("Expired pending recovery cleared — ready to recover again.");
+        else toast("Vault recovery transaction sent.");
         await refresh();
       }
     } catch (e) {
-      ui.recover = { filename, busy: false, error: (e && e.message) || "Vault recovery failed.", result: null };
+      ui.recover = { filename, action: "recover", busy: false, error: (e && e.message) || "Vault recovery failed.", result: null };
     }
-    render();
+    render({ full: false });
+  }
+
+  async function startRetiredSync(filename) {
+    if (ui.recover && ui.recover.busy) return;
+    ui.recover = { filename, action: "sync", busy: true, error: null, result: null };
+    render({ full: false });
+    try {
+      const res = await api("POST", "/api/maker/sync-retired-vault", { filename });
+      ui.recover = { filename, action: "sync", busy: false, error: null, result: { ...(res || { ok: true }), synced: true } };
+      if (res && res.closed) toast("Vault synced — recovery finalized and closed.");
+      else if (res && !res.hasPendingTx) toast("Vault synced — pending recovery cleared.");
+      else toast("Vault synced — recovery transaction still pending.");
+      await refresh();
+    } catch (e) {
+      ui.recover = { filename, action: "sync", busy: false, error: (e && e.message) || "Vault sync failed.", result: null };
+    }
+    render({ full: false });
+  }
+
+  async function startRetiredArchive(filename) {
+    if (ui.recover && ui.recover.busy) return;
+    ui.recover = { filename, action: "archive", busy: true, error: null, result: null };
+    render({ full: false });
+    try {
+      await api("POST", "/api/maker/archive-retired-vault", { filename });
+      ui.recover = null;
+      toast("Swept vault archived.");
+      await refresh();
+    } catch (e) {
+      ui.recover = { filename, action: "archive", busy: false, error: (e && e.message) || "Could not archive vault.", result: null };
+    }
+    render({ full: false });
   }
 
   function retiredVaultsCard() {
@@ -1706,32 +1743,49 @@
         el("h3", { id: "lp-h-retired", text: `Retired vaults (${list.length})` }),
         el("p", { class: "lp-muted lp-small", text: "Old vaults stay listed here until their remaining NOID returns to your cold wallet." }),
       ),
+      ui.retiredVaultsTruncated ? el("p", { class: "lp-muted lp-small", text: "Showing the 200 most recent retired vaults." }) : null,
       ui.retiredVaultsFailures >= 3 ? el("p", { class: "lp-banner warn", role: "status", text: "Retired vault balances could not be refreshed — displayed balances may be stale." }) : null,
       el(
         "ul",
         { class: "lp-retired-list" },
         list.map((v) => {
           const bal = v.liveBalanceNoid != null ? v.liveBalanceNoid : v.cachedBalanceNoid;
+          const confirmedSweptZero = !v.closed && !v.hasPendingTx && v.liveBalanceNoid === "0";
+          const canArchive = v.closed || confirmedSweptZero;
           const statusBadge = v.closed
             ? ["muted", "Recovered / closed"]
-            : v.unlocked === true
-              ? ["ok", "Unlocked · ready to recover"]
-              : v.blocksLeft !== null && v.blocksLeft !== undefined
-                ? ["warn", `Locked · ~${approxDaysOrHours(v.blocksLeft)}${v.recoverAt != null ? ` (block ${v.recoverAt})` : ""}`]
-                : ["muted", v.recoverAt != null ? `Unlocks at block ${v.recoverAt}` : "Locked"];
-          const itemTone = v.closed ? "muted" : v.unlocked === true ? "ok" : "warn";
+            : confirmedSweptZero
+              ? ["muted", "Swept · 0 NOID"]
+              : v.unlocked === true
+                ? ["ok", "Unlocked · ready to recover"]
+                : v.blocksLeft !== null && v.blocksLeft !== undefined
+                  ? ["warn", `Locked · ~${approxDaysOrHours(v.blocksLeft)}${v.recoverAt != null ? ` (block ${v.recoverAt})` : ""}`]
+                  : ["muted", v.recoverAt != null ? `Unlocks at block ${v.recoverAt}` : "Locked"];
+          const itemTone = v.closed || confirmedSweptZero ? "muted" : v.unlocked === true ? "ok" : "warn";
           const safeFile = String(v.filename || "retired-vault.json").replace(/^.*[/\\]/, "");
           const recoverCmd = `swap-cli mm-vault recover --vault "<retired-folder>/${safeFile}" --recovery-wallet "<cold.wallet>" --noid-rpc <url> --noid-rpc-2 <url> --transport curl`;
-          const canRecover = !v.closed && !v.hasPendingTx && v.unlocked === true && (bal == null || Number(bal) > 0);
+          const canRecover = !v.closed && !v.hasPendingTx && !confirmedSweptZero && v.unlocked === true && (v.liveBalanceNoid != null ? Number(v.liveBalanceNoid) > 0 : bal == null || Number(bal) > 0);
           const rec = ui.recover && ui.recover.filename === v.filename ? ui.recover : null;
           const recErrView = rec && rec.error ? errorView(rec.error, { context: { oneShot: true } }) : null;
+          const recResultText =
+            rec && rec.result
+              ? rec.result.synced
+                ? rec.result.closed
+                  ? "Recovery finalized on chain — vault closed."
+                  : rec.result.pendingCleared || rec.result.hasPendingTx === false
+                    ? "Pending recovery cleared after sync — ready to recover again."
+                    : "Vault synced — recovery transaction is still awaiting finality."
+                : rec.result.sweptNoid
+                  ? `Recovery sent (${rec.result.sweptNoid} NOID).`
+                  : "Recovery transaction sent."
+              : null;
           const recBanner = recErrView
             ? messageBanner("bad", recErrView, null)
             : rec && rec.result
               ? el(
                   "div",
                   { class: "lp-banner ok", role: "status" },
-                  el("span", { text: rec.result.sweptNoid ? `Recovery sent (${rec.result.sweptNoid} NOID).` : "Recovery transaction sent." }),
+                  el("span", { text: recResultText }),
                   rec.result.txid ? el("code", { class: "lp-retired-addr", text: shortStr(rec.result.txid) }) : null,
                   rec.result.txid && typeof H.copyButton === "function" ? H.copyButton(rec.result.txid, "recovery txid", "Copy txid", { icon: true }) : null,
                 )
@@ -1745,11 +1799,13 @@
               el("code", { class: "lp-retired-id", text: v.vaultId || safeFile }),
               v.closed
                 ? el("span", { class: "lp-pill muted", text: "Closed · 0 NOID" })
-                : bal != null
-                  ? balancePill(bal, "NOID", "noid")
-                  : el("span", { class: "lp-pill muted", text: "Balance unavailable" }),
+                : confirmedSweptZero
+                  ? el("span", { class: "lp-pill muted", text: "Swept · 0 NOID" })
+                  : bal != null
+                    ? balancePill(bal, "NOID", "noid")
+                    : el("span", { class: "lp-pill muted", text: "Balance unavailable" }),
               el("span", { class: `lp-badge ${statusBadge[0]}`, text: statusBadge[1] }),
-              !v.closed && v.hasMatchedLocalWallet === true ? el("span", { class: "lp-pill ok lp-retired-match", text: "Local wallet matched" }) : null,
+              !v.closed && !confirmedSweptZero && v.hasMatchedLocalWallet === true ? el("span", { class: "lp-pill ok lp-retired-match", text: "Local wallet matched" }) : null,
               v.hasPendingTx && !v.closed ? el("span", { class: "lp-badge info", text: "Recovery tx pending" }) : null,
             ),
             el(
@@ -1771,7 +1827,7 @@
                       class: "btn primary sm",
                       disabled: ui.busy || (ui.recover && ui.recover.busy) || !v.filename ? true : null,
                       onclick: () => startRetiredRecovery(v.filename, null),
-                      text: rec && rec.busy ? "Proving & sending…" : `Recover ${bal != null ? `${bal} ` : ""}NOID…`,
+                      text: rec && rec.busy && rec.action === "recover" ? "Proving & sending…" : `Recover ${bal != null ? `${bal} ` : ""}NOID…`,
                     })
                   : null,
                 canRecover
@@ -1789,7 +1845,25 @@
                       class: "btn primary sm",
                       disabled: ui.busy || (ui.recover && ui.recover.busy) || !v.filename ? true : null,
                       onclick: () => startRetiredRecovery(v.filename, "retry-pending"),
-                      text: rec && rec.busy ? "Retrying…" : "Retry pending recovery",
+                      text: rec && rec.busy && rec.action === "recover" ? "Retrying…" : "Retry pending recovery",
+                    })
+                  : null,
+                !v.closed && v.hasPendingTx
+                  ? el("button", {
+                      type: "button",
+                      class: "btn ghost sm lp-outline",
+                      disabled: ui.busy || (ui.recover && ui.recover.busy) || !v.filename ? true : null,
+                      onclick: () => startRetiredSync(v.filename),
+                      text: rec && rec.busy && rec.action === "sync" ? "Syncing…" : "Sync status",
+                    })
+                  : null,
+                canArchive
+                  ? el("button", {
+                      type: "button",
+                      class: "btn ghost sm lp-outline",
+                      disabled: ui.busy || (ui.recover && ui.recover.busy) || !v.filename ? true : null,
+                      onclick: () => startRetiredArchive(v.filename),
+                      text: rec && rec.busy && rec.action === "archive" ? "Archiving…" : "Archive",
                     })
                   : null,
                 el("button", {

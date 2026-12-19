@@ -857,3 +857,54 @@ test("M-08: startup verifies dataDir, runs/, vault/, and electron/ with folderGu
     badVault.cleanup();
   }
 });
+
+test("v0.8.2 (A-L1 / L-1): shell.js forwards maker swap_id / code to notifier.notify in SWAP_ID format without suppressing distinct swaps or alarms", async () => {
+  const { makerAlertSwapId } = require("../lib/shell");
+  const { SWAP_ID } = require("../lib/notify");
+
+  // Direct helper checks
+  const id32 = "a".repeat(32);
+  assert.equal(makerAlertSwapId({ swap_id: id32 }), id32);
+  assert.equal(SWAP_ID.test(makerAlertSwapId({ swap_id: "1122334455667788" })), true);
+  assert.equal(SWAP_ID.test(makerAlertSwapId({ swap_id: "b".repeat(64) })), true);
+  assert.notEqual(makerAlertSwapId({ swap_id: "1122334455667788" }), makerAlertSwapId({ swap_id: "8877665544332211" }));
+  assert.equal(SWAP_ID.test(makerAlertSwapId({ code: "ENGINE_STOPPED", swap_id: null })), true);
+  assert.notEqual(makerAlertSwapId({ code: "ENGINE_STOPPED" }), makerAlertSwapId({ code: "INSUFFICIENT_CLAIM_GAS" }));
+  assert.equal(makerAlertSwapId(undefined), null);
+
+  // Full shell wiring check: two distinct maker swaps triggering needs_you within 10 minutes BOTH notify;
+  // repeating the same swap is rate-limited; and ENGINE_STOPPED alarm is not suppressed by an earlier INSUFFICIENT_CLAIM_GAS alarm.
+  let nowMs = 1_800_000_000_000;
+  let capturedAlert = null;
+  const e = makeEnv({ now: () => nowMs });
+  e.modules.makercontrol = {
+    createMakerControl(args) {
+      capturedAlert = args.alert;
+      return {
+        status: () => ({}),
+        atStake: () => [],
+        attachPower() {},
+        checkUnsafe() {},
+        resumeOnLaunch() {},
+        nodesChanged() {},
+        stop: async () => {},
+      };
+    },
+  };
+  try {
+    assert.equal((await e.shell.start()).state, "running");
+    assert.equal(typeof capturedAlert, "function");
+
+    assert.equal(capturedAlert("needs_you", { swap_id: "aa".repeat(16) }), true, "first swap needs_you notifies");
+    assert.equal(capturedAlert("needs_you", { swap_id: "aa".repeat(16) }), false, "duplicate same-swap needs_you within 10m rate-limited");
+    assert.equal(capturedAlert("needs_you", { swap_id: "bb".repeat(16) }), true, "second distinct swap within 10m MUST NOT be suppressed");
+    assert.equal(capturedAlert("needs_you", { swap_id: "1122334455667788" }), true, "non-32-hex swap_id normalized and notified");
+
+    assert.equal(capturedAlert("alarm", { code: "INSUFFICIENT_CLAIM_GAS", swap_id: null }), true);
+    assert.equal(capturedAlert("alarm", { code: "ENGINE_STOPPED", swap_id: null }), true, "6-exit ENGINE_STOPPED alarm MUST NOT be suppressed by prior gas alarm");
+    assert.equal(capturedAlert("alarm", { code: "ENGINE_STOPPED", swap_id: null }), false, "duplicate ENGINE_STOPPED within 10m rate-limited");
+    assert.equal(e.electron.notifications.length, 5);
+  } finally {
+    e.cleanup();
+  }
+});

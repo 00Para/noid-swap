@@ -466,6 +466,9 @@ pub fn fetch_slot_hint(rpc: &dyn JsonRpc, recipient_bytes: &[u8; 32]) -> Result<
 /// steps are not this client's job).
 pub struct RawClaimExecutor<R: JsonRpc> {
     pub rpc: R,
+    /// P1-9 (`02:M4`): Optional fallback Parano1d RPC used if `rpc` fails on `fetch_epoch_anchor`
+    /// or `fetch_slot_hint` during Bob's urgent claim.
+    pub fallback_rpc: Option<R>,
     pub nodes: Vec<(String, Box<dyn IntentSubmitter>)>,
     /// The last plan built, kept for inspection by tests and operators.
     pub last_plan: Option<ClaimPlan>,
@@ -474,15 +477,42 @@ pub struct RawClaimExecutor<R: JsonRpc> {
 
 impl<R: JsonRpc> RawClaimExecutor<R> {
     pub fn new(rpc: R, nodes: Vec<(String, Box<dyn IntentSubmitter>)>) -> Self {
-        Self { rpc, nodes, last_plan: None, last_report: None }
+        Self { rpc, fallback_rpc: None, nodes, last_plan: None, last_report: None }
+    }
+
+    pub fn with_fallback_rpc(mut self, rpc: R) -> Self {
+        self.fallback_rpc = Some(rpc);
+        self
     }
 
     fn epoch_anchor(&self) -> Result<[u8; 32], ClaimError> {
-        fetch_epoch_anchor(&self.rpc)
+        match fetch_epoch_anchor(&self.rpc) {
+            Ok(a) => Ok(a),
+            Err(e1) => {
+                if let Some(ref fb) = self.fallback_rpc {
+                    fetch_epoch_anchor(fb).map_err(|e2| {
+                        ClaimError::Rpc(format!("primary failed ({e1}); fallback failed ({e2})"))
+                    })
+                } else {
+                    Err(e1)
+                }
+            }
+        }
     }
 
     fn slot_hint(&self, recipient_bytes: &[u8; 32]) -> Result<u32, ClaimError> {
-        fetch_slot_hint(&self.rpc, recipient_bytes)
+        match fetch_slot_hint(&self.rpc, recipient_bytes) {
+            Ok(s) => Ok(s),
+            Err(e1) => {
+                if let Some(ref fb) = self.fallback_rpc {
+                    fetch_slot_hint(fb, recipient_bytes).map_err(|e2| {
+                        ClaimError::Rpc(format!("primary failed ({e1}); fallback failed ({e2})"))
+                    })
+                } else {
+                    Err(e1)
+                }
+            }
+        }
     }
 }
 
@@ -795,5 +825,36 @@ mod tests {
         )
         .unwrap();
         assert!(fetch_epoch_anchor(&strict_other).is_err());
+    }
+
+    #[test]
+    fn v082_phase2_p1_9_raw_claim_executor_falls_back_to_secondary_rpc_for_anchor_and_slot_hint() {
+        let primary_failing = FixtureRpc::from_json(
+            "primary-err",
+            &json!({
+                "calls": [
+                    { "method": "paranoid_getEpochAnchor", "params": [], "error": { "code": -32000, "message": "primary down" } },
+                    { "method": "paranoid_getSlotHintsSalted", "error": { "code": -32000, "message": "primary down" } },
+                    { "method": "paranoid_getSlotHints", "params": [1], "error": { "code": -32000, "message": "primary down" } }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let anchor_hex = "77".repeat(32);
+        let secondary_ok = FixtureRpc::from_json(
+            "secondary-ok",
+            &json!({
+                "calls": [
+                    { "method": "paranoid_getEpochAnchor", "params": [], "result": format!("0x{anchor_hex}") },
+                    { "method": "paranoid_getSlotHints", "params": [1], "result": [123] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let exec = RawClaimExecutor::new(primary_failing, Vec::new()).with_fallback_rpc(secondary_ok);
+        assert_eq!(exec.epoch_anchor().unwrap(), [0x77u8; 32]);
+        assert_eq!(exec.slot_hint(&[0x33u8; 32]).unwrap(), 123);
     }
 }

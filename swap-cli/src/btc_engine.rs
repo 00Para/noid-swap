@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::btc_params::{ensure_profile_enabled, BtcGates, BtcProfileName};
-use crate::btc_swapfile::{BtcPendingIntentKind, BtcPhase, BtcSwapFile};
+use crate::btc_swapfile::{BtcLastVerdict, BtcPendingIntentKind, BtcPhase, BtcSwapFile};
 use crate::engine::{noid_tip_time_blocker, MAX_OBSERVATION_AGE_S};
 use crate::params::{self, ClaimHeight, RotationGuard};
 use crate::secret::Secret;
@@ -79,6 +79,15 @@ impl BtcAction {
             BtcAction::Done { .. } => "done",
         }
     }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            BtcAction::Wait { reason }
+            | BtcAction::Abort { reason }
+            | BtcAction::Done { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// Pure output of [`decide`].
@@ -86,6 +95,15 @@ impl BtcAction {
 pub struct BtcDecision {
     pub next_phase: BtcPhase,
     pub action: BtcAction,
+    /// Blocking reasons when the engine cannot proceed (empty on clean `LockBtc` / active action).
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    /// Conservative observed Parano1d tip (`min(primary, second)` if dual) at evaluation time.
+    #[serde(default)]
+    pub observed_noid_tip: u64,
+    /// Conservative observed Bitcoin tip at evaluation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_btc_tip: Option<u64>,
     /// Bob's verified swap secret learned from either BTC node (or already saved in the file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_secret: Option<[u8; 32]>,
@@ -268,19 +286,49 @@ fn funding_outpoint_for_action(
     }
 }
 
-/// Check `epoch_anchor`, fee floor/estimate vs `max_fee`, and (unless urgent `LateButValid` claim)
-/// Parano1d freshness before recommending `ClaimNoid` or `RefundNoid` (MEDIUM-3).
+/// Check `epoch_anchor`, fee floor/estimate vs `max_fee`, and Parano1d freshness before recommending
+/// `ClaimNoid` or `RefundNoid` (MEDIUM-3 & P1-9 `02:M4`).
+///
+/// For Bob's urgent `ClaimNoid` (`bob_urgent_claim == true`), primary-only missing/stale freshness is
+/// ALWAYS downgraded to a warning note, and primary-only missing `epoch_anchor` or inflated
+/// `fee_floor`/`fee_estimate_1_1` falls back to `noid.second` when `noid.second` is healthy.
+/// Alice's `RefundNoid` (`bob_urgent_claim == false`) stays strictly fail-closed.
 fn noid_close_blockers(
     file: &BtcSwapFile,
     noid: &NoidObservation,
     now_unix: u64,
-    urgent_late_claim: bool,
+    bob_urgent_claim: bool,
     notes: &mut Vec<String>,
 ) -> (u64, Vec<String>) {
-    let fee = choose_noid_close_fee(file, noid);
+    let max_fee = file.public.max_fee_micronoid;
+    let second = noid.second.as_deref();
+    let fee_obs = if bob_urgent_claim {
+        let primary_fee_bad = noid.fee_estimate_1_1.is_none_or(|e| e > max_fee)
+            || noid.fee_floor.is_some_and(|f| f > max_fee);
+        if primary_fee_bad {
+            second
+                .filter(|s| {
+                    s.fee_estimate_1_1.is_none_or(|e| e <= max_fee)
+                        && s.fee_floor.is_none_or(|f| f <= max_fee)
+                })
+                .unwrap_or(noid)
+        } else {
+            noid
+        }
+    } else {
+        noid
+    };
+    let fee = choose_noid_close_fee(file, fee_obs);
     let mut blockers = Vec::new();
     if noid.epoch_anchor.is_none() {
-        blockers.push("noid.epoch_anchor unknown".into());
+        if bob_urgent_claim && second.is_some_and(|s| s.epoch_anchor.is_some()) {
+            notes.push(
+                "WARNING: primary Parano1d node omitted epoch_anchor; falling back to second node for urgent ClaimNoid (P1-9)"
+                    .into(),
+            );
+        } else {
+            blockers.push("noid.epoch_anchor unknown".into());
+        }
     }
     if fee < params::MIN_CLOSE_FEE {
         blockers.push(format!(
@@ -288,32 +336,48 @@ fn noid_close_blockers(
             params::MIN_CLOSE_FEE
         ));
     }
-    if fee > file.public.max_fee_micronoid {
+    if fee > max_fee {
         blockers.push(format!(
-            "chosen Parano1d close fee {fee} exceeds contract max_fee {}",
-            file.public.max_fee_micronoid
+            "chosen Parano1d close fee {fee} exceeds contract max_fee {max_fee}"
         ));
     }
     if let Some(floor) = noid.fee_floor {
-        if floor > file.public.max_fee_micronoid {
-            blockers.push(format!(
-                "Parano1d relay fee floor {floor} exceeds contract max_fee {}",
-                file.public.max_fee_micronoid
-            ));
+        if floor > max_fee {
+            if bob_urgent_claim && second.is_some_and(|s| s.fee_floor.is_none_or(|f| f <= max_fee))
+            {
+                notes.push(format!(
+                    "WARNING: primary Parano1d relay fee floor {floor} exceeds contract max_fee {max_fee}, but second node is within limit; proceeding with urgent ClaimNoid (P1-9)"
+                ));
+            } else {
+                blockers.push(format!(
+                    "Parano1d relay fee floor {floor} exceeds contract max_fee {max_fee}"
+                ));
+            }
         }
     }
     if let Some(est) = noid.fee_estimate_1_1 {
-        if est > file.public.max_fee_micronoid {
-            blockers.push(format!(
-                "Parano1d fee estimate {est} exceeds contract max_fee {}",
-                file.public.max_fee_micronoid
-            ));
+        if est > max_fee {
+            if bob_urgent_claim
+                && second.is_some_and(|s| s.fee_estimate_1_1.is_none_or(|e| e <= max_fee))
+            {
+                notes.push(format!(
+                    "WARNING: primary Parano1d fee estimate {est} exceeds contract max_fee {max_fee}, but second node is within limit; proceeding with urgent ClaimNoid (P1-9)"
+                ));
+            } else {
+                blockers.push(format!(
+                    "Parano1d fee estimate {est} exceeds contract max_fee {max_fee}"
+                ));
+            }
         }
     }
     let fresh = noid_freshness_issues(noid, now_unix);
     if !fresh.is_empty() {
-        if urgent_late_claim {
-            notes.extend(fresh);
+        if bob_urgent_claim {
+            for issue in fresh {
+                notes.push(format!(
+                    "WARNING: {issue} (proceeding with urgent ClaimNoid, P1-9)"
+                ));
+            }
         } else {
             blockers.extend(fresh);
         }
@@ -361,6 +425,7 @@ fn base_decision(
     file: &BtcSwapFile,
     gates: &BtcGates,
     noid: &NoidObservation,
+    btc: &BtcObservation,
     now_unix: u64,
 ) -> BtcDecision {
     let mut funded_height = file.noid_funded_at_height;
@@ -368,11 +433,35 @@ fn base_decision(
     let mut funded_cid = file.noid_funded_creation_id;
     let mut funded_final = file.noid_funded_final;
     let mut notes = Vec::new();
+    let live_inst = tracked_or_unique_noid_instance(file, noid);
+    let second_live_inst = noid
+        .second
+        .as_deref()
+        .and_then(|sec| tracked_or_unique_noid_instance(file, sec));
+
+    // C6 (`02:L2`) & P1-9: If the funded Parano1d contract instance is visible on-chain (e.g. restored
+    // after a reorg, or visible on second node while Bob holds a verified secret), clear any stale
+    // `noid_closed_at_height` so finality cannot be skipped later!
+    let closed_height = if live_inst.is_some()
+        || (file.role == Role::Bob
+            && file.revealed_secret_bytes().is_some()
+            && second_live_inst.is_some())
+    {
+        if file.noid_closed_at_height.is_some() {
+            notes.push(
+                "Parano1d contract instance is visible again (reorg); clearing recorded noid_closed_at_height"
+                    .into(),
+            );
+        }
+        None
+    } else {
+        file.noid_closed_at_height
+    };
 
     // HIGH-3: Before 18-block finality, reorgs that remove or relocate the funded instance MUST reset
     // funding height/slot/creation_id, and finality requires BOTH primary & second nodes to agree!
     if !funded_final {
-        match tracked_or_unique_noid_instance(file, noid) {
+        match live_inst {
             None => {
                 if funded_height.is_some() || funded_slot.is_some() || funded_cid.is_some() {
                     notes.push(
@@ -422,6 +511,9 @@ fn base_decision(
         action: BtcAction::Wait {
             reason: "waiting".into(),
         },
+        blockers: Vec::new(),
+        observed_noid_tip: effective_noid_tip(noid),
+        observed_btc_tip: Some(btc.conservative_tip_height()),
         learned_secret: None,
         observed_funding_txid: file.observed_funding_txid.clone(),
         observed_funding_vout: file.observed_funding_vout,
@@ -429,13 +521,11 @@ fn base_decision(
         observed_noid_slot: funded_slot,
         observed_noid_creation_id: funded_cid,
         observed_noid_final: funded_final,
-        observed_noid_closed_height: file.noid_closed_at_height,
+        observed_noid_closed_height: closed_height,
         clear_pending_intent: false,
         notes,
     }
 }
-
-// ---------------------------------------------------------------- main entry point
 
 /// Pure deterministic decision function for both Alice and Bob on a NOID <-> BTC swap.
 pub fn decide(
@@ -445,14 +535,16 @@ pub fn decide(
     now_unix: u64,
 ) -> BtcDecision {
     let gates = file.public.profile.gates();
-    let mut dec = base_decision(file, gates, noid, now_unix);
+    let mut dec = base_decision(file, gates, noid, btc, now_unix);
 
     // 1. Fail-closed mainnet guard.
     if let Err(e) = ensure_profile_enabled(file.public.profile) {
+        let msg = e.to_string();
         dec.action = BtcAction::Wait {
-            reason: e.to_string(),
+            reason: msg.clone(),
         };
-        dec.notes.push(e.to_string());
+        dec.blockers.push(msg.clone());
+        dec.notes.push(msg);
         return dec;
     }
 
@@ -464,10 +556,22 @@ pub fn decide(
         return dec;
     }
 
-    match file.role {
+    let mut out = match file.role {
         Role::Alice => decide_alice(file, gates, noid, btc, now_unix, dec),
         Role::Bob => decide_bob(file, gates, noid, btc, now_unix, dec),
+    };
+    // Ensure `blockers` is populated whenever Wait/Abort and empty on active proceed actions.
+    match &out.action {
+        BtcAction::Wait { reason } | BtcAction::Abort { reason } => {
+            if out.blockers.is_empty() {
+                out.blockers.push(reason.clone());
+            }
+        }
+        _ => {
+            out.blockers.clear();
+        }
     }
+    out
 }
 
 fn decide_alice(
@@ -508,8 +612,8 @@ fn decide_alice(
         return dec;
     }
 
-    // Check if Bob's BTC refund is confirmed -> either Lost (if NOID gone before D AND finalized) or RefundNoid/Refunded.
-    if btc.is_confirmed_refunded()
+    // Check if Bob's BTC refund is final (`min_confirmations`) -> either Lost (if NOID gone before D AND finalized) or RefundNoid/Refunded.
+    if btc.is_refund_final(gates.min_confirmations)
         && btc_dual_issues.is_empty()
         && matches!(file.phase, BtcPhase::BtcLocked | BtcPhase::BtcClaimed)
     {
@@ -549,23 +653,41 @@ fn decide_alice(
         dec.next_phase = BtcPhase::Created;
     }
 
-    // Created: advance to NoidFunded if matching instance exists, abort if past lock_by, else FundNoid.
+    // Created: advance to NoidFunded if matching instance exists, abort if past lock_by (dual-node agreed), else FundNoid.
     if cur_phase == BtcPhase::Created {
         if noid_inst.is_some() {
             cur_phase = BtcPhase::NoidFunded;
             dec.next_phase = BtcPhase::NoidFunded;
             dec.notes.push("observed funded Parano1d HTLC instance".into());
-        } else if noid.tip > file.public.lock_by_height {
-            dec.next_phase = BtcPhase::Aborted;
-            dec.clear_pending_intent = file.pending_intent.is_some();
-            dec.action = BtcAction::Abort {
-                reason: format!(
-                    "Parano1d tip {} is past lock_by_height {} before NOID funding",
-                    noid.tip, file.public.lock_by_height
-                ),
-            };
-            return dec;
         } else {
+            let min_tip = effective_noid_tip(noid);
+            let max_tip = max_noid_tip(noid);
+            let noid_dual = noid_dual_node_issues(file, noid, gates, now_unix);
+            // P1-2 (`B-H4`): Never transition to terminal Aborted on primary-only tip or with dual-node issues!
+            if min_tip > file.public.lock_by_height && noid_dual.is_empty() {
+                dec.next_phase = BtcPhase::Aborted;
+                dec.clear_pending_intent = file.pending_intent.is_some();
+                dec.action = BtcAction::Abort {
+                    reason: format!(
+                        "Parano1d tip {min_tip} is past lock_by_height {} before NOID funding",
+                        file.public.lock_by_height
+                    ),
+                };
+                return dec;
+            }
+            if max_tip > file.public.lock_by_height {
+                let mut blockers = noid_dual;
+                blockers.push(format!(
+                    "Parano1d tip (max {max_tip}, min {min_tip}) is past lock_by_height {} without clean dual-node agreement; refusing to fund or terminally abort",
+                    file.public.lock_by_height
+                ));
+                dec.notes.extend(blockers.clone());
+                dec.blockers = blockers.clone();
+                dec.action = BtcAction::Wait {
+                    reason: blockers.join("; "),
+                };
+                return dec;
+            }
             let mut blockers = noid_fresh_issues.clone();
             if noid.epoch_anchor.is_none() {
                 blockers.push("noid.epoch_anchor unknown".into());
@@ -573,6 +695,7 @@ fn decide_alice(
             blockers.extend(btc_dual_issues.clone());
             if !blockers.is_empty() {
                 dec.notes.extend(blockers.clone());
+                dec.blockers = blockers.clone();
                 dec.action = BtcAction::Wait {
                     reason: format!("cannot fund NOID yet: {}", blockers.join("; ")),
                 };
@@ -828,6 +951,10 @@ fn decide_bob(
     let btc_dual_issues = btc.dual_node_issues(gates);
     let btc_fresh_issues = btc.tip_freshness_issues(gates, now_unix);
     let noid_inst = tracked_or_unique_noid_instance(file, noid);
+    let second_noid_inst = noid
+        .second
+        .as_deref()
+        .and_then(|sec| tracked_or_unique_noid_instance(file, sec));
 
     // =========================================================================
     // PRIORITY 1: Either-node verified preimage extraction!
@@ -855,9 +982,11 @@ fn decide_bob(
         }
 
         dec.learned_secret = Some(secret);
-        // Always auto-clear any pending lock_btc / refund_btc intent when entering BtcClaimed / learning secret
-        // so Bob's learned secret is NEVER lost on save()!
-        dec.clear_pending_intent = file.pending_intent.is_some();
+        // Always auto-clear any pending intent when Bob FIRST learns the secret (or any non-RefundBtc
+        // intent like LockBtc), while preserving an explicit RefundBtc intent in BtcClaimed (P1-5).
+        dec.clear_pending_intent = file.pending_intent.as_ref().is_some_and(|i| {
+            file.revealed_secret_hex.is_none() || i.kind != BtcPendingIntentKind::RefundBtc
+        });
 
         // Check if Bob's NOID claim is already confirmed/finalized (HIGH-2: 18-block finality + dual-node agreement,
         // and safe even after tip >= deadline_height if confirmed_tx.height < deadline_height!).
@@ -867,6 +996,7 @@ fn decide_bob(
                 match check_noid_close_finalized(file, gates, noid, now_unix, &mut dec) {
                     Ok(h) => {
                         dec.next_phase = BtcPhase::Settled;
+                        dec.clear_pending_intent = file.pending_intent.is_some();
                         dec.action = BtcAction::Done {
                             reason: format!("NOID claim {} finalized at height {h}", tx.txid),
                         };
@@ -879,51 +1009,91 @@ fn decide_bob(
             }
         }
         if file.phase == BtcPhase::BtcClaimed && noid_inst.is_none() {
-            let close_h_est = file.noid_closed_at_height.unwrap_or(effective_noid_tip(noid));
-            if close_h_est < file.public.deadline_height {
-                match check_noid_close_finalized(file, gates, noid, now_unix, &mut dec) {
-                    Ok(h) => {
-                        dec.next_phase = BtcPhase::Settled;
-                        dec.action = BtcAction::Done {
-                            reason: format!(
-                                "NOID instance close at height {h} (< deadline {}) is final; swap settled",
-                                file.public.deadline_height
-                            ),
-                        };
+            if second_noid_inst.is_some() {
+                // P1-9: Primary hides the funded instance while second node shows it live -> do NOT wait!
+                dec.notes.push(
+                    "WARNING: primary Parano1d node hides the funded instance, but second node shows it live: proceeding with urgent ClaimNoid (P1-9)"
+                        .into(),
+                );
+            } else {
+                let close_h_est = file.noid_closed_at_height.unwrap_or(effective_noid_tip(noid));
+                if close_h_est < file.public.deadline_height {
+                    match check_noid_close_finalized(file, gates, noid, now_unix, &mut dec) {
+                        Ok(h) => {
+                            dec.next_phase = BtcPhase::Settled;
+                            dec.clear_pending_intent = file.pending_intent.is_some();
+                            dec.action = BtcAction::Done {
+                                reason: format!(
+                                    "NOID instance close at height {h} (< deadline {}) is final; swap settled",
+                                    file.public.deadline_height
+                                ),
+                            };
+                        }
+                        Err(reason) => {
+                            dec.next_phase = BtcPhase::BtcClaimed;
+                            dec.action = BtcAction::Wait { reason };
+                        }
                     }
-                    Err(reason) => {
-                        dec.next_phase = BtcPhase::BtcClaimed;
-                        dec.action = BtcAction::Wait { reason };
-                    }
+                    return dec;
                 }
-                return dec;
             }
         }
 
         dec.next_phase = BtcPhase::BtcClaimed;
-        let call_height = noid.tip.saturating_add(1);
+        // P1-2: Use conservative min_noid_tip for claim height so a lying primary claiming tip >= D
+        // cannot block Bob from claiming NOID while the second node shows the claim branch open!
+        let call_height = effective_noid_tip(noid).saturating_add(1);
         match params::classify_claim_height(call_height, file.public.deadline_height) {
             ClaimHeight::TooLate => {
                 dec.notes.push(format!(
                     "Parano1d claim branch closed: call_height {call_height} >= deadline {}",
                     file.public.deadline_height
                 ));
-                if btc.is_confirmed_refunded() && btc_dual_issues.is_empty() {
+                if btc.is_refund_final(gates.min_confirmations) && btc_dual_issues.is_empty() {
                     dec.next_phase = BtcPhase::Refunded;
+                    dec.clear_pending_intent = file.pending_intent.is_some();
                     dec.action = BtcAction::Done {
                         reason: "BTC refunded after NOID claim deadline closed".into(),
                     };
+                } else if btc.is_confirmed_refunded() {
+                    let confs = btc.conservative_refund_confirmations().unwrap_or(1);
+                    let mut blockers = btc_dual_issues.clone();
+                    if confs < gates.min_confirmations {
+                        blockers.push(format!(
+                            "BTC refund has {confs} confirmation(s), waiting for {} confirmations before finalizing",
+                            gates.min_confirmations
+                        ));
+                    }
+                    let reason = if blockers.is_empty() {
+                        "BTC refund confirmed; waiting for finality".into()
+                    } else {
+                        dec.notes.extend(blockers.clone());
+                        dec.blockers = blockers.clone();
+                        blockers.join("; ")
+                    };
+                    dec.action = BtcAction::Wait { reason };
                 } else if !btc.is_confirmed_claimed(&file.public.hashlock)
                     && !matches!(btc.primary.lock, BtcLockStatus::Refunded { .. })
                     && btc.conservative_tip_height() >= u64::from(file.public.locktime)
                 {
-                    // MEDIUM-2: If Alice's BTC claim never confirmed (e.g. mempool evicted) and T_b arrived,
+                    // MEDIUM-2 & P1-5 (`B-H2`): If Alice's BTC claim never confirmed (e.g. mempool evicted) and T_b arrived,
                     // allow Bob to broadcast RefundBtc instead of deadlocking forever in Wait!
                     let mut blockers = Vec::new();
                     blockers.extend(btc_dual_issues);
                     blockers.extend(btc_fresh_issues);
+                    if file
+                        .pending_intent
+                        .as_ref()
+                        .is_some_and(|i| i.kind == BtcPendingIntentKind::RefundBtc)
+                    {
+                        blockers.push(
+                            "refund_btc intent is already pending; wait for refund tx or clear intent"
+                                .into(),
+                        );
+                    }
                     if !blockers.is_empty() {
                         dec.notes.extend(blockers.clone());
+                        dec.blockers = blockers.clone();
                         dec.action = BtcAction::Wait {
                             reason: blockers.join("; "),
                         };
@@ -975,7 +1145,7 @@ fn decide_bob(
                     }
                     RotationGuard::ProveNow => {
                         let (fee, blockers) =
-                            noid_close_blockers(file, noid, now_unix, false, &mut dec.notes);
+                            noid_close_blockers(file, noid, now_unix, true, &mut dec.notes);
                         if !blockers.is_empty() {
                             dec.notes.extend(blockers.clone());
                             dec.action = BtcAction::Wait {
@@ -1032,17 +1202,35 @@ fn decide_bob(
             cur_phase = BtcPhase::NoidFunded;
             dec.next_phase = BtcPhase::NoidFunded;
             dec.notes.push("observed Alice's funded Parano1d HTLC".into());
-        } else if noid.tip > file.public.lock_by_height {
-            dec.next_phase = BtcPhase::Aborted;
-            dec.clear_pending_intent = file.pending_intent.is_some();
-            dec.action = BtcAction::Abort {
-                reason: format!(
-                    "Alice did not fund NOID before lock_by_height {} (tip {})",
-                    file.public.lock_by_height, noid.tip
-                ),
-            };
-            return dec;
         } else {
+            let min_tip = effective_noid_tip(noid);
+            let max_tip = max_noid_tip(noid);
+            let noid_dual = noid_dual_node_issues(file, noid, gates, now_unix);
+            // P1-2 (`B-H4`): Never transition to terminal Aborted on primary-only tip or with dual-node issues!
+            if min_tip > file.public.lock_by_height && noid_dual.is_empty() {
+                dec.next_phase = BtcPhase::Aborted;
+                dec.clear_pending_intent = file.pending_intent.is_some();
+                dec.action = BtcAction::Abort {
+                    reason: format!(
+                        "Alice did not fund NOID before lock_by_height {} (tip {min_tip})",
+                        file.public.lock_by_height
+                    ),
+                };
+                return dec;
+            }
+            if max_tip > file.public.lock_by_height {
+                let mut blockers = noid_dual;
+                blockers.push(format!(
+                    "Parano1d tip (max {max_tip}, min {min_tip}) exceeded lock_by_height {} without clean dual-node agreement; refusing terminal abort",
+                    file.public.lock_by_height
+                ));
+                dec.notes.extend(blockers.clone());
+                dec.blockers = blockers.clone();
+                dec.action = BtcAction::Wait {
+                    reason: blockers.join("; "),
+                };
+                return dec;
+            }
             dec.action = BtcAction::Wait {
                 reason: "waiting for Alice to fund the Parano1d HTLC".into(),
             };
@@ -1051,22 +1239,32 @@ fn decide_bob(
     }
 
     if cur_phase == BtcPhase::NoidFunded {
-        // If Bob's BTC lock is already seen on-chain (confirmed or unconfirmed with expected sats) and dual-node clean:
+        // P1-1 (`02:H1`): Promote Bob to BtcLocked when his BTC lock is seen (unconfirmed or confirmed)
+        // so he never double-locks, BUT DO NOT permanently pin observed_funding_txid/vout until
+        // confirmations >= 1 (so an RBF replacement T2 is tracked cleanly instead of pinning dead T1)!
         let seen_lock = match btc.primary.lock {
-            BtcLockStatus::Confirmed { txid, vout, sats, .. }
-            | BtcLockStatus::Unconfirmed { txid, vout, sats }
-                if sats == file.public.sats =>
-            {
-                Some((hex::encode(txid), vout))
+            BtcLockStatus::Confirmed {
+                txid,
+                vout,
+                sats,
+                confirmations,
+                ..
+            } if sats == file.public.sats && confirmations >= 1 => {
+                Some((Some((hex::encode(txid), vout)), true))
+            }
+            BtcLockStatus::Unconfirmed { sats, .. } if sats == file.public.sats => {
+                Some((None, false))
             }
             _ => None,
         };
-        if let Some((txid, vout)) = seen_lock {
+        if let Some((confirmed_outpoint, is_confirmed)) = seen_lock {
             if btc_dual_issues.is_empty() {
                 cur_phase = BtcPhase::BtcLocked;
                 dec.next_phase = BtcPhase::BtcLocked;
-                dec.observed_funding_txid = Some(txid);
-                dec.observed_funding_vout = Some(vout);
+                if let Some((txid, vout)) = confirmed_outpoint {
+                    dec.observed_funding_txid = Some(txid);
+                    dec.observed_funding_vout = Some(vout);
+                }
                 if file
                     .pending_intent
                     .as_ref()
@@ -1074,9 +1272,14 @@ fn decide_bob(
                 {
                     dec.clear_pending_intent = true;
                 }
-                dec.notes.push("observed Bob's BTC HTLC lock on-chain".into());
+                dec.notes.push(if is_confirmed {
+                    "observed Bob's confirmed BTC HTLC lock on-chain".into()
+                } else {
+                    "observed Bob's unconfirmed BTC HTLC lock in mempool (outpoint not pinned until confirmed)".into()
+                });
             } else {
                 dec.notes.extend(btc_dual_issues.clone());
+                dec.blockers = btc_dual_issues.clone();
                 dec.action = BtcAction::Wait {
                     reason: format!(
                         "refusing to promote to btc_locked while BTC dual-node check has issues: {}",
@@ -1090,16 +1293,20 @@ fn decide_bob(
 
     if cur_phase == BtcPhase::NoidFunded {
         // Check lock_by_height expiry if no lock_btc intent is pending.
+        // P1-2 (`B-H4`): Only transition to terminal Aborted when dual-node is clean AND min_tip > lock_by_height!
         let lock_pending = file
             .pending_intent
             .as_ref()
             .is_some_and(|i| i.kind == BtcPendingIntentKind::LockBtc);
-        if noid.tip > file.public.lock_by_height && !lock_pending {
+        let min_tip = effective_noid_tip(noid);
+        let eff_noid_max = max_noid_tip(noid);
+        let noid_dual = noid_dual_node_issues(file, noid, gates, now_unix);
+        if min_tip > file.public.lock_by_height && !lock_pending && noid_dual.is_empty() {
             dec.next_phase = BtcPhase::Aborted;
             dec.action = BtcAction::Abort {
                 reason: format!(
-                    "Parano1d tip {} passed lock_by_height {} before Bob locked BTC",
-                    noid.tip, file.public.lock_by_height
+                    "Parano1d tip {min_tip} passed lock_by_height {} before Bob locked BTC",
+                    file.public.lock_by_height
                 ),
             };
             return dec;
@@ -1124,10 +1331,10 @@ fn decide_bob(
                     .into(),
             );
         }
-        if noid.tip > file.public.lock_by_height {
+        if eff_noid_max > file.public.lock_by_height {
             blockers.push(format!(
-                "Parano1d tip {} exceeds lock_by_height {}",
-                noid.tip, file.public.lock_by_height
+                "Parano1d tip {eff_noid_max} exceeds lock_by_height {}",
+                file.public.lock_by_height
             ));
         }
         // CRITICAL-2: Enforce BTC locktime upper bound (btc_span <= t_b_offset_blocks) AND dynamic (I1)
@@ -1139,7 +1346,6 @@ fn decide_bob(
                 gates.t_b_offset_blocks
             ));
         }
-        let eff_noid_max = max_noid_tip(noid);
         if let Err(e) = gates.check_i1(file.public.deadline_height, eff_noid_max) {
             blockers.push(e.to_string());
         }
@@ -1154,7 +1360,7 @@ fn decide_bob(
             }
             Err(e) => blockers.push(e.to_string()),
         }
-        blockers.extend(noid_dual_node_issues(file, noid, gates, now_unix));
+        blockers.extend(noid_dual);
         blockers.extend(btc_dual_issues);
         blockers.extend(btc_fresh_issues);
         if let Err(e) = gates.check_i3_btc(btc.max_tip_height(), file.public.locktime) {
@@ -1163,6 +1369,7 @@ fn decide_bob(
 
         if !blockers.is_empty() {
             dec.notes.extend(blockers.clone());
+            dec.blockers = blockers.clone();
             dec.action = BtcAction::Wait {
                 reason: blockers.join("; "),
             };
@@ -1179,12 +1386,46 @@ fn decide_bob(
 
     // BtcLocked (Bob)
     if cur_phase == BtcPhase::BtcLocked {
-        if btc.is_confirmed_refunded() && btc_dual_issues.is_empty() {
+        // P1-1 (`02:H1`): Once a matching funding outpoint (including an RBF replacement T2) is
+        // confirmed and dual-node clean, adopt/pin it in the swap file!
+        if btc_dual_issues.is_empty() {
+            if let Some((txid, vout, _sats)) = confirmed_matching_btc_lock(file, btc) {
+                if dec.observed_funding_txid.as_deref() != Some(txid.as_str())
+                    || dec.observed_funding_vout != Some(vout)
+                {
+                    dec.observed_funding_txid = Some(txid);
+                    dec.observed_funding_vout = Some(vout);
+                    dec.notes.push("adopted confirmed BTC HTLC funding outpoint".into());
+                }
+            }
+        }
+
+        // 02:L1: Wait `gates.min_confirmations` before transitioning to terminal `BtcPhase::Refunded`!
+        if btc.is_refund_final(gates.min_confirmations) && btc_dual_issues.is_empty() {
             dec.next_phase = BtcPhase::Refunded;
             dec.clear_pending_intent = file.pending_intent.is_some();
             dec.action = BtcAction::Done {
-                reason: "BTC HTLC refund confirmed".into(),
+                reason: "BTC HTLC refund finalized".into(),
             };
+            return dec;
+        }
+        if btc.is_confirmed_refunded() {
+            let confs = btc.conservative_refund_confirmations().unwrap_or(1);
+            let mut blockers = btc_dual_issues.clone();
+            if confs < gates.min_confirmations {
+                blockers.push(format!(
+                    "BTC refund has {confs} confirmation(s), waiting for {} confirmations before finalizing",
+                    gates.min_confirmations
+                ));
+            }
+            let reason = if blockers.is_empty() {
+                "BTC refund confirmed; waiting for finality".into()
+            } else {
+                dec.notes.extend(blockers.clone());
+                dec.blockers = blockers.clone();
+                blockers.join("; ")
+            };
+            dec.action = BtcAction::Wait { reason };
             return dec;
         }
         if matches!(btc.primary.lock, BtcLockStatus::Refunded { confirmed: false, .. }) {
@@ -1276,9 +1517,18 @@ pub fn apply_decision(
     file.noid_funded_slot = decision.observed_noid_slot;
     file.noid_funded_creation_id = decision.observed_noid_creation_id;
     file.noid_funded_final = decision.observed_noid_final;
-    if decision.observed_noid_closed_height.is_some() {
-        file.noid_closed_at_height = decision.observed_noid_closed_height;
-    }
+    // C6 (`02:L2`): Unconditionally sync `noid_closed_at_height` so reorgs clear stale close heights!
+    file.noid_closed_at_height = decision.observed_noid_closed_height;
+
+    // P0-2: Always persist the latest engine verdict so UI/deposit QR never see stale Lock state!
+    file.last_verdict = Some(BtcLastVerdict {
+        action: decision.action.kind().to_string(),
+        reason: decision.action.reason().map(str::to_string),
+        blockers: decision.blockers.clone(),
+        noid_tip: decision.observed_noid_tip,
+        checked_at: now_unix,
+        btc_tip: decision.observed_btc_tip,
+    });
 
     let mut learned_new_secret = false;
     if let Some(secret) = decision.learned_secret {
@@ -1293,8 +1543,7 @@ pub fn apply_decision(
         .as_ref()
         .is_some_and(|i| file.check_intent_allowed(i.kind).is_err());
     if decision.clear_pending_intent
-        || decision.learned_secret.is_some()
-        || file.phase == BtcPhase::BtcClaimed
+        || learned_new_secret
         || file.phase.is_terminal()
         || intent_now_illegal
     {
@@ -1657,16 +1906,29 @@ mod tests {
         );
         assert!(matches!(d_evict_bob.action, BtcAction::RefundBtc { .. }), "{d_evict_bob:?}");
 
-        // MEDIUM-3: Missing epoch_anchor or fee_floor > max_fee blocks ClaimNoid / RefundNoid!
-        let mut no_anchor = noid_obs(300_030, true, true);
-        no_anchor.epoch_anchor = None;
-        let d_no_anc = decide(&bob, &no_anchor, &btc_claimed, NOW);
+        // MEDIUM-3 & P1-9: Missing epoch_anchor or fee_floor > max_fee on BOTH nodes blocks ClaimNoid,
+        // while primary-only lies with a healthy second node fall back and allow Bob's urgent ClaimNoid!
+        let mut no_anchor_both = noid_obs(300_030, true, true);
+        no_anchor_both.epoch_anchor = None;
+        no_anchor_both.second.as_mut().unwrap().epoch_anchor = None;
+        let d_no_anc = decide(&bob, &no_anchor_both, &btc_claimed, NOW);
         assert!(matches!(d_no_anc.action, BtcAction::Wait { ref reason } if reason.contains("epoch_anchor")));
 
-        let mut high_floor = noid_obs(300_030, true, true);
-        high_floor.fee_floor = Some(bob.public.max_fee_micronoid + 1);
-        let d_floor = decide(&bob, &high_floor, &btc_claimed, NOW);
+        let mut no_anchor_primary_only = noid_obs(300_030, true, true);
+        no_anchor_primary_only.epoch_anchor = None;
+        let d_no_anc_fb = decide(&bob, &no_anchor_primary_only, &btc_claimed, NOW);
+        assert!(matches!(d_no_anc_fb.action, BtcAction::ClaimNoid { .. }), "{d_no_anc_fb:?}");
+
+        let mut high_floor_both = noid_obs(300_030, true, true);
+        high_floor_both.fee_floor = Some(bob.public.max_fee_micronoid + 1);
+        high_floor_both.second.as_mut().unwrap().fee_floor = Some(bob.public.max_fee_micronoid + 1);
+        let d_floor = decide(&bob, &high_floor_both, &btc_claimed, NOW);
         assert!(matches!(d_floor.action, BtcAction::Wait { ref reason } if reason.contains("fee floor")));
+
+        let mut high_floor_primary_only = noid_obs(300_030, true, true);
+        high_floor_primary_only.fee_floor = Some(bob.public.max_fee_micronoid + 1);
+        let d_floor_fb = decide(&bob, &high_floor_primary_only, &btc_claimed, NOW);
+        assert!(matches!(d_floor_fb.action, BtcAction::ClaimNoid { .. }), "{d_floor_fb:?}");
     }
 
     #[test]
@@ -1725,5 +1987,386 @@ mod tests {
     #[test]
     fn signet_gates_constant_sanity() {
         assert!(BTC_SIGNET.validate().is_ok());
+    }
+
+    // ------------------------------------------------------------ v0.8.2 Security Regressions
+
+    #[test]
+    fn v082_p0_2_persists_last_verdict_even_on_wait_bob_unsafe() {
+        let p = BtcProfileName::BtcSignet;
+        let (_, mut bob, _) = make_pair(p, true);
+        bob.phase = BtcPhase::NoidFunded;
+        bob.noid_funded_at_height = Some(300_005);
+        bob.noid_funded_slot = Some(7);
+        bob.noid_funded_creation_id = Some(99);
+        bob.noid_funded_final = true;
+
+        // Span 4000 blocks exceeds signet max (18) -> engine returns Wait ("Bob unsafe")
+        // AND `apply_decision` MUST persist `last_verdict` with action="wait" & non-empty blockers!
+        let d_unsafe = decide(
+            &bob,
+            &noid_obs(300_025, true, true),
+            &btc_obs(p, 246_000, BtcLockStatus::Missing, true),
+            NOW,
+        );
+        assert_eq!(d_unsafe.action.kind(), "wait");
+        apply_decision(&mut bob, &d_unsafe, NOW).unwrap();
+        let v = bob.last_verdict.as_ref().expect("last_verdict must be persisted on Wait");
+        assert_eq!(v.action, "wait");
+        assert!(v.reason.as_deref().unwrap_or("").contains("t_b_offset_blocks"));
+        assert!(!v.blockers.is_empty());
+        assert_eq!(v.noid_tip, 300_025);
+        assert_eq!(v.btc_tip, Some(246_000));
+        assert_eq!(v.checked_at, NOW);
+
+        // Safe span (15 <= 18) -> action="lock_btc", empty blockers.
+        let d_safe = decide(
+            &bob,
+            &noid_obs(300_025, true, true),
+            &btc_obs(p, 249_985, BtcLockStatus::Missing, true),
+            NOW + 5,
+        );
+        assert_eq!(d_safe.action.kind(), "lock_btc");
+        apply_decision(&mut bob, &d_safe, NOW + 5).unwrap();
+        let v2 = bob.last_verdict.as_ref().unwrap();
+        assert_eq!(v2.action, "lock_btc");
+        assert!(v2.blockers.is_empty());
+        assert_eq!(v2.checked_at, NOW + 5);
+    }
+
+    #[test]
+    fn v082_p1_1_bob_does_not_pin_unconfirmed_t1_and_adopts_confirmed_rbf_t2() {
+        let p = BtcProfileName::BtcSignet;
+        let (mut alice, mut bob, secret) = make_pair(p, true);
+        for f in [&mut alice, &mut bob] {
+            f.phase = BtcPhase::NoidFunded;
+            f.noid_funded_at_height = Some(300_005);
+            f.noid_funded_final = true;
+            f.noid_funded_slot = Some(7);
+            f.noid_funded_creation_id = Some(99);
+        }
+        let n = noid_obs(300_030, true, true);
+        let t1 = BtcLockStatus::Unconfirmed {
+            txid: [0x11; 32],
+            vout: 0,
+            sats: 100_000,
+        };
+        let o1 = btc_obs(p, 249_980, t1, true);
+        let d_bob1 = decide(&bob, &n, &o1, NOW);
+        apply_decision(&mut bob, &d_bob1, NOW).unwrap();
+        // Bob moves to BtcLocked so he won't double-lock, but MUST NOT pin unconfirmed T1!
+        assert_eq!(bob.phase, BtcPhase::BtcLocked);
+        assert!(
+            bob.observed_funding_txid.is_none() && bob.observed_funding_vout.is_none(),
+            "unconfirmed T1 must not be pinned: {:?}",
+            bob.observed_funding_txid
+        );
+
+        // RBF replacement T2 confirms -> Bob adopts T2's confirmed outpoint cleanly!
+        let t2 = BtcLockStatus::Confirmed {
+            txid: [0x22; 32],
+            vout: 1,
+            sats: 100_000,
+            confirmations: 2,
+            block_height: 249_982,
+        };
+        let d_bob2 = decide(&bob, &n, &btc_obs(p, 249_983, t2, true), NOW);
+        apply_decision(&mut bob, &d_bob2, NOW).unwrap();
+        assert_eq!(bob.observed_funding_txid.as_deref(), Some("22".repeat(32).as_str()));
+        assert_eq!(bob.observed_funding_vout, Some(1));
+
+        // Legacy file with T1 already pinned ALSO adopts confirmed T2 once watcher discovers it!
+        let mut legacy = bob.clone();
+        legacy.observed_funding_txid = Some("11".repeat(32));
+        legacy.observed_funding_vout = Some(0);
+        let d_leg = decide(
+            &legacy,
+            &n,
+            &btc_obs(
+                p,
+                249_984,
+                BtcLockStatus::Confirmed {
+                    txid: [0x22; 32],
+                    vout: 0,
+                    sats: 100_000,
+                    confirmations: 3,
+                    block_height: 249_982,
+                },
+                true,
+            ),
+            NOW,
+        );
+        apply_decision(&mut legacy, &d_leg, NOW).unwrap();
+        assert_eq!(legacy.observed_funding_txid.as_deref(), Some("22".repeat(32).as_str()));
+
+        // Edited outpoint file loads & unblinds Bob (inject3.py regression)
+        let path = std::env::temp_dir().join(format!("v082-audit3-{}.json", std::process::id()));
+        legacy.observed_funding_txid = Some("11".repeat(32));
+        legacy.save(&path).unwrap();
+        let txt = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(&"11".repeat(32), &"22".repeat(32));
+        std::fs::write(&path, txt).unwrap();
+        let mut reloaded = BtcSwapFile::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let claimed = BtcLockStatus::Claimed {
+            txid: [0x33; 32],
+            confirmed: true,
+            revealed_secret: *secret.bytes(),
+            preimage_valid: true,
+        };
+        let d_cl = decide(&reloaded, &noid_obs(300_100, true, true), &btc_obs(p, 249_990, claimed, true), NOW);
+        apply_decision(&mut reloaded, &d_cl, NOW).unwrap();
+        assert_eq!(reloaded.revealed_secret_bytes(), Some(*secret.bytes()));
+        assert!(matches!(d_cl.action, BtcAction::ClaimNoid { .. }));
+    }
+
+    #[test]
+    fn v082_p1_2_single_lying_primary_noid_tip_never_aborts_btc_swap() {
+        let p = BtcProfileName::BtcSignet;
+        let (alice, mut bob, secret) = make_pair(p, true);
+        let lock_by = alice.public.lock_by_height;
+
+        // Primary lies tip = lock_by + 10, second honestly reports tip = lock_by - 20.
+        let mut lying_noid = noid_obs(lock_by - 20, false, true);
+        lying_noid.tip = lock_by + 10;
+        lying_noid.next_call_height = lock_by + 11;
+
+        let empty_btc = btc_obs(p, 249_985, BtcLockStatus::Missing, true);
+
+        // 1. Alice in Created: MUST NOT terminally abort (and MUST NOT fund)!
+        let d_a = decide(&alice, &lying_noid, &empty_btc, NOW);
+        assert_eq!(d_a.next_phase, BtcPhase::Created);
+        assert!(matches!(d_a.action, BtcAction::Wait { .. }), "{d_a:?}");
+
+        // 2. Bob in Created: MUST NOT terminally abort!
+        let d_b1 = decide(&bob, &lying_noid, &empty_btc, NOW);
+        assert_eq!(d_b1.next_phase, BtcPhase::Created);
+        assert!(matches!(d_b1.action, BtcAction::Wait { .. }), "{d_b1:?}");
+
+        // 3. Bob in NoidFunded: MUST NOT terminally abort (and MUST NOT lock)!
+        bob.phase = BtcPhase::NoidFunded;
+        bob.noid_funded_at_height = Some(300_005);
+        bob.noid_funded_slot = Some(7);
+        bob.noid_funded_creation_id = Some(99);
+        bob.noid_funded_final = true;
+        let mut lying_funded = noid_obs(lock_by - 20, true, true);
+        lying_funded.tip = lock_by + 10;
+        lying_funded.next_call_height = lock_by + 11;
+        let d_b2 = decide(&bob, &lying_funded, &empty_btc, NOW);
+        assert_eq!(d_b2.next_phase, BtcPhase::NoidFunded);
+        assert!(matches!(d_b2.action, BtcAction::Wait { .. }), "{d_b2:?}");
+
+        // 4. Bob post-secret (BtcClaimed): primary lies tip = D, second shows open -> MUST still offer ClaimNoid!
+        bob.phase = BtcPhase::BtcClaimed;
+        bob.revealed_secret_hex = Some(hex::encode(secret.bytes()));
+        let mut lying_d = noid_obs(300_030, true, true);
+        lying_d.tip = bob.public.deadline_height;
+        lying_d.next_call_height = bob.public.deadline_height + 1;
+        let claimed_btc = btc_obs(
+            p,
+            249_990,
+            BtcLockStatus::Claimed {
+                txid: [0x33; 32],
+                confirmed: true,
+                revealed_secret: *secret.bytes(),
+                preimage_valid: true,
+            },
+            true,
+        );
+        let d_claim = decide(&bob, &lying_d, &claimed_btc, NOW);
+        assert!(matches!(d_claim.action, BtcAction::ClaimNoid { .. }), "{d_claim:?}");
+    }
+
+    #[test]
+    fn v082_l1_one_conf_btc_refund_not_terminal_and_reorg_to_claim_extracts_secret() {
+        let p = BtcProfileName::BtcSignet; // min_confirmations = 3
+        let (_, mut bob, secret) = make_pair(p, true);
+        bob.phase = BtcPhase::BtcLocked;
+        bob.noid_funded_at_height = Some(300_005);
+        bob.noid_funded_final = true;
+        bob.noid_funded_slot = Some(7);
+        bob.noid_funded_creation_id = Some(99);
+        bob.observed_funding_txid = Some("11".repeat(32));
+        bob.observed_funding_vout = Some(0);
+        let n = noid_obs(300_100, true, true);
+
+        // 1 confirmation (< 3): MUST NOT become terminal `Refunded`!
+        let ref_1 = BtcLockStatus::Refunded {
+            txid: [0x44; 32],
+            confirmed: true,
+            confirmations: Some(1),
+        };
+        let d1 = decide(&bob, &n, &btc_obs(p, 250_001, ref_1, true), NOW);
+        apply_decision(&mut bob, &d1, NOW).unwrap();
+        assert_eq!(bob.phase, BtcPhase::BtcLocked);
+        assert!(matches!(d1.action, BtcAction::Wait { .. }), "{d1:?}");
+
+        // 1-block reorg replaces Bob's refund with Alice's claim -> Bob learns secret and gets ClaimNoid!
+        let claimed = BtcLockStatus::Claimed {
+            txid: [0x33; 32],
+            confirmed: true,
+            revealed_secret: *secret.bytes(),
+            preimage_valid: true,
+        };
+        let d_reorg = decide(&bob, &n, &btc_obs(p, 250_002, claimed, true), NOW);
+        assert_eq!(d_reorg.learned_secret, Some(*secret.bytes()));
+        assert!(matches!(d_reorg.action, BtcAction::ClaimNoid { .. }), "{d_reorg:?}");
+
+        // Once 3 confirmations reached -> terminal Refunded!
+        let ref_3 = BtcLockStatus::Refunded {
+            txid: [0x44; 32],
+            confirmed: true,
+            confirmations: Some(3),
+        };
+        let d3 = decide(&bob, &n, &btc_obs(p, 250_003, ref_3, true), NOW);
+        apply_decision(&mut bob, &d3, NOW).unwrap();
+        assert_eq!(bob.phase, BtcPhase::Refunded);
+        assert!(matches!(d3.action, BtcAction::Done { .. }));
+    }
+
+    #[test]
+    fn v082_c6_reorg_clears_noid_closed_at_height_and_restarts_finality_count() {
+        let p = BtcProfileName::BtcSignet;
+        let (_, mut bob, secret) = make_pair(p, true);
+        bob.phase = BtcPhase::BtcClaimed;
+        bob.noid_funded_at_height = Some(300_005);
+        bob.noid_funded_final = true;
+        bob.noid_funded_slot = Some(7);
+        bob.noid_funded_creation_id = Some(99);
+        bob.observed_funding_txid = Some("11".repeat(32));
+        bob.observed_funding_vout = Some(0);
+        bob.revealed_secret_hex = Some(hex::encode(secret.bytes()));
+        let claimed_btc = btc_obs(
+            p,
+            249_990,
+            BtcLockStatus::Claimed {
+                txid: [0x33; 32],
+                confirmed: true,
+                revealed_secret: *secret.bytes(),
+                preimage_valid: true,
+            },
+            true,
+        );
+
+        // First disappearance at 300_100: records noid_closed_at_height = Some(300_100), stays BtcClaimed.
+        let d1 = decide(&bob, &noid_obs(300_100, false, true), &claimed_btc, NOW);
+        apply_decision(&mut bob, &d1, NOW).unwrap();
+        assert_eq!(bob.phase, BtcPhase::BtcClaimed);
+        assert_eq!(bob.noid_closed_at_height, Some(300_100));
+
+        // Reorg restores instance at 300_101 -> MUST clear noid_closed_at_height to None!
+        let d2 = decide(&bob, &noid_obs(300_101, true, true), &claimed_btc, NOW);
+        apply_decision(&mut bob, &d2, NOW).unwrap();
+        assert_eq!(bob.phase, BtcPhase::BtcClaimed);
+        assert_eq!(bob.noid_closed_at_height, None);
+
+        // Still live at 300_118 -> still None.
+        let d3 = decide(&bob, &noid_obs(300_118, true, true), &claimed_btc, NOW);
+        apply_decision(&mut bob, &d3, NOW).unwrap();
+        assert_eq!(bob.noid_closed_at_height, None);
+
+        // Disappears again at 300_119 -> MUST NOT settle immediately (fresh 18-block count from 300_119)!
+        let d4 = decide(&bob, &noid_obs(300_119, false, true), &claimed_btc, NOW);
+        apply_decision(&mut bob, &d4, NOW).unwrap();
+        assert_eq!(bob.phase, BtcPhase::BtcClaimed);
+        assert_eq!(bob.noid_closed_at_height, Some(300_119));
+        assert!(matches!(d4.action, BtcAction::Wait { .. }), "{d4:?}");
+    }
+
+    #[test]
+    fn v082_p1_5_bob_in_btc_claimed_can_hold_refund_intent_and_refund_after_evicted_claim() {
+        let p = BtcProfileName::BtcSignet;
+        let (_, mut bob, secret) = make_pair(p, true);
+        bob.phase = BtcPhase::BtcClaimed;
+        bob.noid_funded_at_height = Some(300_005);
+        bob.noid_funded_final = true;
+        bob.noid_funded_slot = Some(7);
+        bob.noid_funded_creation_id = Some(99);
+        bob.observed_funding_txid = Some("11".repeat(32));
+        bob.observed_funding_vout = Some(0);
+        bob.revealed_secret_hex = Some(hex::encode(secret.bytes()));
+
+        let unspent_btc = btc_obs(
+            p,
+            250_000,
+            BtcLockStatus::Confirmed {
+                txid: [0x11; 32],
+                vout: 0,
+                sats: 100_000,
+                confirmations: 10,
+                block_height: 249_991,
+            },
+            true,
+        );
+        let past_d = noid_obs(bob.public.deadline_height + 2, true, true);
+        let d_ref = decide(&bob, &past_d, &unspent_btc, NOW);
+        assert!(matches!(d_ref.action, BtcAction::RefundBtc { .. }), "{d_ref:?}");
+
+        // Setting RefundBtc pending intent in BtcClaimed is valid and preserved across ticks until refund finalizes!
+        bob.pending_intent = Some(BtcPendingIntent {
+            kind: BtcPendingIntentKind::RefundBtc,
+            created_at: NOW,
+            note: None,
+        });
+        assert!(bob.validate().is_ok());
+        let d_wait = decide(&bob, &past_d, &unspent_btc, NOW);
+        assert!(matches!(d_wait.action, BtcAction::Wait { ref reason } if reason.contains("refund_btc intent is already pending")));
+        apply_decision(&mut bob, &d_wait, NOW).unwrap();
+        assert_eq!(bob.pending_intent.as_ref().map(|i| i.kind), Some(BtcPendingIntentKind::RefundBtc));
+    }
+
+    #[test]
+    fn v082_phase2_p1_9_bob_claims_noid_when_primary_hides_instance_or_lies_freshness_fee_anchor() {
+        let p = BtcProfileName::BtcSignet;
+        let (mut alice, mut bob, secret) = make_pair(p, true);
+        bob.phase = BtcPhase::BtcClaimed;
+        bob.noid_funded_at_height = Some(300_005);
+        bob.noid_funded_final = true;
+        bob.noid_funded_slot = Some(7);
+        bob.noid_funded_creation_id = Some(99);
+        bob.revealed_secret_hex = Some(hex::encode(secret.bytes()));
+
+        let btc_claimed = btc_obs(
+            p,
+            249_990,
+            BtcLockStatus::Claimed {
+                txid: [0x22; 32],
+                confirmed: true,
+                revealed_secret: *secret.bytes(),
+                preimage_valid: true,
+            },
+            true,
+        );
+
+        // 1. Primary hides NOID instance (`instances: []`), omits `epoch_anchor`, omits/stales `tip_time`,
+        //    and lies `fee_floor`/`fee_estimate_1_1 > max_fee`, while `noid.second` is healthy (OnTarget!).
+        //    Bob MUST still get `ClaimNoid` (NEVER Wait)!
+        let mut hostile_primary = noid_obs(300_030, true, true);
+        hostile_primary.instances.clear();
+        hostile_primary.instance = None;
+        hostile_primary.tip_time = None;
+        hostile_primary.epoch_anchor = None;
+        hostile_primary.fee_floor = Some(bob.public.max_fee_micronoid + 500);
+        hostile_primary.fee_estimate_1_1 = Some(bob.public.max_fee_micronoid + 500);
+        let d_bob = decide(&bob, &hostile_primary, &btc_claimed, NOW);
+        assert!(matches!(d_bob.action, BtcAction::ClaimNoid { .. }), "Bob must ClaimNoid via second node: {d_bob:?}");
+        assert!(d_bob.notes.iter().any(|n| n.contains("hides the funded instance")), "{:?}", d_bob.notes);
+
+        // 2. Primary stale `tip_time` in `OnTarget` (even single-node!) must NOT block Bob's urgent ClaimNoid.
+        let mut stale_primary = noid_obs(300_030, true, false);
+        stale_primary.tip_time = Some(NOW - 600);
+        let d_bob_stale = decide(&bob, &stale_primary, &btc_claimed, NOW);
+        assert!(matches!(d_bob_stale.action, BtcAction::ClaimNoid { .. }), "{d_bob_stale:?}");
+
+        // 3. Alice `RefundNoid` under those exact same primary faults MUST STAY STRICTLY FAIL-CLOSED!
+        alice.phase = BtcPhase::NoidFunded;
+        alice.noid_funded_at_height = Some(300_005);
+        alice.noid_funded_final = true;
+        let mut alice_bad = noid_obs(alice.public.deadline_height, true, true);
+        alice_bad.epoch_anchor = None;
+        alice_bad.fee_floor = Some(alice.public.max_fee_micronoid + 1);
+        let d_alice = decide(&alice, &alice_bad, &btc_obs(p, 250_005, BtcLockStatus::Missing, true), NOW);
+        assert!(matches!(d_alice.action, BtcAction::Wait { .. }), "Alice must remain fail-closed: {d_alice:?}");
     }
 }

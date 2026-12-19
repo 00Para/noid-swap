@@ -34,6 +34,11 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BTC_SATS: u64 = 2_100_000_000_000_000;
 /// Maximum number of blocks scanned on Bitcoin Core RPC to locate a confirmed spend when `gettxout` returns null.
 const MAX_CORE_SPEND_SCAN_BLOCKS: u64 = 1_000;
+/// Maximum number of recent confirmed blocks scanned newest-first when an unpinned/RBF'd
+/// Bitcoin HTLC outpoint is absent from `scantxoutset` (e.g., already spent by Alice's claim).
+const MAX_CORE_UNPINNED_SCAN_BLOCKS: u64 = 12;
+/// Maximum number of mempool txids inspected during unpinned Core RPC fallback discovery.
+const MAX_CORE_UNPINNED_MEMPOOL_TXS: usize = 256;
 
 // ---------------------------------------------------------------- observation types
 
@@ -68,6 +73,8 @@ pub enum BtcLockStatus {
         #[serde(with = "hexbytes")]
         txid: [u8; 32],
         confirmed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmations: Option<u64>,
     },
 }
 
@@ -256,8 +263,8 @@ impl BtcObservation {
                 }
             }
             (
-                BtcLockStatus::Refunded { txid: t1, confirmed: c1 },
-                BtcLockStatus::Refunded { txid: t2, confirmed: c2 },
+                BtcLockStatus::Refunded { txid: t1, confirmed: c1, .. },
+                BtcLockStatus::Refunded { txid: t2, confirmed: c2, .. },
             ) => {
                 if t1 != t2 || c1 != c2 {
                     issues.push("BTC nodes disagree on refund txid or confirmation state".into());
@@ -394,6 +401,37 @@ impl BtcObservation {
             Some(sec) => check(sec),
             None => true,
         }
+    }
+
+    /// Conservative minimum confirmation count for a confirmed refund across nodes (`02:L1`).
+    /// Legacy fixtures with `confirmed: true, confirmations: None` are treated as 1 confirmation.
+    pub fn conservative_refund_confirmations(&self) -> Option<u64> {
+        let (t1, c1) = match self.primary.lock {
+            BtcLockStatus::Refunded {
+                txid,
+                confirmed: true,
+                confirmations,
+            } => (txid, confirmations.unwrap_or(1)),
+            _ => return None,
+        };
+        match &self.second {
+            None => Some(c1),
+            Some(sec) => match sec.lock {
+                BtcLockStatus::Refunded {
+                    txid: t2,
+                    confirmed: true,
+                    confirmations: c2,
+                } if t1 == t2 => Some(c1.min(c2.unwrap_or(1))),
+                _ => None,
+            },
+        }
+    }
+
+    /// True only once the refund has at least `min_confirmations` on all configured nodes (`02:L1`).
+    pub fn is_refund_final(&self, min_confirmations: u64) -> bool {
+        let need = min_confirmations.max(1);
+        self.conservative_refund_confirmations()
+            .is_some_and(|c| c >= need)
     }
 }
 
@@ -926,146 +964,324 @@ fn poll_lock_core_rpc<R: JsonRpc + ?Sized>(
     }
 
     // 2. If funding txid:vout is known, look up via getrawtransaction + gettxout.
+    //    P1-1 (`02:H1`): If the pinned outpoint is missing/conflicted (e.g. replaced by RBF T2),
+    //    do NOT return Missing immediately — fall through to P2WSH address discovery!
     if let (Some(txid_str), Some(vout)) = (&query.funding_txid, query.funding_vout) {
         let txid = parse_txid32(txid_str)?;
         let ftxid_hex = hex::encode(txid);
-        let tx = match rpc.call("getrawtransaction", json!([ftxid_hex, true])) {
-            Ok(v) => v,
-            Err(RpcError::Remote { code: -5, .. }) => return Ok(BtcLockStatus::Missing),
+        let pinned_tx = match rpc.call("getrawtransaction", json!([ftxid_hex, true])) {
+            Ok(v) => Some(v),
+            Err(RpcError::Remote { code: -5, .. }) => None,
             Err(e) => return Err(e),
         };
-        let vouts = tx
-            .get("vout")
-            .and_then(Value::as_array)
-            .ok_or_else(|| RpcError::Decode("getrawtransaction: missing vout array".into()))?;
-        let Some(out) = vouts.get(vout as usize) else {
-            return Ok(BtcLockStatus::Missing);
-        };
-        let spk = out
-            .get("scriptPubKey")
-            .and_then(|s| s.get("hex"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if spk != want_spk {
-            return Ok(BtcLockStatus::Missing);
-        }
-        let val_node = out
-            .get("value")
-            .ok_or_else(|| RpcError::Decode("getrawtransaction: missing output value".into()))?;
-        let sats = btc_decimal_to_sats(&val_node.to_string())?;
+        if let Some(tx) = pinned_tx {
+            let vouts = tx
+                .get("vout")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::Decode("getrawtransaction: missing vout array".into()))?;
+            if let Some(out) = vouts.get(vout as usize) {
+                let spk = out
+                    .get("scriptPubKey")
+                    .and_then(|s| s.get("hex"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let confs_i64 = tx.get("confirmations").and_then(Value::as_i64).unwrap_or(0);
+                // CRITICAL-1: negative confirmations means conflicted/replaced; fall through to discovery.
+                if spk == want_spk && confs_i64 >= 0 {
+                    let val_node = out
+                        .get("value")
+                        .ok_or_else(|| {
+                            RpcError::Decode("getrawtransaction: missing output value".into())
+                        })?;
+                    let sats = btc_decimal_to_sats(&val_node.to_string())?;
+                    let confs = confs_i64 as u64;
+                    let funding_block_height = if confs > 0 {
+                        if let Some(bh) = tx.get("blockhash").and_then(Value::as_str) {
+                            rpc.call("getblockheader", json!([bh, true]))
+                                .ok()
+                                .and_then(|h| h.get("height").and_then(Value::as_u64))
+                                .or_else(|| Some(tip_height.saturating_sub(confs.saturating_sub(1))))
+                        } else {
+                            Some(tip_height.saturating_sub(confs.saturating_sub(1)))
+                        }
+                    } else {
+                        None
+                    };
 
-        // CRITICAL-1: Read confirmations as signed i64; negative means conflicted/invalidated!
-        let confs_i64 = tx.get("confirmations").and_then(Value::as_i64).unwrap_or(0);
-        if confs_i64 < 0 {
-            return Ok(BtcLockStatus::Missing);
-        }
-        let confs = confs_i64 as u64;
-        let funding_block_height = if confs > 0 {
-            if let Some(bh) = tx.get("blockhash").and_then(Value::as_str) {
-                rpc.call("getblockheader", json!([bh, true]))
-                    .ok()
-                    .and_then(|h| h.get("height").and_then(Value::as_u64))
-                    .or_else(|| Some(tip_height.saturating_sub(confs.saturating_sub(1))))
-            } else {
-                Some(tip_height.saturating_sub(confs.saturating_sub(1)))
-            }
-        } else {
-            None
-        };
+                    // Check whether UTXO is still unspent via gettxout.
+                    if let Ok(txout_val) = rpc.call("gettxout", json!([ftxid_hex, vout, true])) {
+                        if txout_val.is_null() {
+                            // CRITICAL-1: Output is SPENT (mempool or confirmed). Locate and classify the spend,
+                            // or FAIL CLOSED — NEVER fall through to Confirmed/Unconfirmed!
+                            if let Some(spent) = find_core_spend(
+                                rpc,
+                                &ftxid_hex,
+                                vout,
+                                funding_block_height,
+                                tip_height,
+                                query,
+                            ) {
+                                return Ok(spent);
+                            }
+                            return Err(RpcError::Decode(format!(
+                                "HTLC outpoint {ftxid_hex}:{vout} is spent (gettxout=null) but spending tx could not be located or classified"
+                            )));
+                        }
+                    }
 
-        // Check whether UTXO is still unspent via gettxout.
-        if let Ok(txout_val) = rpc.call("gettxout", json!([ftxid_hex, vout, true])) {
-            if txout_val.is_null() {
-                // CRITICAL-1: Output is SPENT (mempool or confirmed). Locate and classify the spend,
-                // or FAIL CLOSED — NEVER fall through to Confirmed/Unconfirmed!
-                if let Some(spent) =
-                    find_core_spend(rpc, &ftxid_hex, vout, funding_block_height, tip_height, query)
-                {
-                    return Ok(spent);
+                    if confs == 0 {
+                        return Ok(BtcLockStatus::Unconfirmed { txid, vout, sats });
+                    }
+                    let block_height = funding_block_height
+                        .unwrap_or_else(|| tip_height.saturating_sub(confs.saturating_sub(1)));
+                    return Ok(BtcLockStatus::Confirmed {
+                        txid,
+                        vout,
+                        sats,
+                        confirmations: confs,
+                        block_height,
+                    });
                 }
-                return Err(RpcError::Decode(format!(
-                    "HTLC outpoint {ftxid_hex}:{vout} is spent (gettxout=null) but spending tx could not be located or classified"
-                )));
             }
         }
-
-        if confs == 0 {
-            return Ok(BtcLockStatus::Unconfirmed { txid, vout, sats });
+        // Pinned outpoint was missing/conflicted (e.g. replaced via RBF): if --spend-txid was given,
+        // re-check it without the stale pinned outpoint filter (witness still strictly verified against redeem_script & hashlock).
+        if let Some(spend_id) = &query.spend_txid {
+            let spend_txid_hex = hex::encode(parse_txid32(spend_id)?);
+            if let Ok(stx) = rpc.call("getrawtransaction", json!([spend_txid_hex, true])) {
+                let mut unpinned_q = query.clone();
+                unpinned_q.funding_txid = None;
+                unpinned_q.funding_vout = None;
+                if let Some(status) = inspect_core_spend_tx(&stx, &unpinned_q, None) {
+                    return Ok(status);
+                }
+            }
         }
-        let block_height =
-            funding_block_height.unwrap_or_else(|| tip_height.saturating_sub(confs.saturating_sub(1)));
-        return Ok(BtcLockStatus::Confirmed {
-            txid,
-            vout,
-            sats,
-            confirmations: confs,
-            block_height,
-        });
     }
 
-    // 3. No funding_txid known yet: discover via scantxoutset (HIGH-5: strict amount filter + highest confs!).
+    // 3. No funding_txid known yet (or pinned outpoint was replaced/conflicted):
+    //    discover via scantxoutset (HIGH-5: strict amount filter + highest confs!).
     let desc = format!("addr({})", query.p2wsh_address);
-    let scan = match rpc.call("scantxoutset", json!(["start", [desc]])) {
-        Ok(v) => v,
-        Err(RpcError::Remote { .. } | RpcError::Fixture(_)) => return Ok(BtcLockStatus::Missing),
+    let scan_opt = match rpc.call("scantxoutset", json!(["start", [desc]])) {
+        Ok(v) => Some(v),
+        Err(RpcError::Remote { .. } | RpcError::Fixture(_)) => None,
         Err(e) => return Err(e),
     };
-    let Some(unspents) = scan.get("unspents").and_then(Value::as_array) else {
-        return Ok(BtcLockStatus::Missing);
-    };
     let mut best: Option<BtcLockStatus> = None;
-    for u in unspents {
-        let spk = u
-            .get("scriptPubKey")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if spk != want_spk {
-            continue;
-        }
-        let Some(txid_s) = u.get("txid").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(vout_u64) = u.get("vout").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Ok(vout) = u32::try_from(vout_u64) else {
-            continue;
-        };
-        let Some(amount_node) = u.get("amount") else {
-            continue;
-        };
-        let Ok(sats) = btc_decimal_to_sats(&amount_node.to_string()) else {
-            continue;
-        };
-        // HIGH-5: ignore dust or wrong-amount UTXOs so decoys never shadow the real HTLC lock.
-        if sats != query.expected_sats {
-            continue;
-        }
-        let txid = parse_txid32(txid_s)?;
-        let height = u.get("height").and_then(Value::as_u64).unwrap_or(0);
-        let cand = if height == 0 {
-            BtcLockStatus::Unconfirmed { txid, vout, sats }
-        } else {
-            let confirmations = tip_height.saturating_sub(height).saturating_add(1);
-            BtcLockStatus::Confirmed {
-                txid,
-                vout,
-                sats,
-                confirmations,
-                block_height: height,
+    if let Some(unspents) = scan_opt
+        .as_ref()
+        .and_then(|s| s.get("unspents"))
+        .and_then(Value::as_array)
+    {
+        for u in unspents {
+            let spk = u
+                .get("scriptPubKey")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if spk != want_spk {
+                continue;
             }
-        };
+            let Some(txid_s) = u.get("txid").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(vout_u64) = u.get("vout").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Ok(vout) = u32::try_from(vout_u64) else {
+                continue;
+            };
+            let Some(amount_node) = u.get("amount") else {
+                continue;
+            };
+            let Ok(sats) = btc_decimal_to_sats(&amount_node.to_string()) else {
+                continue;
+            };
+            // HIGH-5: ignore dust or wrong-amount UTXOs so decoys never shadow the real HTLC lock.
+            if sats != query.expected_sats {
+                continue;
+            }
+            let txid = parse_txid32(txid_s)?;
+            let height = u.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let cand = if height == 0 {
+                BtcLockStatus::Unconfirmed { txid, vout, sats }
+            } else {
+                let confirmations = tip_height.saturating_sub(height).saturating_add(1);
+                BtcLockStatus::Confirmed {
+                    txid,
+                    vout,
+                    sats,
+                    confirmations,
+                    block_height: height,
+                }
+            };
+            let better = match &best {
+                None => true,
+                Some(cur) => {
+                    lock_candidate_rank(&cand, &query.hashlock)
+                        > lock_candidate_rank(cur, &query.hashlock)
+                }
+            };
+            if better {
+                best = Some(cand);
+            }
+        }
+    }
+    if let Some(BtcLockStatus::Confirmed { txid, vout, .. }) = best {
+        // Even if `scantxoutset` sees the confirmed UTXO, check O(1) mempool spend via `gettxspendingprevout`
+        // so an unconfirmed Alice claim spending T2 is detected immediately.
+        let txid_hex = hex::encode(txid);
+        let mut unpinned_q = query.clone();
+        unpinned_q.funding_txid = Some(txid_hex.clone());
+        unpinned_q.funding_vout = Some(vout);
+        if let Ok(val) = rpc.call(
+            "gettxspendingprevout",
+            json!([[{"txid": txid_hex, "vout": vout}]]),
+        ) {
+            if let Some(arr) = val.as_array() {
+                for entry in arr {
+                    if let Some(stxid_s) = entry.get("spendingtxid").and_then(Value::as_str) {
+                        if let Ok(stxid) = parse_txid32(stxid_s) {
+                            let stxid_hex = hex::encode(stxid);
+                            if let Ok(tx) = rpc.call("getrawtransaction", json!([stxid_hex, true])) {
+                                if tx_spends_outpoint(&tx, &txid_hex, vout) {
+                                    if let Some(st) = inspect_core_spend_tx(&tx, &unpinned_q, None) {
+                                        return Ok(st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(best.unwrap());
+    }
+    if let Some(status) = best {
+        return Ok(status);
+    }
+
+    // 4. P1-1 (`02:H1`): `scantxoutset` only sees UNSPENT confirmed outputs. If an unpinned or RBF'd
+    //    lock T2 is unconfirmed in the mempool, or was ALREADY SPENT by Alice's claim/Bob's refund
+    //    (in mempool or a recent confirmed block) before this tick, recover it via bounded mempool
+    //    + newest-first recent-block witness scan matching `query.redeem_script` & `query.hashlock`.
+    if let Some(found) = find_core_unpinned_spend(rpc, tip_height, want_spk, query) {
+        return Ok(found);
+    }
+    Ok(BtcLockStatus::Missing)
+}
+
+/// P1-1 (`02:H1`): Bounded fallback scan for Bitcoin Core RPC when `scantxoutset` finds no unspent
+/// matching UTXO (unpinned/RBF'd lock spent in mempool or recent confirmed blocks, or unconfirmed lock
+/// sitting in mempool). Strictly verifies every spend witness against `query.redeem_script` & `query.hashlock`.
+fn find_core_unpinned_spend<R: JsonRpc + ?Sized>(
+    rpc: &R,
+    tip_height: u64,
+    want_spk: &str,
+    query: &BtcWatchQuery,
+) -> Option<BtcLockStatus> {
+    let mut unpinned_q = query.clone();
+    unpinned_q.funding_txid = None;
+    unpinned_q.funding_vout = None;
+
+    let mut best: Option<BtcLockStatus> = None;
+    let mut consider = |cand: BtcLockStatus| -> bool {
+        let is_verified_claim = matches!(
+            cand,
+            BtcLockStatus::Claimed {
+                preimage_valid: true,
+                ref revealed_secret,
+                ..
+            } if sha256(revealed_secret) == query.hashlock
+        );
         let better = match &best {
             None => true,
-            Some(cur) => lock_candidate_rank(&cand, &query.hashlock) > lock_candidate_rank(cur, &query.hashlock),
+            Some(cur) => {
+                lock_candidate_rank(&cand, &query.hashlock)
+                    > lock_candidate_rank(cur, &query.hashlock)
+            }
         };
         if better {
             best = Some(cand);
         }
+        is_verified_claim
+    };
+
+    // 4a. Bounded mempool scan for claim/refund spends (or unconfirmed RBF T2 funding tx).
+    if let Ok(mp) = rpc.call("getrawmempool", json!([false])) {
+        if let Some(txids) = mp.as_array() {
+            for id_val in txids.iter().take(MAX_CORE_UNPINNED_MEMPOOL_TXS) {
+                let Some(id_str) = id_val.as_str() else { continue };
+                let Ok(tx) = rpc.call("getrawtransaction", json!([id_str, true])) else {
+                    continue;
+                };
+                if let Some(st) = inspect_core_spend_tx(&tx, &unpinned_q, None) {
+                    if consider(st) {
+                        return best;
+                    }
+                }
+                if let Some(vouts) = tx.get("vout").and_then(Value::as_array) {
+                    if let Ok(txid) = parse_txid32(id_str) {
+                        for (idx, out) in vouts.iter().enumerate() {
+                            let spk = out
+                                .get("scriptPubKey")
+                                .and_then(|s| s.get("hex"))
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if spk != want_spk {
+                                continue;
+                            }
+                            let Some(val_node) = out.get("value") else { continue };
+                            let Ok(sats) = btc_decimal_to_sats(&val_node.to_string()) else {
+                                continue;
+                            };
+                            if sats == query.expected_sats {
+                                if let Ok(vout) = u32::try_from(idx) {
+                                    consider(BtcLockStatus::Unconfirmed { txid, vout, sats });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    Ok(best.unwrap_or(BtcLockStatus::Missing))
+
+    // 4b. Bounded newest-first recent confirmed block scan for confirmed claim/refund spends.
+    if tip_height > 0 {
+        let start_h = tip_height.saturating_sub(MAX_CORE_UNPINNED_SCAN_BLOCKS.saturating_sub(1));
+        for h in (start_h..=tip_height).rev() {
+            let bh_val = match rpc.call("getblockhash", json!([h])) {
+                Ok(v) => v,
+                Err(_) if h == tip_height => break,
+                Err(_) => continue,
+            };
+            let Some(bh) = bh_val.as_str().and_then(norm_hash64) else {
+                continue;
+            };
+            let Ok(blk) = rpc.call("getblock", json!([bh, 2])) else {
+                if h == tip_height {
+                    break;
+                }
+                continue;
+            };
+            let Some(txs) = blk.get("tx").and_then(Value::as_array) else {
+                continue;
+            };
+            let block_confs = tip_height.saturating_sub(h).saturating_add(1);
+            for btx in txs {
+                if let Some(st) = inspect_core_spend_tx(btx, &unpinned_q, Some(block_confs)) {
+                    if consider(st) {
+                        return best;
+                    }
+                }
+            }
+        }
+    }
+
+    best
 }
 
 /// Priority ranking for HTLC lock discovery candidates (higher wins):
@@ -1154,7 +1370,8 @@ fn find_core_spend<R: JsonRpc + ?Sized>(
             };
             for btx in txs {
                 if tx_spends_outpoint(btx, funding_txid, funding_vout) {
-                    if let Some(status) = inspect_core_spend_tx(btx, query, Some(true)) {
+                    let block_confs = tip_height.saturating_sub(h).saturating_add(1);
+                    if let Some(status) = inspect_core_spend_tx(btx, query, Some(block_confs)) {
                         return Some(status);
                     }
                 }
@@ -1181,20 +1398,21 @@ fn tx_spends_outpoint(tx: &Value, funding_txid: &str, funding_vout: u32) -> bool
 fn inspect_core_spend_tx(
     tx: &Value,
     query: &BtcWatchQuery,
-    confirmed_override: Option<bool>,
+    confirmations_override: Option<u64>,
 ) -> Option<BtcLockStatus> {
     let txid = tx
         .get("txid")
         .and_then(Value::as_str)
         .and_then(|s| parse_txid32(s).ok())?;
-    let confirmed = match confirmed_override {
-        Some(c) => c,
+    let (confirmed, confirmations) = match confirmations_override {
+        Some(c) => (c > 0, Some(c)),
         None => {
             let confs_i64 = tx.get("confirmations").and_then(Value::as_i64).unwrap_or(0);
             if confs_i64 < 0 {
                 return None;
             }
-            confs_i64 > 0
+            let c = confs_i64 as u64;
+            (c > 0, (c > 0).then_some(c))
         }
     };
     let vins = tx.get("vin").and_then(Value::as_array)?;
@@ -1228,7 +1446,11 @@ fn inspect_core_spend_tx(
                 });
             }
             WitnessSpendKind::Refund => {
-                return Some(BtcLockStatus::Refunded { txid, confirmed });
+                return Some(BtcLockStatus::Refunded {
+                    txid,
+                    confirmed,
+                    confirmations,
+                });
             }
             WitnessSpendKind::Other => {}
         }
@@ -1841,9 +2063,27 @@ fn inspect_esplora_funding_outpoint(
                     });
                 }
                 WitnessSpendKind::Refund => {
+                    let spend_bh = stx
+                        .get("status")
+                        .and_then(|s| s.get("block_height"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            sp.get("status")
+                                .and_then(|s| s.get("block_height"))
+                                .and_then(Value::as_u64)
+                        })
+                        .unwrap_or(0);
+                    let refund_confs = if stx_confirmed && spend_bh > 0 {
+                        Some(tip_height.saturating_sub(spend_bh).saturating_add(1))
+                    } else if stx_confirmed {
+                        Some(1)
+                    } else {
+                        None
+                    };
                     return Ok(BtcLockStatus::Refunded {
                         txid: spend_txid,
                         confirmed: stx_confirmed,
+                        confirmations: refund_confs,
                     });
                 }
                 WitnessSpendKind::Other => {
@@ -1880,31 +2120,35 @@ fn poll_lock_esplora(
     tip_height: u64,
 ) -> Result<BtcLockStatus, RpcError> {
     // Known funding outpoint: parse txid BEFORE URL construction, then verify raw hex & outspend.
+    // P1-1 (`02:H1`): If the pinned outpoint returns 404 / Missing (e.g. replaced by RBF T2),
+    // fall through to /address/{addr}/txs discovery instead of returning Missing!
     if let (Some(txid_str), Some(vout)) = (&query.funding_txid, query.funding_vout) {
         let ftxid = parse_txid32(txid_str)?;
         let ftxid_hex = hex::encode(ftxid);
-        let Some(tx) = client.get_json(&format!("/tx/{ftxid_hex}"))? else {
-            return Ok(BtcLockStatus::Missing);
-        };
-        let st = tx.get("status");
-        let conf = st
-            .and_then(|s| s.get("confirmed"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let bh = st
-            .and_then(|s| s.get("block_height"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        return inspect_esplora_funding_outpoint(
-            client,
-            ftxid,
-            vout,
-            conf,
-            bh,
-            want_spk_bytes,
-            tip_height,
-            query,
-        );
+        if let Some(tx) = client.get_json(&format!("/tx/{ftxid_hex}"))? {
+            let st = tx.get("status");
+            let conf = st
+                .and_then(|s| s.get("confirmed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let bh = st
+                .and_then(|s| s.get("block_height"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let status = inspect_esplora_funding_outpoint(
+                client,
+                ftxid,
+                vout,
+                conf,
+                bh,
+                want_spk_bytes,
+                tip_height,
+                query,
+            )?;
+            if status != BtcLockStatus::Missing {
+                return Ok(status);
+            }
+        }
     }
 
     // Discovery via /address/{addr}/txs (HIGH-5: strict amount filter + evaluate ALL matching candidates!).
@@ -2498,5 +2742,260 @@ mod tests {
         let mut bad = raw.clone();
         bad.push(0x00);
         assert!(parse_raw_btc_tx(&bad).is_err());
+    }
+
+    // ------------------------------------------------------------ v0.8.2 P1-1 (`02:H1`) RBF fallback tests
+
+    struct RbfCoreRpc {
+        live_txid: String,
+        spk: String,
+        conf: i64,
+    }
+
+    impl crate::watch::JsonRpc for RbfCoreRpc {
+        fn call(&self, m: &str, p: Value) -> Result<Value, RpcError> {
+            Ok(match m {
+                "getblockhash" => json!("aa".repeat(32)),
+                "getblockchaininfo" => json!({"blocks": 249_990u64, "bestblockhash": "bb".repeat(32)}),
+                "getblockheader" => json!({"time": 1_700_000_000u64, "height": 249_989u64}),
+                "estimatesmartfee" => json!({"feerate": 0.00005}),
+                "getrawtransaction" => {
+                    if p[0].as_str() != Some(self.live_txid.as_str()) {
+                        return Err(RpcError::Remote {
+                            code: -5,
+                            message: "No such mempool or blockchain transaction".into(),
+                        });
+                    }
+                    json!({
+                        "vout": [{"value": 0.001, "scriptPubKey": {"hex": self.spk}}],
+                        "confirmations": self.conf
+                    })
+                }
+                "gettxout" => json!({"value": 0.001}),
+                "scantxoutset" => json!({
+                    "unspents": [{
+                        "txid": self.live_txid,
+                        "vout": 0,
+                        "scriptPubKey": self.spk,
+                        "amount": 0.001,
+                        "height": 249_989u64
+                    }]
+                }),
+                _ => return Err(RpcError::Remote { code: -32601, message: m.into() }),
+            })
+        }
+    }
+
+    #[test]
+    fn v082_p1_1_core_pinned_replaced_outpoint_falls_back_to_address_discovery() {
+        let q = BtcWatchQuery {
+            p2wsh_address: "bcrt1qx".into(),
+            redeem_script: vec![0x51; 40],
+            hashlock: [1; 32],
+            expected_sats: 100_000,
+            funding_txid: Some("11".repeat(32)),
+            funding_vout: Some(0),
+            spend_txid: None,
+        };
+        let rpc = RbfCoreRpc {
+            live_txid: "22".repeat(32),
+            spk: q.script_pubkey_hex(),
+            conf: 2,
+        };
+        let lock = poll_btc_core_rpc(&rpc, &q, 1).unwrap().lock;
+        assert!(
+            matches!(lock, BtcLockStatus::Confirmed { txid, vout: 0, sats: 100_000, .. } if txid == [0x22; 32]),
+            "Core watcher must fall back to scantxoutset when pinned T1 is missing/RBF-replaced; got {lock:?}"
+        );
+    }
+
+    #[test]
+    fn v082_p1_1_esplora_pinned_replaced_outpoint_falls_back_to_address_discovery() {
+        use std::io::{Read, Write};
+        let q = BtcWatchQuery {
+            p2wsh_address: "bcrt1qx".into(),
+            redeem_script: vec![0x51; 40],
+            hashlock: [1; 32],
+            expected_sats: 100_000,
+            funding_txid: Some("11".repeat(32)),
+            funding_vout: Some(0),
+            spend_txid: None,
+        };
+        let spk = btckey::p2wsh_script_pubkey(&q.redeem_script);
+        let mut raw = vec![2u8, 0, 0, 0, 1];
+        raw.extend([9u8; 32]);
+        raw.extend([0, 0, 0, 0, 0]);
+        raw.extend([0xff; 4]);
+        raw.push(1);
+        raw.extend(100_000u64.to_le_bytes());
+        raw.push(34);
+        raw.extend(spk);
+        raw.extend([0; 4]);
+        let t2_bytes = parse_raw_btc_tx(&raw).unwrap().txid;
+        let t2 = hex::encode(t2_bytes);
+        let bb = "bb".repeat(32);
+        let st = json!({"confirmed": true, "block_height": 249_989u64});
+        let mut map = std::collections::HashMap::new();
+        map.insert("/block-height/0".to_string(), "aa".repeat(32));
+        map.insert("/blocks/tip/height".into(), "249990".into());
+        map.insert("/blocks/tip/hash".into(), bb.clone());
+        map.insert(
+            format!("/block/{bb}"),
+            json!({"height": 249_990u64, "timestamp": 1_700_000_000u64}).to_string(),
+        );
+        map.insert(format!("/tx/{t2}"), json!({"status": st}).to_string());
+        map.insert(format!("/tx/{t2}/hex"), hex::encode(&raw));
+        map.insert(format!("/tx/{t2}/outspend/0"), json!({"spent": false}).to_string());
+        map.insert(
+            "/address/bcrt1qx/txs".into(),
+            json!([{"txid": t2, "status": st, "vout": [{"scriptpubkey": hex::encode(spk), "value": 100_000u64}]}])
+                .to_string(),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { break };
+                let mut b = [0u8; 4096];
+                let n = s.read(&mut b).unwrap_or(0);
+                let path = String::from_utf8_lossy(&b[..n])
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let (c, body) = map
+                    .get(&path)
+                    .map(|x| ("200 OK", x.clone()))
+                    .unwrap_or(("404 Not Found", "Transaction not found".into()));
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {c}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let c = EsploraClient::new(&url, false, None, Duration::from_secs(5), true).unwrap();
+        let lock = poll_esplora_http(&c, &q, 1).unwrap().lock;
+        assert!(
+            matches!(lock, BtcLockStatus::Confirmed { txid, vout: 0, sats: 100_000, .. } if txid == t2_bytes),
+            "Esplora watcher must fall back to /address/{{addr}}/txs when pinned T1 returns 404; got {lock:?}"
+        );
+    }
+
+    #[test]
+    fn v082_phase2_p1_1_core_unpinned_or_rbf_spent_in_confirmed_block_recovers_secret() {
+        let secret = [0x42u8; 32];
+        let hashlock = sha256(&secret);
+        let redeem_script = vec![0x51; 40];
+        let claim_txid = [0x77u8; 32];
+        let claim_txid_hex = hex::encode(claim_txid);
+        let t2_txid_hex = "22".repeat(32);
+
+        struct SpentT2CoreRpc {
+            claim_tx: Value,
+            in_mempool: bool,
+        }
+        impl JsonRpc for SpentT2CoreRpc {
+            fn call(&self, m: &str, p: Value) -> Result<Value, RpcError> {
+                match m {
+                    "getblockchaininfo" => Ok(json!({
+                        "blocks": 250_000u64,
+                        "bestblockhash": format!("{:064x}", 250_000u64)
+                    })),
+                    "getblockhash" => {
+                        let h = p[0].as_u64().unwrap_or(0);
+                        Ok(json!(format!("{h:064x}")))
+                    }
+                    "getblockheader" => Ok(json!({"time": 1_700_000_000u64, "height": 250_000u64})),
+                    "getrawtransaction" => {
+                        let id = p[0].as_str().unwrap_or("");
+                        if self.in_mempool && id == self.claim_tx["txid"].as_str().unwrap_or("") {
+                            Ok(self.claim_tx.clone())
+                        } else {
+                            Err(RpcError::Remote { code: -5, message: "not found".into() })
+                        }
+                    }
+                    "scantxoutset" => Ok(json!({"unspents": []})),
+                    "getrawmempool" => {
+                        if self.in_mempool {
+                            Ok(json!([self.claim_tx["txid"].as_str().unwrap()]))
+                        } else {
+                            Ok(json!([]))
+                        }
+                    }
+                    "getblock" => {
+                        let bh = p[0].as_str().unwrap_or("");
+                        let target_bh = format!("{:064x}", 249_998u64);
+                        if !self.in_mempool && bh == target_bh {
+                            Ok(json!({"tx": [self.claim_tx.clone()]}))
+                        } else {
+                            Ok(json!({"tx": []}))
+                        }
+                    }
+                    _ => Err(RpcError::Fixture(m.into())),
+                }
+            }
+        }
+
+        // Valid HTLC claim witness: [sig, secret, 0x01, redeem_script]
+        let claim_tx = json!({
+            "txid": claim_txid_hex,
+            "confirmations": 0,
+            "vin": [{
+                "txid": t2_txid_hex,
+                "vout": 0,
+                "txinwitness": [
+                    "30440220",
+                    hex::encode(secret),
+                    "01",
+                    hex::encode(&redeem_script)
+                ]
+            }],
+            "vout": []
+        });
+
+        // Case 1: Unpinned (`funding_txid: None`) + confirmed Alice claim spending T2 in block 249_998!
+        let q_unpinned = BtcWatchQuery {
+            p2wsh_address: "bcrt1qx".into(),
+            redeem_script: redeem_script.clone(),
+            hashlock,
+            expected_sats: 100_000,
+            funding_txid: None,
+            funding_vout: None,
+            spend_txid: None,
+        };
+        let rpc_conf = SpentT2CoreRpc { claim_tx: claim_tx.clone(), in_mempool: false };
+        let lock_conf = poll_btc_core_rpc(&rpc_conf, &q_unpinned, 1).unwrap().lock;
+        assert!(
+            matches!(
+                lock_conf,
+                BtcLockStatus::Claimed {
+                    txid,
+                    confirmed: true,
+                    revealed_secret,
+                    preimage_valid: true,
+                } if txid == claim_txid && revealed_secret == secret
+            ),
+            "unpinned Core RPC must recover confirmed claim of T2 via recent block scan; got {lock_conf:?}"
+        );
+
+        // Case 2: Pinned to replaced T1 (`-5` missing) + Alice claims T2 in mempool!
+        let mut q_rbf = q_unpinned.clone();
+        q_rbf.funding_txid = Some("11".repeat(32));
+        q_rbf.funding_vout = Some(0);
+        let rpc_mp = SpentT2CoreRpc { claim_tx, in_mempool: true };
+        let lock_mp = poll_btc_core_rpc(&rpc_mp, &q_rbf, 1).unwrap().lock;
+        assert!(
+            matches!(
+                lock_mp,
+                BtcLockStatus::Claimed {
+                    txid,
+                    confirmed: false,
+                    revealed_secret,
+                    preimage_valid: true,
+                } if txid == claim_txid && revealed_secret == secret
+            ),
+            "RBF-replaced Core RPC must recover mempool claim of T2; got {lock_mp:?}"
+        );
     }
 }

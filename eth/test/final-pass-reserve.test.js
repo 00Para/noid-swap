@@ -85,13 +85,13 @@ describe("the reserve floor (live.js reserve)", function () {
     expect(live.RESERVE_FLOOR_WEI).to.equal(GWEI);
   });
 
-  it("a tiny suggestion (20 wei): Alice, poseidon: the reserve is the claim's 1,000,000 gas x the floor, 0.001 ETH", async () => {
+  it("a tiny suggestion (20 wei): Alice, poseidon: the reserve is the claim's 1,200,000 gas x the floor, 0.0012 ETH", async () => {
     const { alice, file } = mk("alice", "poseidon");
     const r = await live.reserve(withSuggestion(20n), alice.w, { role: "alice", swap: file });
     expect(r.feeCeilingSource).to.equal("the node's fee suggestion");
     expect(r.feeCeilingWei).to.equal("20");
-    expect(r.reserveWei).to.equal((1_000_000n * GWEI).toString());
-    expect(r.reserveWei).to.equal(ethers.parseEther("0.001").toString());
+    expect(r.reserveWei).to.equal((1_200_000n * GWEI).toString());
+    expect(r.reserveWei).to.equal(ethers.parseEther("0.0012").toString());
     expect(r.reserveFloorApplied).to.equal(true);
     expect(r.requiredWei).to.equal(r.reserveWei);
   });
@@ -99,7 +99,7 @@ describe("the reserve floor (live.js reserve)", function () {
   it("a tiny suggestion (20 wei): Alice, sha256 and Bob (both kinds): gas budget x the floor, Bob's amount on top", async () => {
     const a = mk("alice");
     const ra = await live.reserve(withSuggestion(20n), a.alice.w, { role: "alice", swap: a.file });
-    expect(ra.reserveWei).to.equal((200_000n * GWEI).toString());
+    expect(ra.reserveWei).to.equal((600_000n * GWEI).toString());
     for (const [kind, gas] of [["sha256", 350_000n], ["poseidon", 900_000n]]) {
       const b = mk("bob", kind === "poseidon" ? "poseidon" : undefined);
       const rb = await live.reserve(withSuggestion(20n), b.bob.w, { role: "bob", swap: b.file });
@@ -113,13 +113,13 @@ describe("the reserve floor (live.js reserve)", function () {
     const { alice, file } = mk("alice");
     const r = await live.reserve(withSuggestion(null, 33n), alice.w, { role: "alice", swap: file });
     expect(r.feeCeilingWei).to.equal("33");
-    expect(r.reserveWei).to.equal((200_000n * GWEI).toString());
+    expect(r.reserveWei).to.equal((600_000n * GWEI).toString());
   });
 
   it("a large suggestion (50 gwei): the reserve is today's value, gas x ceiling x 1.25, and the floor is not applied", async () => {
     const { alice, file } = mk("alice", "poseidon");
     const r = await live.reserve(withSuggestion(50n * GWEI), alice.w, { role: "alice", swap: file });
-    expect(r.reserveWei).to.equal(((1_000_000n * 50n * GWEI * 125n) / 100n).toString());
+    expect(r.reserveWei).to.equal(((1_200_000n * 50n * GWEI * 125n) / 100n).toString());
     expect(r.reserveFloorApplied).to.equal(false);
     const b = mk("bob", "poseidon");
     const rb = await live.reserve(withSuggestion(50n * GWEI), b.bob.w, { role: "bob", swap: b.file });

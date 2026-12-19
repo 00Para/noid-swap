@@ -953,9 +953,10 @@ fn full_cli_lifecycle_alice_bob_equiv_intent_tick_and_real_noid_gkr_claim() {
     // Tick JSON MUST NOT leak raw secret hex!
     assert!(!out_t4.contains(secret_hex));
 
-    // 9. HIGH-4: On btc-signet, `btc claim` WITHOUT --noid-fixture-2 (and without --single-node-ok) MUST be refused!
+    // 9. P1-9 (`02:M4`): Once Bob holds a verified revealed secret, `btc claim` on btc-signet
+    //    WITHOUT --noid-fixture-2 MUST succeed with a warning (never blocking Bob's urgent claim)!
     let intent_out = dir.path().join("bob-claim.intent.hex");
-    let (ok_cl_single, _, err_cl_single) = run_cli(
+    let (ok_cl_single, out_cl_single, err_cl_single) = run_cli(
         &[
             "btc",
             "claim",
@@ -970,8 +971,16 @@ fn full_cli_lifecycle_alice_bob_equiv_intent_tick_and_real_noid_gkr_claim() {
         &[],
         None,
     );
-    assert!(!ok_cl_single);
-    assert!(err_cl_single.contains("second independent Parano1d node"), "{err_cl_single}");
+    assert!(ok_cl_single, "urgent Bob claim must warn rather than fail on single node: {err_cl_single}");
+    let v_cl_single: Value = serde_json::from_str(&out_cl_single).unwrap();
+    assert!(
+        v_cl_single["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("second independent Parano1d node")),
+        "expected dual-node warning on Bob's single-node claim: {v_cl_single}"
+    );
 
     // HIGH-4: T6 rotation guard in `btc claim` refuses near epoch boundary (300_094 -> child 300_095, 2 blocks left)!
     let noid_rot1 = dir.path().join("noid-rot1.json");

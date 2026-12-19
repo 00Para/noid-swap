@@ -252,7 +252,7 @@ describe("the swap's own Ethereum key (live.js, piece 2b)", function () {
       // a dry run with both
       const dry = await cli(["claim", ...flags, "--key-stdin", "--secret-stdin", "--dry-run"], `${alice.key}\n${preimage}\n`);
       expect(dry.code, dry.err).to.equal(0);
-      expect(JSON.parse(dry.out).gasLimit).to.equal("200000");
+      expect(JSON.parse(dry.out).gasLimit).to.equal("600000");
       // --secret-file with --key-stdin: stdin holds the key only
       const sf = path.join(dir, "s.txt");
       fs.writeFileSync(sf, preimage + "\n");
@@ -379,7 +379,7 @@ describe("the swap's own Ethereum key (live.js, piece 2b)", function () {
       const bob = party();
       const hashlock = sha256Raw(rand32());
       const swap = swapFile({ role: "alice", hashlock, alice: alice.address, bob: bob.address, payout: party().address });
-      const need = 200000n * CAP_WEI * 125n / 100n;
+      const need = 600000n * CAP_WEI * 125n / 100n;
       const flags = ["reserve", "--role", "alice", "--swap", swap, "--gas-price-gwei", CAP];
       // no key: refused, nothing printed on stdout
       const none = await cli(flags);
@@ -460,11 +460,11 @@ describe("the swap's own Ethereum key (live.js, piece 2b)", function () {
       return { alice, bob, file, hashlock };
     };
 
-    it("Alice, sha256: the claim's fixed 200,000 gas x the fee ceiling x 1.25, exactly, and whether the key covers it", async () => {
+    it("Alice, sha256: the claim's fixed 600,000 gas x the fee ceiling x 1.25, exactly, and whether the key covers it", async () => {
       const { alice, file } = mk("alice");
-      const exact = (200000n * CAP_WEI * 125n) / 100n;
+      const exact = (600000n * CAP_WEI * 125n) / 100n;
       let r = await live.reserve(provider, alice.w, { role: "alice", swap: file, gasPriceGwei: CAP });
-      expect(r).to.include({ role: "alice", address: alice.address, claimGasLimit: "200000", gasTotal: "200000", feeCeilingWei: CAP_WEI.toString(), feeCeilingGwei: "10.0", feeCeilingSource: "--gas-price-gwei", margin: "1.25", lockKind: "sha256" });
+      expect(r).to.include({ role: "alice", address: alice.address, claimGasLimit: "600000", gasTotal: "600000", feeCeilingWei: CAP_WEI.toString(), feeCeilingGwei: "10.0", feeCeilingSource: "--gas-price-gwei", margin: "1.25", lockKind: "sha256" });
       expect(r.keyChecked).to.equal(true);
       expect(r.reserveWei).to.equal(exact.toString());
       expect(r.requiredWei).to.equal(exact.toString());
@@ -480,11 +480,11 @@ describe("the swap's own Ethereum key (live.js, piece 2b)", function () {
       expect([r.covered, r.shortfallWei, r.balanceWei]).to.deep.equal([true, "0", exact.toString()]);
     });
 
-    it("Alice, poseidon: the claim's fixed 1,000,000 gas", async () => {
+    it("Alice, poseidon: the claim's fixed 1,200,000 gas", async () => {
       const { alice, file } = mk("alice", { lockKind: "poseidon" });
       const r = await live.reserve(provider, alice.w, { role: "alice", swap: file, gasPriceGwei: "3" });
-      expect(r.claimGasLimit).to.equal("1000000");
-      expect(r.reserveWei).to.equal(((1000000n * 3n * GWEI * 125n) / 100n).toString());
+      expect(r.claimGasLimit).to.equal("1200000");
+      expect(r.reserveWei).to.equal(((1200000n * 3n * GWEI * 125n) / 100n).toString());
       expect(r.lockKind).to.equal("poseidon");
     });
 

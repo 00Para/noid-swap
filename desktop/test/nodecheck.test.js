@@ -220,7 +220,7 @@ test("mainnet opening (2026-12-08): production is chain 1 in the node check, and
   const nc = require("../lib/nodecheck");
   assert.equal(nc.CHAIN_IDS.production, 1);
   assert.equal(nc.CHAIN_IDS.sepolia, 11155111);
-  assert.equal(require("../package.json").version, "0.8.1");
+  assert.equal(require("../package.json").version, "0.8.2");
 });
 
 // ---------------------------------------------------------------- the base fee (launch spec 5.1)

@@ -467,8 +467,12 @@ fn bob_aborts_only_when_the_ethereum_leg_is_settled_for_good() {
     let d = s.public.params.deadline_height;
     let look = |s: &Scenario, hide_lock: bool| {
         let (mut n, mut e, now) = observe(s);
-        n.tip = d - 1; // the claim branch is closed for Bob
+        n.tip = d - 1; // the claim branch is closed for Bob on both nodes
         n.next_call_height = d;
+        if let Some(sec) = n.second.as_deref_mut() {
+            sec.tip = d - 1;
+            sec.next_call_height = d;
+        }
         if hide_lock {
             e.lock = None;
             e.locks = Vec::new();

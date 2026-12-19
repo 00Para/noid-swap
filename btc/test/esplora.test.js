@@ -1445,3 +1445,33 @@ test('Audit 6A LOW-1, LOW-2, INFO-1: reject any % in pathname, dedup non-loopbac
   });
   assert.equal(loopbackPaths.hosts.length, 2, 'loopback distinct paths remain 2 distinct hosts');
 });
+
+test('[P1-9] dualOutspend uses Promise.allSettled so one failing/5xx explorer never hides a revealed spend on the other', async () => {
+  const txHex = fx('tx.hex').trim();
+  const spentObj = JSON.parse(fx('outspend-spent.json')); // TXID spends PREV.txid:PREV.vout at vin 0
+  const hostA500 = {
+    'GET /block-height/0': { status: 200, body: GENESIS },
+    [`GET /tx/${PREV.txid}/outspend/${PREV.vout}`]: { status: 503, body: 'service unavailable' },
+    [`GET /tx/${TXID}/hex`]: { status: 503, body: 'service unavailable' },
+  };
+  const hostBHealthy = {
+    'GET /block-height/0': { status: 200, body: GENESIS },
+    [`GET /tx/${PREV.txid}/outspend/${PREV.vout}`]: { status: 200, body: JSON.stringify(spentObj) },
+    [`GET /tx/${TXID}/hex`]: { status: 200, body: txHex },
+  };
+  const c = esplora.createClient({ base: PRIMARY, fallback: FALLBACK, fetch: dualMockFetch(hostA500, hostBHealthy) });
+  await c.verifyChain();
+  const sp = await c.dualOutspend(PREV.txid, PREV.vout);
+  assert.equal(sp.spent, true);
+  assert.equal(sp.verifiedHex, true);
+  assert.equal(sp.txid, TXID);
+  assert.equal(sp.hex, txHex.toLowerCase());
+  assert.equal(sp.confirmed, false, 'single surviving host must NOT forge confirmed:true');
+  assert.equal(sp.dualVerified, false, 'degraded single-host poll must NOT set dualVerified:true');
+  assert.ok(Array.isArray(sp.hostErrors) && sp.hostErrors.length === 1);
+
+  // If BOTH explorers fail with 503, dualOutspend must throw (never falsely report unspent)
+  const cBothDown = esplora.createClient({ base: PRIMARY, fallback: FALLBACK, fetch: dualMockFetch(hostA500, hostA500) });
+  await cBothDown.verifyChain();
+  await assert.rejects(() => cBothDown.dualOutspend(PREV.txid, PREV.vout), /503/);
+});

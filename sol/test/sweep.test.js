@@ -807,7 +807,7 @@ test("07. SPL sweep refuses frozen source ATA, frozen destination ATA, zero bala
     /source USDC ATA.*FROZEN/i
   );
 
-  // Zero-balance source ATA
+  // Zero-balance source ATA is refused ONLY when --no-close-ata is set (with --close-ata default it closes to reclaim rent: AG B-M2)
   mock.setSplTokenAccount(srcAta, {
     mint: DEVNET_USDC_MINT,
     owner: FROM_KP.publicKey32,
@@ -815,7 +815,7 @@ test("07. SPL sweep refuses frozen source ATA, frozen destination ATA, zero bala
   });
   await assert.rejects(
     () =>
-      live.runCli(baseSweepArgs(["--asset", "usdc", "--priority-fee", "1000"]), {
+      live.runCli(baseSweepArgs(["--asset", "usdc", "--no-close-ata", "--priority-fee", "1000"]), {
         fetchFn: mock.fetchFn(),
         stdin: FROM_SEED_HEX,
         stdout: makeCaptureStream(),
@@ -1337,4 +1337,50 @@ test("10. Keypair file (--keypair), URL credential scrubbing on errors, and retr
   assert.match(live.formatHelp(), /\bsweep\b/);
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("11. [AG B-M2] Empty SPL source ATA closes via CloseAccount-only sweep to reclaim 2,039,280 lamports rent; SOL sweep warns if empty ATA remains", async () => {
+  const srcAta = encodePubkey(findAssociatedTokenAddressSync(FROM_KP.publicKey32, DEVNET_USDC_MINT).pubkey);
+  const mock = new MockSweepCluster({ cluster: "devnet" });
+  mock.setSplTokenAccount(srcAta, {
+    mint: DEVNET_USDC_MINT,
+    owner: FROM_KP.publicKey32,
+    amount: 0n,
+    lamports: 2_039_280n,
+  });
+
+  // 1. SOL sweep warns when an empty reclaimable SPL ATA still exists
+  const solDry = await live.runCli(baseSweepArgs(["--asset", "sol", "--priority-fee", "1000"]), {
+    fetchFn: mock.fetchFn(),
+    stdin: FROM_SEED_HEX,
+    stdout: makeCaptureStream(),
+    stderr: makeCaptureStream(),
+  });
+  assert.ok(
+    solDry.warnings.some((w) => /emptySplAtaRent/i.test(w) && /2039280/.test(w)),
+    `expected emptySplAtaRent warning, got: ${JSON.stringify(solDry.warnings)}`
+  );
+
+  // 2. SPL sweep with default --close-ata runs close-only (zero TransferChecked, zero dest ATA creation) and reclaims rent!
+  const simBefore = mock.simulatedTxs.length;
+  const closeDry = await live.runCli(
+    baseSweepArgs(["--asset", "usdc", "--priority-fee", "1000"]),
+    {
+      fetchFn: mock.fetchFn(),
+      stdin: FROM_SEED_HEX,
+      stdout: makeCaptureStream(),
+      stderr: makeCaptureStream(),
+    }
+  );
+  assert.equal(closeDry.ok, true);
+  assert.equal(closeDry.closeOnly, true);
+  assert.equal(closeDry.closesSourceAta, true);
+  assert.equal(closeDry.createsDestinationAta, false);
+  assert.equal(closeDry.amountUnits, "0");
+  assert.equal(closeDry.reclaimedRentLamports, "2039280");
+  assert.ok(mock.simulatedTxs.length > simBefore, "expected close-only tx simulation");
+  const dec = decodeTransaction(Buffer.from(mock.simulatedTxs[mock.simulatedTxs.length - 1].txBase64, "base64"));
+  // Only 3 instructions: SetComputeUnitLimit, SetComputeUnitPrice, SPL CloseAccount (opcode 9)
+  assert.equal(dec.instructions.length, 3);
+  assert.equal(dec.instructions[2].data[0], 9, "3rd instruction must be SPL Token CloseAccount (opcode 9)");
 });

@@ -1797,6 +1797,11 @@ function createSolAutopilot(opts = {}) {
 
       // -------------------- Phase 1: Background Watcher (all active non-terminal swaps) --------------------
       let tickActionKind = null;
+      let tickActionReason = null;
+      let tickBlockers = [];
+      let tickAttempted = false;
+      let tickFailed = false;
+      let tickError = null;
       let observedNoidTip = null;
       if (!SOL_TERMINAL_PHASES.has(swap.phase) && runTickFn) {
         const tickRpc = checkRpcUsable(swap, rpcCfg, { requireNoid: true, requireSol: true });
@@ -1804,6 +1809,7 @@ function createSolAutopilot(opts = {}) {
         const prevTick = lastTickAt.get(id);
         const cooldownOk = prevTick === undefined || nowMs - prevTick >= tickCooldownMs;
         if (tickRpc.ok && cooldownOk) {
+          tickAttempted = true;
           let closedBy = lastRefundTxid.get(id) || null;
           if (!closedBy) {
             const preAp = readApprovalFile(solDir, id, fsMod);
@@ -1837,8 +1843,19 @@ function createSolAutopilot(opts = {}) {
             lastTickAt.set(id, stamped);
             persistPatch(id, { last_tick_at: stamped });
             if (tickRes && tickRes.tick && typeof tickRes.tick === "object") {
-              if (tickRes.tick.action && typeof tickRes.tick.action.kind === "string") {
+              if (typeof tickRes.tick.action === "string") {
+                tickActionKind = tickRes.tick.action;
+              } else if (tickRes.tick.action && typeof tickRes.tick.action.kind === "string") {
                 tickActionKind = tickRes.tick.action.kind;
+                if (typeof tickRes.tick.action.reason === "string" && tickRes.tick.action.reason.trim()) {
+                  tickActionReason = tickRes.tick.action.reason.trim();
+                }
+              }
+              if (typeof tickRes.tick.reason === "string" && tickRes.tick.reason.trim() && !tickActionReason) {
+                tickActionReason = tickRes.tick.reason.trim();
+              }
+              if (Array.isArray(tickRes.tick.blockers)) {
+                tickBlockers = tickRes.tick.blockers.filter((b) => typeof b === "string" && b.trim());
               }
               if (Number.isSafeInteger(tickRes.tick.noid_tip)) {
                 observedNoidTip = tickRes.tick.noid_tip;
@@ -1847,7 +1864,9 @@ function createSolAutopilot(opts = {}) {
             const refreshed = safeReadSwap(id);
             swap = refreshed || (tickRes && tickRes.swap) || swap;
           } catch (err) {
-            rt.last_error = scrubErrorText(err, rpcCfg);
+            tickFailed = true;
+            tickError = scrubErrorText(err, rpcCfg);
+            rt.last_error = tickError;
           }
         }
       }
@@ -1941,6 +1960,8 @@ function createSolAutopilot(opts = {}) {
             plan && (plan.token_balance_units ?? plan.tokenBalanceUnits),
             0n
           );
+          const ataExists = Boolean(plan && (plan.ata_exists ?? plan.ataExists));
+          const ataFrozen = Boolean(plan && (plan.ata_frozen ?? plan.ataFrozen));
           const solBal = parseBigIntSafe(
             plan && (plan.sol_balance_lamports ?? plan.solBalanceLamports),
             0n
@@ -1963,6 +1984,22 @@ function createSolAutopilot(opts = {}) {
               persistPatch(id, { last_step: "sweep_spl", last_error: null, sent_actions: nextSent });
             }
             return splRes;
+          }
+
+          // AG B-M2: Close empty (0-balance, non-frozen) source SPL ATA to reclaim ~0.00203928 SOL rent
+          // BEFORE draining SOL to 0 so rent is never permanently stranded.
+          if (isSpl && tokenBal === 0n && ataExists && !ataFrozen && !sentActions.has("sweep_spl")) {
+            if (sentActions.has("close_spl_ata")) {
+              return { swapId: id, action: "waiting_confirmation", pending_action: "close_spl_ata" };
+            }
+            const closeRes = await executeGuardedSweep(swap, swap.asset, record.sweep_to, rpcCfg, record, {
+              closeAta: true,
+            });
+            if (closeRes.ok) {
+              const nextSent = [...sentActions, "close_spl_ata"];
+              persistPatch(id, { last_step: "close_spl_ata", last_error: null, sent_actions: nextSent });
+            }
+            return closeRes;
           }
 
           // Once SPL token balance === 0n (or native SOL swap): sweep remaining SOL if above dust floor.
@@ -2140,7 +2177,7 @@ function createSolAutopilot(opts = {}) {
         }
       }
 
-      // ---- Step 2: Bob lock (handover gate -> deposit-plan check -> wait or dry-run then send) ----
+      // ---- Step 2: Bob lock (FAIL-CLOSED tick & verdict gate -> handover gate -> deposit-plan -> dry-run then send) ----
       if (
         swap.role === "bob" &&
         swap.phase === "noid_funded" &&
@@ -2149,6 +2186,68 @@ function createSolAutopilot(opts = {}) {
       ) {
         if (sentActions.has("lock")) {
           return { swapId: id, action: "waiting_confirmation", pending_action: "lock" };
+        }
+        // Require BOTH Parano1d & Solana RPCs usable on the current tick so Autopilot never locks
+        // off a prior (<120s) verdict when Parano1d RPC is missing/unusable.
+        const lockRpcCheck = checkRpcUsable(swap, rpcCfg, { requireNoid: true, requireSol: true });
+        if (!lockRpcCheck.ok) {
+          return { swapId: id, action: "waiting_rpc", reason: lockRpcCheck.reason };
+        }
+        // P0-1 (Claude 03:M-1): NEVER fall through to locking when the safety refresh tick threw/failed!
+        if (tickFailed) {
+          persistPatch(id, { last_step: "waiting_tick_error", last_error: tickError });
+          return {
+            swapId: id,
+            action: "waiting_tick_error",
+            reason: tickError || "Safety refresh tick failed; refusing to lock",
+          };
+        }
+        // P0-1 (Claude 03:C-1): When a live tick ran in this step, require it to explicitly return `lock_sol`
+        // with empty blockers (refuse `"wait"` / `"Bob unsafe"` / `"abort"` / unknown!).
+        if (tickAttempted && (tickActionKind !== "lock_sol" || tickBlockers.length > 0)) {
+          const reason =
+            tickActionReason ||
+            (tickBlockers.length > 0 ? tickBlockers.join("; ") : null) ||
+            `Engine tick returned "${tickActionKind || "unknown"}" instead of "lock_sol"`;
+          persistPatch(id, { last_step: "waiting_verdict", last_error: reason });
+          return {
+            swapId: id,
+            action: "waiting_verdict",
+            verdict: tickActionKind || "unknown",
+            reason,
+            blockers: tickBlockers,
+          };
+        }
+        // P0-1: ALSO require a fresh persisted `lastVerdict` with `action === "lock_sol"` and empty blockers.
+        const nowSec = Math.floor(nowFn() / 1000);
+        const persistedVerdict = solOps.evaluateLockVerdict(swap.lastVerdict, "lock_sol", {
+          nowSec,
+          maxAgeSecs: solOps.SOL_VERDICT_MAX_AGE_SECS,
+        });
+        if (!persistedVerdict.ok) {
+          persistPatch(id, { last_step: "waiting_verdict", last_error: persistedVerdict.reason });
+          return {
+            swapId: id,
+            action: "waiting_verdict",
+            code: persistedVerdict.code,
+            reason: persistedVerdict.reason,
+            blockers: persistedVerdict.blockers || [],
+          };
+        }
+        if (
+          swap.lockByHeight !== null &&
+          ((observedNoidTip !== null && observedNoidTip > swap.lockByHeight) ||
+            (swap.lastVerdict && swap.lastVerdict.noidTip !== null && swap.lastVerdict.noidTip > swap.lockByHeight))
+        ) {
+          const tip = observedNoidTip !== null ? observedNoidTip : swap.lastVerdict.noidTip;
+          const reason = `Parano1d tip ${tip} exceeds lock_by_height ${swap.lockByHeight} ((I1) violated)`;
+          persistPatch(id, { last_step: "waiting_verdict", last_error: reason });
+          return {
+            swapId: id,
+            action: "waiting_verdict",
+            code: "LOCK_BY_EXCEEDED",
+            reason,
+          };
         }
         const handoverGate = await evaluateSolHandoverGate(swap, id, "lock_sol");
         if (handoverGate.reasons.length > 0) {

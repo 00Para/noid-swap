@@ -665,10 +665,10 @@ fn claim_noid_needs_fee_estimate_fee_floor_and_epoch_anchor() {
     s.run_to_lock_final();
     assert_eq!(s.tick_alice().action.kind(), "reveal_eth");
     let cases: Vec<(&str, Degrade)> = vec![
-        ("noid.fee_estimate_1_1", case(|n, _| n.fee_estimate_1_1 = None)),
-        ("noid.fee_floor", case(|n, _| n.fee_floor = None)),
-        ("noid.epoch_anchor", case(|n, _| n.epoch_anchor = None)),
-        ("noid.observed_at", case(|n, _| n.observed_at = None)),
+        ("noid.fee_estimate_1_1", case(|n, _| { n.fee_estimate_1_1 = None; if let Some(s) = n.second.as_deref_mut() { s.fee_estimate_1_1 = None; } })),
+        ("noid.fee_floor", case(|n, _| { n.fee_floor = None; if let Some(s) = n.second.as_deref_mut() { s.fee_floor = None; } })),
+        ("noid.epoch_anchor", case(|n, _| { n.epoch_anchor = None; if let Some(s) = n.second.as_deref_mut() { s.epoch_anchor = None; } })),
+        ("noid.observed_at", case(|n, _| { n.observed_at = None; if let Some(s) = n.second.as_deref_mut() { s.observed_at = None; } })),
     ];
     for (i, (field, degrade)) in cases.into_iter().enumerate() {
         let r = s.tick_bob_with(|n, e| degrade(n, e));
@@ -725,10 +725,10 @@ fn alice_at_refund_time() -> Scenario {
 fn refund_noid_needs_fee_estimate_fee_floor_and_epoch_anchor() {
     let mut s = alice_at_refund_time();
     let cases: Vec<(&str, Degrade)> = vec![
-        ("noid.fee_estimate_1_1", case(|n, _| n.fee_estimate_1_1 = None)),
-        ("noid.fee_floor", case(|n, _| n.fee_floor = None)),
-        ("noid.epoch_anchor", case(|n, _| n.epoch_anchor = None)),
-        ("noid.observed_at", case(|n, _| n.observed_at = None)),
+        ("noid.fee_estimate_1_1", case(|n, _| { n.fee_estimate_1_1 = None; if let Some(s) = n.second.as_deref_mut() { s.fee_estimate_1_1 = None; } })),
+        ("noid.fee_floor", case(|n, _| { n.fee_floor = None; if let Some(s) = n.second.as_deref_mut() { s.fee_floor = None; } })),
+        ("noid.epoch_anchor", case(|n, _| { n.epoch_anchor = None; if let Some(s) = n.second.as_deref_mut() { s.epoch_anchor = None; } })),
+        ("noid.observed_at", case(|n, _| { n.observed_at = None; if let Some(s) = n.second.as_deref_mut() { s.observed_at = None; } })),
     ];
     for (field, degrade) in cases {
         let r = s.tick_alice_with(|n, e| degrade(n, e));
@@ -785,12 +785,20 @@ fn a_stale_or_future_observation_holds_every_spending_action_that_reads_it() {
     assert!(!s.world.borrow().refund_pending);
     assert_eq!(s.tick_bob().action.kind(), "refund_eth");
 
-    // claim_noid reads the Parano1d observation.
+    // claim_noid reads the Parano1d observation (blocks when BOTH primary and second are stale).
     let mut s = Scenario::new(Variant::Raw);
     s.run_to_lock_final();
     s.tick_alice();
     let now = s.now();
-    assert_stale(&s.tick_bob_with(move |n, _| n.observed_at = Some(now - 600)), "noid");
+    assert_stale(
+        &s.tick_bob_with(move |n, _| {
+            n.observed_at = Some(now - 600);
+            if let Some(sec) = n.second.as_deref_mut() {
+                sec.observed_at = Some(now - 600);
+            }
+        }),
+        "noid",
+    );
     assert!(s.world.borrow().mempool.is_empty());
     assert_eq!(s.bob_phase(), "secret_seen");
     assert_eq!(s.tick_bob().action.kind(), "claim_noid");
@@ -1448,7 +1456,12 @@ fn t5_multiplier_is_five_for_v2_and_three_for_v1() {
     // 5 x 10,001 = 50,005 > 50,000 (v2 aborts); 3 x 10,001 = 30,003 <= 50,000 (v1 locks).
     let mut v2 = to_bob_lock_decision(ContractVersion::V2);
     assert_eq!(v2.public.params.max_fee_micronoid, 50_000);
-    let rb = v2.tick_bob_with(|n, _| n.fee_estimate_1_1 = Some(10_001));
+    let rb = v2.tick_bob_with(|n, _| {
+        n.fee_estimate_1_1 = Some(10_001);
+        if let Some(sec) = n.second.as_deref_mut() {
+            sec.fee_estimate_1_1 = Some(10_001);
+        }
+    });
     match &rb.action {
         swap_cli::engine::Action::Abort { reason } => {
             assert!(reason.contains("T5") && reason.contains("5 x estimate 10001") && reason.contains("v2") && reason.contains("50005"), "{reason}");
@@ -1457,14 +1470,29 @@ fn t5_multiplier_is_five_for_v2_and_three_for_v1() {
     }
     let mut v1 = to_bob_lock_decision(ContractVersion::V1);
     assert_eq!(v1.public.params.max_fee_micronoid, 50_000);
-    let rb = v1.tick_bob_with(|n, _| n.fee_estimate_1_1 = Some(10_001));
+    let rb = v1.tick_bob_with(|n, _| {
+        n.fee_estimate_1_1 = Some(10_001);
+        if let Some(sec) = n.second.as_deref_mut() {
+            sec.fee_estimate_1_1 = Some(10_001);
+        }
+    });
     assert_eq!(rb.action.kind(), "lock_eth", "{rb:?}");
     // The boundary: v2 locks at 10,000 (5 x 10,000 = 50,000), v1 aborts only past 16,666.
     let mut v2 = to_bob_lock_decision(ContractVersion::V2);
-    let rb = v2.tick_bob_with(|n, _| n.fee_estimate_1_1 = Some(10_000));
+    let rb = v2.tick_bob_with(|n, _| {
+        n.fee_estimate_1_1 = Some(10_000);
+        if let Some(sec) = n.second.as_deref_mut() {
+            sec.fee_estimate_1_1 = Some(10_000);
+        }
+    });
     assert_eq!(rb.action.kind(), "lock_eth", "{rb:?}");
     let mut v1 = to_bob_lock_decision(ContractVersion::V1);
-    let rb = v1.tick_bob_with(|n, _| n.fee_estimate_1_1 = Some(16_667));
+    let rb = v1.tick_bob_with(|n, _| {
+        n.fee_estimate_1_1 = Some(16_667);
+        if let Some(sec) = n.second.as_deref_mut() {
+            sec.fee_estimate_1_1 = Some(16_667);
+        }
+    });
     assert_eq!(rb.action.kind(), "abort", "{rb:?}");
 }
 
@@ -2668,12 +2696,13 @@ fn f5_a_stale_noid_header_time_blocks_every_noid_side_spend_and_the_reason_says_
     assert!(s.world.borrow().claim_pending.is_none(), "the secret must not reach the chain");
     s.world.borrow_mut().tip_time_lag = Some(300);
     assert_eq!(s.tick_alice().action.kind(), "reveal_eth");
+    // P1-9 (`02:M4`): Bob's urgent claim_noid MUST NOT be blocked by a stale NOID tip header time
+    // once the secret is revealed — downgrade to a warning and let Bob claim before deadline D.
     s.world.borrow_mut().tip_time_lag = Some(301);
     let r = s.tick_bob();
-    assert!(wait_reason(&r).contains(&limit(301)), "{r:?}");
-    assert_eq!(s.bob.executor.count("claim_noid"), 0);
-    s.world.borrow_mut().tip_time_lag = Some(0);
-    assert_eq!(s.tick_bob().action.kind(), "claim_noid");
+    assert_eq!(r.action.kind(), "claim_noid", "{r:?}");
+    assert!(r.notes.iter().any(|n| n.contains("trails the clock") || n.contains("proceeding with urgent ClaimNoid")), "{:?}", r.notes);
+    assert_eq!(s.bob.executor.count("claim_noid"), 1);
 
     // refund_noid (Alice, at D).
     let mut s = alice_at_refund_time();
@@ -2726,11 +2755,13 @@ fn f5_an_unknown_header_time_blocks_every_noid_side_spend_and_names_the_remedy()
     assert!(s.world.borrow().claim_pending.is_none(), "the secret must not reach the chain");
     s.world.borrow_mut().tip_time_lag = Some(0);
     assert_eq!(s.tick_alice().action.kind(), "reveal_eth");
+    // P1-9 (`02:M4`): Bob's urgent claim_noid MUST NOT be blocked by an unknown NOID tip header time
+    // once the secret is revealed — downgrade to a warning and let Bob claim before deadline D.
     s.world.borrow_mut().tip_time_lag = None;
-    unknown(&s.tick_bob());
-    assert_eq!(s.bob.executor.count("claim_noid"), 0);
-    s.world.borrow_mut().tip_time_lag = Some(0);
-    assert_eq!(s.tick_bob().action.kind(), "claim_noid");
+    let r = s.tick_bob();
+    assert_eq!(r.action.kind(), "claim_noid", "{r:?}");
+    assert!(r.notes.iter().any(|n| n.contains("noid tip header time unknown") || n.contains("proceeding with urgent ClaimNoid")), "{:?}", r.notes);
+    assert_eq!(s.bob.executor.count("claim_noid"), 1);
 
     // refund_noid.
     let mut s = alice_at_refund_time();

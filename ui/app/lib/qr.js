@@ -13,6 +13,46 @@
 })(typeof globalThis !== "undefined" ? globalThis : typeof self !== "undefined" ? self : this, function () {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const MAX_BYTES = 213;
+  const MAX_ADDRESS_LEN = 96;
+  // Strict address-only allowlist per supported chain (AG B-M1):
+  // Never encode payment URIs (`bitcoin:`, `solana:`, `ethereum:`), query strings, whitespace,
+  // ASCII control chars, or Unicode Bidi/override characters in deposit QRs.
+  const ADDRESS_PATTERNS = Object.freeze({
+    noid: /^o1[02-9ac-hj-np-z]{8,90}$/,
+    evm: /^0x[0-9a-fA-F]{40}$/,
+    btc: /^(?:(?:bc1|tb1|bcrt1)[02-9ac-hj-np-z]{11,87}|[13mn2][1-9A-HJ-NP-Za-km-z]{25,34})$/,
+    sol: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/,
+  });
+  const ALLOWED_CHAINS = Object.freeze(Object.keys(ADDRESS_PATTERNS));
+
+  /**
+   * Validate that `text` is strictly a bare wallet/contract address (never a URI, query string,
+   * whitespace, control char, Bidi override, or oversized payload).
+   * If `chain` is provided (`"noid" | "evm" | "btc" | "sol"`), it must match that exact chain's grammar.
+   * Unknown `chain` values fail closed (`false`).
+   * @param {unknown} text
+   * @param {string} [chain]
+   * @returns {boolean}
+   */
+  function isAllowedQrAddress(text, chain) {
+    if (typeof text !== "string" || text.length === 0 || text.length > MAX_ADDRESS_LEN) {
+      return false;
+    }
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code <= 0x20 || code >= 0x7f) return false;
+    }
+    if (chain !== undefined && chain !== null && chain !== "") {
+      if (typeof chain !== "string") return false;
+      const norm = chain.trim().toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(ADDRESS_PATTERNS, norm)) return false;
+      return ADDRESS_PATTERNS[norm].test(text);
+    }
+    for (let i = 0; i < ALLOWED_CHAINS.length; i++) {
+      if (ADDRESS_PATTERNS[ALLOWED_CHAINS[i]].test(text)) return true;
+    }
+    return false;
+  }
   const EC_LEVEL_M_FORMAT_BITS = 0; // ISO/IEC 18004 Table 12: L=01, M=00, Q=11, H=10
   const FORMAT_MASK = 0x5412;
   const FORMAT_POLY = 0x537; // BCH(15,5): x^10 + x^8 + x^5 + x^4 + x^2 + x + 1
@@ -570,6 +610,7 @@
       opts = maybeOpts || {};
     }
     if (!doc || typeof doc.createElementNS !== "function") return null;
+    if (!isAllowedQrAddress(text, opts && opts.chain)) return null;
     let m;
     try {
       m = encodeMatrix(text);
@@ -612,6 +653,7 @@
    * @returns {string|null}
    */
   function renderSvgMarkup(text, opts = {}) {
+    if (!isAllowedQrAddress(text, opts && opts.chain)) return null;
     let m;
     try {
       m = encodeMatrix(text);
@@ -632,7 +674,10 @@
 
   return Object.freeze({
     MAX_BYTES,
+    MAX_ADDRESS_LEN,
+    ADDRESS_PATTERNS,
     VERSION_TABLE,
+    isAllowedQrAddress,
     encodeMatrix,
     renderSvgElement,
     renderSvgMarkup,

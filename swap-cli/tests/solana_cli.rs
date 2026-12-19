@@ -1034,6 +1034,7 @@ fn sol_cli_audit_guards_standalone_solkey_file_stdout_passperms_selftest_and_rea
     let noid1 = NoidObservation {
         observed_at: Some(t0 as u64),
         tip: h_create_u64 + 1,
+        tip_time: Some(t0 as u64),
         next_call_height: h_create_u64 + 2,
         instances: vec![NoidInstanceStatus {
             instance: NoidInstance { slot_index: 3, creation_id: 77, amount_micronoid: 10_000_000 },
@@ -1048,6 +1049,7 @@ fn sol_cli_audit_guards_standalone_solkey_file_stdout_passperms_selftest_and_rea
     let noid2 = NoidObservation {
         observed_at: Some(t0 as u64),
         tip: h_create_u64 + 19, // +18 blocks on same (slot=3, cid=77) -> final!
+        tip_time: Some(t0 as u64),
         next_call_height: h_create_u64 + 20,
         instances: vec![NoidInstanceStatus {
             instance: NoidInstance { slot_index: 3, creation_id: 77, amount_micronoid: 10_000_000 },
@@ -3577,9 +3579,10 @@ fn sol_claim_tip_time_noid_rpc_2_and_alice_recovery_boundary_guards() {
     assert!(ok_a2, "Alice dual noid-rpc-2 failed: {err_a2}");
     assert!(serde_json::from_str::<Value>(&out_a2).unwrap()["second_source"].is_string());
 
-    //    - Disagreement on epoch_anchor or tip diff > 2 fails closed for BOTH Alice and Bob!
+    //    - P1-9 (`02:M4`): Disagreement on epoch_anchor or tip diff > 2 still fails closed for Alice,
+    //      while Bob (holding verified secret) downgrades to a warning so a hostile/lagging node cannot block his urgent claim!
     let bob_bad_anchor = spawn_node_with_header(claim_tip, 0x99, json!({"height": claim_tip, "timestamp": now_unix_s()}), fx.bob_file.public.claim_authority.clone());
-    let (ok_ba, _, err_ba) = run_cli(
+    let (ok_ba, out_ba, err_ba) = run_cli(
         &[
             "sol", "claim",
             "--swap", fx.bob_swap.to_str().unwrap(),
@@ -3590,8 +3593,13 @@ fn sol_claim_tip_time_noid_rpc_2_and_alice_recovery_boundary_guards() {
         &[],
         &fx.bob_home,
     );
-    assert!(!ok_ba);
-    assert!(err_ba.contains("epoch_anchor disagreement"), "{err_ba}");
+    assert!(ok_ba, "Bob urgent claim must warn rather than fail on epoch_anchor disagreement: {err_ba}");
+    let vba: Value = serde_json::from_str(&out_ba).unwrap();
+    assert!(
+        vba["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("epoch_anchor disagreement")),
+        "{}",
+        vba["warnings"]
+    );
 
     let alice_bad_anchor = spawn_node_with_header(refund_tip, 0x99, json!({"height": refund_tip, "timestamp": now_unix_s()}), fx.alice_noid.clone());
     let (ok_aa, _, err_aa) = run_cli(
@@ -3611,7 +3619,7 @@ fn sol_claim_tip_time_noid_rpc_2_and_alice_recovery_boundary_guards() {
     assert!(err_aa.contains("epoch_anchor disagreement"), "{err_aa}");
 
     let bob_far_tip = spawn_node_with_header(claim_tip + 3, 0x42, json!({"height": claim_tip + 3, "timestamp": now_unix_s()}), fx.bob_file.public.claim_authority.clone());
-    let (ok_bt, _, err_bt) = run_cli(
+    let (ok_bt, out_bt, err_bt) = run_cli(
         &[
             "sol", "claim",
             "--swap", fx.bob_swap.to_str().unwrap(),
@@ -3622,8 +3630,13 @@ fn sol_claim_tip_time_noid_rpc_2_and_alice_recovery_boundary_guards() {
         &[],
         &fx.bob_home,
     );
-    assert!(!ok_bt);
-    assert!(err_bt.contains("tip height disagreement"), "{err_bt}");
+    assert!(ok_bt, "Bob urgent claim must warn rather than fail on tip height disagreement: {err_bt}");
+    let vbt: Value = serde_json::from_str(&out_bt).unwrap();
+    assert!(
+        vbt["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("tip height disagreement")),
+        "{}",
+        vbt["warnings"]
+    );
 
     //    - Unreachable or stale r2: Alice FAILS CLOSED (and URLs scrubbed); Bob WARNS!
     let dead_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

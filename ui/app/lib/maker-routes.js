@@ -30,6 +30,8 @@ const MAKER_BODY_MAX = Object.freeze({
   "/api/maker/renew-vault": 512,
   "/api/maker/reveal-retired-vault": 1024,
   "/api/maker/recover-retired-vault": 1024,
+  "/api/maker/sync-retired-vault": 1024,
+  "/api/maker/archive-retired-vault": 1024,
 });
 
 const NOTICE_TEXT = "New swaps are paused in this version by a signed security notice.";
@@ -100,6 +102,16 @@ function createMakerRoutes({ getMaker, unsafe }) {
           const fn = body && typeof body.filename === "string" && /^[A-Za-z0-9._-]{1,120}\.json$/.test(body.filename) && !body.filename.includes("..") ? body.filename : null;
           if (!fn) return Promise.resolve({ status: 400, body: { error: "filename: a retired vault file name" } });
           return guarded((m) => m.revealRetiredVault(fn));
+        }
+        case "/api/maker/sync-retired-vault": {
+          const fn = body && typeof body.filename === "string" && /^[A-Za-z0-9._-]{1,120}\.json$/.test(body.filename) && !body.filename.includes("..") ? body.filename : null;
+          if (!fn) return Promise.resolve({ status: 400, body: { error: "filename: a retired vault file name" } });
+          return guarded((m) => m.syncRetiredVault(fn));
+        }
+        case "/api/maker/archive-retired-vault": {
+          const fn = body && typeof body.filename === "string" && /^[A-Za-z0-9._-]{1,120}\.json$/.test(body.filename) && !body.filename.includes("..") ? body.filename : null;
+          if (!fn) return Promise.resolve({ status: 400, body: { error: "filename: a retired vault file name" } });
+          return guarded((m) => m.archiveRetiredVault(fn));
         }
         case "/api/maker/recover-retired-vault": {
           const fn = body && typeof body.filename === "string" && /^[A-Za-z0-9._-]{1,120}\.json$/.test(body.filename) && !body.filename.includes("..") ? body.filename : null;
