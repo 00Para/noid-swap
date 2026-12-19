@@ -457,23 +457,23 @@ test("S2 (fix round 2): the re-send prefill is the larger of 1.25 x the approved
 test("S2 / L3 (fix round 2): before the first dry run the box says what the swap key holds against what the cap needs; it says what the person pays; and that a re-send raises the tip", async () => {
   const page = await resendPage();
   assert.equal(capField(page).value, "1.76");
-  assert.match(needLine(page), /^The swap key must hold at least 0\.00176 ETH for this fee cap; it holds 0\.005 ETH\. Send the difference to .* first if it holds less\.$/);
+  assert.match(needLine(page), /^The swap key must hold at least 0\.002112 ETH for this fee cap; it holds 0\.005 ETH\. Send the difference to .* first if it holds less\.$/);
   assert.equal(feeLine(page), "You pay Ethereum's fee level plus the tip, not the cap; the cap is only the most you allow. A re-send also raises the tip to about 1 gwei.");
   // typing another cap updates both lines (the tip is min(cap, 1 gwei) at least; the old tip + 12.5 % only matters when larger)
   const field = capField(page);
   field.value = "0.5";
   await field.fire("input");
-  assert.match(needLine(page), /at least 0\.0005 ETH for this fee cap; it holds 0\.005 ETH/);
+  assert.match(needLine(page), /at least 0\.0006 ETH for this fee cap; it holds 0\.005 ETH/);
   assert.match(feeLine(page), /A re-send also raises the tip to about 0\.5 gwei\.$/);
   field.value = "9";
   await field.fire("input");
   assert.match(feeLine(page), /about 1 gwei\.$/);
   // a short key: the line states both figures
   const short = await resendPage({ p: { status: status("alice", { balance: "100000000000000" }) } });
-  assert.match(needLine(short), /at least 0\.00176 ETH for this fee cap; it holds 0\.0001 ETH\./);
+  assert.match(needLine(short), /at least 0\.002112 ETH for this fee cap; it holds 0\.0001 ETH\./);
   // the balance is not known: today's sentence
   const unknown = await resendPage({ p: { status: null } });
-  assert.match(needLine(unknown), /^The swap key must hold at least 0\.00176 ETH for this fee cap\. Send the difference to .* first if it holds less\.$/);
+  assert.match(needLine(unknown), /^The swap key must hold at least 0\.002112 ETH for this fee cap\. Send the difference to .* first if it holds less\.$/);
   // after a dry run the box does not repeat the balance (the dry run's own words follow)
   const dry = await resendPage({ sp: { dry: { ok: true, all_ok: true, at: NOW, hash: "ab".repeat(32), rows: [] } } });
   assert.ok(!/; it holds/.test(needLine(dry)));
@@ -490,11 +490,11 @@ test("the re-send box: a field 'New fee cap (gwei)' prefilled with the cap times
   const lbl = page.document.body.all((n) => n.tag === "label" && n.attrs.for === "resend-cap-send-reveal-replace")[0];
   assert.equal(lbl.textContent, "New fee cap (gwei)");
   const need = page.document.body.all((n) => n.attrs.id === "resend-cap-send-reveal-replace-need")[0];
-  assert.match(squash(textOf(need)), /^The swap key must hold at least 0\.00176 ETH for this fee cap; it holds 0\.005 ETH\. Send the difference to .* first if it holds less\.$/);
+  assert.match(squash(textOf(need)), /^The swap key must hold at least 0\.002112 ETH for this fee cap; it holds 0\.005 ETH\. Send the difference to .* first if it holds less\.$/);
   // another figure updates the line
   field.value = "2";
   await field.fire("input");
-  assert.match(squash(textOf(need)), /at least 0\.002 ETH for this fee cap/);
+  assert.match(squash(textOf(need)), /at least 0\.0024 ETH for this fee cap/);
   // the dry run carries the figure
   const dry = btnWith(page.document.body, "1. Run the dry run");
   await dry.click();

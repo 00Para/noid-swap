@@ -826,7 +826,7 @@ test("6. [C-1] Default createProgramHandoverCallbacks wired automatically, write
           opening_hex_len: 64,
         };
       },
-      runSolTick: async () => ({ ok: true }),
+      runSolTick: async () => ({ ok: true, tick: { action: "lock_sol", blockers: [], noid_tip: 120 } }),
       runSolDepositPlan: async () => {
         depositPlanCalled += 1;
         return { ok: true, plan: { ready: false, missingLamports: "1000" } };
@@ -1905,7 +1905,7 @@ test("15. [v0.8.0 ChatGPT audit P0-02 / P1-01 / P2-01 / P2-03] Solana prepareAli
       listSolAtStake: () => [],
       runSolBundleDigest: async () => ({ ok: true, bundle_digest: digestSol, bundle_check: digestSol.slice(0, 16) }),
       readSolBundle: () => ({ bundleText: JSON.stringify({ params: { h_create: 100 } }) }),
-      runSolTick: async () => ({ ok: true }),
+      runSolTick: async () => ({ ok: true, tick: { action: "lock_sol", blockers: [], noid_tip: 120 } }),
       runSolDepositPlan: async () => ({ ok: true, plan: { ready: false, missingLamports: "1000" } }),
     };
 
