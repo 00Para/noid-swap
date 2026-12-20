@@ -804,7 +804,7 @@ test("6. [C-1] Default createProgramHandoverCallbacks wired automatically, write
       lockByHeight: 150,
       timelock: NOW_S + 7200,
       mainnetBlocked: false,
-      lastVerdict: { action: "lock_sol", blockers: [], checkedAtUnix: NOW_S, noidTip: 120 },
+      lastVerdict: { action: "lock_sol", blockers: [], checkedAt: NOW_S, noidTip: 120 },
       deposit: { address: BOB_SOL },
     };
 
